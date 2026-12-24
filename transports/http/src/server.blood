@@ -40,6 +40,9 @@ priv fn project(head: http.RequestHead, rx: [u8]) -> mcp.HttpRequest fails { Bad
         while colon < line_end && rx[colon] != ':' { colon += 1 }
         if colon == line_end { fail BadHead { status: 400 } }
         let name = std.text.from_utf8_slice(rx[at..colon]) catch { std.Malformed { .. } => fail BadHead { status: 400 } }
+        // Unrelated HTTP fields may legally contain opaque obs-text bytes. The
+        // MCP boundary only needs its own metadata/media/Origin header values.
+        if !needed_header(name) { at = line_end + 2; continue }
         let left = colon + 1
         let right = line_end
         while left < right && (rx[left] == ' ' || rx[left] == '\t') { left += 1 }
@@ -52,14 +55,20 @@ priv fn project(head: http.RequestHead, rx: [u8]) -> mcp.HttpRequest fails { Bad
 }
 
 priv fn origin_name(name: str) -> bool {
-    if name.len() != 6 { return false }
-    let expected = "origin"
-    for i in 0..6 {
+    equal_header(name, "origin")
+}
+priv fn equal_header(name: str, expected: str) -> bool {
+    if name.len() != expected.len() { return false }
+    for i in 0..name.len() {
         let byte = name.byte(i)
         if byte >= 'A' && byte <= 'Z' { byte += 32 }
         if byte != expected.byte(i) { return false }
     }
     true
+}
+priv fn needed_header(name: str) -> bool {
+    if origin_name(name) || equal_header(name, "accept") || equal_header(name, "content-type") || equal_header(name, "content-encoding") || equal_header(name, "mcp-protocol-version") || equal_header(name, "mcp-method") || equal_header(name, "mcp-name") { return true }
+    name.len() >= 10 && equal_header(name[..10], "mcp-param-")
 }
 
 priv fn response(reply: mcp.HttpResponse) -> http.Response {
@@ -79,9 +88,9 @@ priv layer Transport: http.Exchange needs { Endpoint } {
     }
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let request = project(req.head, req.rx.view_of()) catch { BadHead { status } => return .Reply(response(mcp.HttpResponse { status })) }
-        request.body = std.bytes.of_str(std.text.from_utf8_slice(req.body_bytes()) catch {
-            std.Malformed { .. } => return .Reply(response(mcp.HttpResponse { status: 400 })),
-        })
+        let body: Vec<u8> = []
+        for byte in req.body_bytes() { body.push(byte) }
+        request.body = body
         .Reply(response(Endpoint.handle(request)))
     }
 }

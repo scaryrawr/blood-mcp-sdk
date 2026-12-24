@@ -67,10 +67,14 @@ pub fn HttpServer.handle<H: Handler>(mut endpoint: HttpServer<H>, request: HttpR
     let params = object_params(rpc) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .Some(rpc.id.clone()), -32602, message) }
     validate_request_capability_metadata(params) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .Some(rpc.id.clone()), -32602, message) }
     http_validate_mirrors(rpc, params, request.headers) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .Some(rpc.id.clone()), -32020, message) }
-    if rpc.method == "subscriptions/listen" || rpc.method == "events/stream" {
-        return http_error(404, .Some(rpc.id.clone()), -32601, "Long-lived SSE is not implemented by this JSON HTTP adapter")
-    }
-    if rpc.method == "tools/list" || rpc.method == "tools/call" {
+    // Validate the version before HTTP-specific catalog work. Disabled stream
+    // methods fall through to the same checked dispatcher as any other method.
+    validate_metadata(rpc) catch { jsonrpc.RpcError { code, message, data } => {
+        let out = std.bytes.Bytes.new()
+        encode_error(.Some(rpc.id.clone()), jsonrpc.RpcError { code, message, data }, mut out)
+        return HttpResponse { status: 400, headers: [HttpHeader { name: "Content-Type", value: "application/json" }], body: std.bytes.Bytes.into_vec(move out) }
+    } }
+    if endpoint.server.features.tools && (rpc.method == "tools/list" || rpc.method == "tools/call") {
         for tool in endpoint.server.handler.list_tools() {
             if rpc.method == "tools/list" || params.get_view("name") is .Some(value) && value.as_str() == .Some(tool.name.clone()) {
                 validate_tool_schema(tool) catch { jsonrpc.RpcError { message, .. } => return http_error(500, .Some(rpc.id.clone()), -32603, message) }

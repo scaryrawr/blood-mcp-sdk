@@ -114,21 +114,19 @@ priv fn http_integer_text(value: std.json.Value) -> str fails { jsonrpc.RpcError
 }
 priv fn http_validate_parameters(params: std.json.Value, mirrors: Vec<HttpMirror>, headers: Vec<HttpHeader>) fails { jsonrpc.RpcError } {
     for mirror in mirrors {
-        let value = if params.get_view("arguments") is .Some(arguments) { arguments.to_owned() } else { empty_object() }
-        for segment in mirror.path {
-            value = if value.get_view(segment) is .Some(field) { field.to_owned() } else { std.json.Value.Null }
-        }
+        let selected = http_mirror_value(params, mirror.path)
         let header_name = "Mcp-Param-${mirror.name}"
         let supplied = http_single_header(headers, header_name)?
-        if value.is_null() {
+        if selected.is_none() || selected is .Some(value) && value.is_null() {
             if supplied.is_some() { fail jsonrpc.RpcError.invalid_params("Mirrored header has no body parameter") }
             continue
         }
+        let .Some(value) = selected else { continue }
         let .Some(raw) = supplied else { fail jsonrpc.RpcError.invalid_params("Missing mirrored parameter header") }
         let decoded = http_decode_value(raw)?
         if mirror.kind == "integer" {
             let header_number = std.json.Value.parse(decoded) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid mirrored integer header") }
-            if http_integer_text(value)? != http_integer_text(header_number)? { fail jsonrpc.RpcError.invalid_params("Mirrored integer header mismatch") }
+            if http_integer_text(value.to_owned())? != http_integer_text(header_number)? { fail jsonrpc.RpcError.invalid_params("Mirrored integer header mismatch") }
         } else {
             let text = if mirror.kind == "string" {
                 let .Some(text) = value.as_str() else { fail jsonrpc.RpcError.invalid_params("Invalid mirrored string") }
@@ -137,4 +135,16 @@ priv fn http_validate_parameters(params: std.json.Value, mirrors: Vec<HttpMirror
             if text != decoded { fail jsonrpc.RpcError.invalid_params("Mirrored parameter header mismatch") }
         }
     }
+}
+
+// Follow borrowed nodes; never materialize the entire arguments tree or nested
+// containers once per mirror. Only the selected primitive is encoded/compared.
+priv fn http_mirror_value(params: std.json.Value, path: Vec<str>) -> Option<view std.json.Value> from { params } {
+    let .Some(arguments) = params.get_view("arguments") else { return .None }
+    http_mirror_path(arguments, path, 0)
+}
+priv fn http_mirror_path(value: view std.json.Value, path: Vec<str>, at: u64) -> Option<view std.json.Value> from { value } {
+    if at == path.len() { return .Some(value) }
+    let .Some(child) = value.get_view(path[at]) else { return .None }
+    http_mirror_path(child, path, at + 1)
 }

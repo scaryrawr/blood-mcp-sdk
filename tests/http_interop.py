@@ -63,6 +63,10 @@ def main():
                     raise AssertionError("HTTP server did not start")
                 time.sleep(.02)
         body, headers = request("server/discover")
+        status, _, reply = send(body, {**headers, "X-Client-Label": "caf\u00e9"})
+        assert status == 200 and reply["result"]["supportedVersions"] == [VERSION]
+        assert send(body, {**headers, "Origin": "caf\u00e9"})[0] == 403
+        body, headers = request("server/discover")
         status, response_headers, reply = send(body, headers)
         assert status == 200 and response_headers["content-type"] == "application/json"
         assert reply["id"] == body["id"] and reply["result"]["supportedVersions"] == [VERSION]
@@ -94,9 +98,15 @@ def main():
         assert send(body, headers, path="/wrong-path")[0] == 404
         for wire in (b"[]", b"{bad", b'{"jsonrpc":"2.0","id":1,"result":{}}'):
             assert send(wire, headers)[0] == 400
+        status, _, reply = send(b'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"label":"\xff"}}', headers)
+        assert status == 400 and reply is not None and reply["error"]["code"] == -32700 and "id" not in reply
         body, headers = request("server/discover", version="1900-01-01")
         status, _, reply = send(body, headers)
         assert status == 400 and reply["error"]["code"] == -32022
+        for method in ("subscriptions/listen", "events/stream"):
+            body, headers = request(method, {"notifications": {}, "name": "changed"}, version="1900-01-01")
+            status, _, reply = send(body, headers)
+            assert status == 400 and reply["error"]["code"] == -32022 and reply["error"]["data"]["supported"] == [VERSION]
         body, headers = request("not/a/method")
         status, _, reply = send(body, headers)
         assert status == 404 and reply["error"]["code"] == -32601

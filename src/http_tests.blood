@@ -174,3 +174,48 @@ test "HTTP maps unsupported version and method errors and refuses unimplemented 
         assert (try HttpServer.new(boundary_server()?, HttpOptions {})).is_err()
     }
 }
+
+test "HTTP disabled streaming methods still validate unsupported versions before method dispatch" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        for method in ["subscriptions/listen", "events/stream"] {
+            let request = http_request(method, r#"{"notifications":{},"name":"changed"}"#)?
+            let text = std.text.from_utf8(request.body)?
+            request.body = std.bytes.of_str(text.replace(PROTOCOL_VERSION, "1900-01-01"))
+            request.headers[2].value = "1900-01-01"
+            let reply = endpoint.handle(request)
+            assert reply.status == 400
+            let error = jsonrpc.parse_response_bytes(reply.body)?.error()
+            assert error is .Some(error) && error.code == -32022 && error.data.is_some()
+        }
+    }
+}
+test "HTTP disabled tools do not preflight malformed catalogs before method not found" {
+    provide { schema.Native } {
+        let server = Server.new(Implementation { name: "disabled", version: "1" }, Features {}, PayloadHandler {
+            tools: [Tool { name: "echo", input_schema: std.json.Value.parse(r#"{"type":"object","x-mcp-header":"bad root"}"#)? }],
+        })
+        let endpoint = HttpServer.new(move server, HttpOptions {})?
+        for method in ["tools/list", "tools/call"] {
+            let reply = endpoint.handle(http_request(method, r#"{"name":"echo","arguments":{}}"#)?)
+            assert reply.status == 404
+            assert jsonrpc.parse_response_bytes(reply.body)?.error() is .Some(error) && error.code == -32601
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn http_mirror_select_without_allocating(params: std.json.Value, path: Vec<str>) -> bool {
+    http_mirror_value(params, path) is .Some(value) && value.is_str()
+}
+test "HTTP mirror selection borrows nested values without copying large unrelated arguments" {
+    let text = "x"
+    for _i in 0..18 { text.push(text.clone()) }
+    let nested = control_field(empty_object(), "selected", .Some(.Str("value")))
+    let arguments = control_field(control_field(empty_object(), "nested", .Some(nested)), "unrelated", .Some(.Str(text)))
+    let params = control_field(empty_object(), "arguments", .Some(arguments))
+    let path: Vec<str> = ["nested", "selected"]
+    for _i in 0..256 { assert http_mirror_select_without_allocating(params, path) }
+    let missing: Vec<str> = ["nested", "absent"]
+    assert http_mirror_value(params, missing).is_none()
+}

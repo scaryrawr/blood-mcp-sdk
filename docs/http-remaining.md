@@ -60,14 +60,30 @@ and Events webhook delivery are not silently included by adding a POST server.
 
 ## Verification for the first increment
 
-- Eleven tests in src/http_tests.blood; the initial seven failed before implementation.
-- 564 development and 564 release tests passed; blood check passed.
+- Fourteen tests in src/http_tests.blood; the initial seven failed before implementation.
+- 567 development and 567 release tests passed; blood check passed.
 - Owned-source lint is clean. Whole-workspace lint also reports advisory findings
   in the fetched, pinned HTTP/TLS packages; those dependencies were not modified.
 - HTTP example build passed. `tests/http_interop.py --server build/http-echo`
-  passed **25 real TCP checks**, including chunked UTF-8 input, actual JSON method
+  passed **30 real TCP checks**, including chunked UTF-8 input, actual JSON method
   calls, encoded name mirrors, error mapping, Origin rejection before body/100-
   continue, no sessions, and notification mechanics. The test shuts down its server.
+
+### PR review follow-up
+
+The HTTP PR reviewer identified five concrete issues. Regressions reproduced
+unsupported-version/disabled-method precedence and disabled-tool catalog preflight
+failures, plus real-TCP rejection of legal opaque unrelated headers. Corrections
+use checked metadata validation before HTTP catalog work, guard preflight by the
+tools feature, project only boundary-owned headers, and pass raw body bytes to
+the JSON-RPC parser so malformed UTF-8 returns a parse-error envelope. Any malformed
+Origin remains fail-closed. TCP cases cover both invalid UTF-8 bodies and Origin.
+
+Argument mirror selection now traverses borrowed views rather than copying complete
+arguments and nested subtrees once per mirror. A max_heap_allocs: 0 helper guard and
+256 selections beside a large unrelated payload cover this lookup path. This does
+not claim all HTTP validation is allocation-free. Remaining SSE/security scope is
+unchanged; current-head reviewer sign-off is still a separate publication gate.
 
 Useful commands:
 
