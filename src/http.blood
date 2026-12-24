@@ -18,6 +18,9 @@ pub struct HttpOptions {
     /// a present Origin is denied by default, including opaque/null origins.
     pub allowed_origins: Vec<str> = [],
     pub max_body_bytes: u64 = 1_048_576,
+    /// Encoded response including Base64/envelope overhead; distinct from the
+    /// incoming request limit and native schema-instance limit.
+    pub max_response_bytes: u64 = 67_108_864,
 }
 
 /// JSON-response subset of the pinned modern HTTP transport. No sessions, GET
@@ -25,6 +28,7 @@ pub struct HttpOptions {
 pub struct HttpServer<H: Handler> { priv server: Server<H>, priv options: HttpOptions }
 pub fn HttpServer.new<H: Handler>(move server: Server<H>, options: HttpOptions) -> HttpServer<H> fails { jsonrpc.RpcError } {
     if options.max_body_bytes == 0 || options.max_body_bytes > server.max_message_bytes() { fail jsonrpc.RpcError.invalid_params("Invalid HTTP body limit") }
+    if options.max_response_bytes == 0 || options.max_response_bytes > jsonrpc.MAX_SAFE_PAYLOAD_BYTES { fail jsonrpc.RpcError.invalid_params("Invalid HTTP response limit") }
     if !options.path.starts_with("/") || options.path.contains("?") || options.path.contains("#") { fail jsonrpc.RpcError.invalid_params("Invalid MCP endpoint path") }
     for byte in std.bytes.of_str(options.path) { if byte <= 32 || byte >= 127 { fail jsonrpc.RpcError.invalid_params("Invalid MCP endpoint path") } }
     for origin in options.allowed_origins {
@@ -93,10 +97,13 @@ pub fn HttpServer.handle<H: Handler>(mut endpoint: HttpServer<H>, request: HttpR
         }
     }
     let .Some(reply) = endpoint.server.handle_bytes(request.body) else { return http_error(500, .Some(rpc.id.clone()), -32603, "Missing MCP response") }
-    let response = jsonrpc.parse_response_bytes(reply) catch { jsonrpc.Error { .. } => return http_error(500, .Some(rpc.id.clone()), -32603, "Expected a JSON response") }
-    let status: u16 = if response.error() is .Some(error) {
-        if error.code == -32601 { 404 } else if error.code == -32603 { 500 }
-        else if error.code == -32600 || error.code == -32602 || error.code == -32020 || error.code == -32021 || error.code == -32022 { 400 } else { 200 }
+    if reply.len() > endpoint.options.max_response_bytes { return http_error(500, .Some(rpc.id.clone()), -32603, "MCP response exceeds configured HTTP response limit") }
+    // Inspect only the response envelope and error code. Do not materialize or
+    // reparse large resource data with JSON-RPC's smaller default payload cap.
+    let response = jsonrpc.parse_response_view_with(reply, jsonrpc.Options { max_payload_bytes: endpoint.options.max_response_bytes, max_batch_len: 1 }) catch { jsonrpc.Error { .. } => return http_error(500, .Some(rpc.id.clone()), -32603, "Expected a JSON response") }
+    let status: u16 = if response.is_error {
+        if response.error_code == -32601 { 404 } else if response.error_code == -32603 { 500 }
+        else if response.error_code == -32600 || response.error_code == -32602 || response.error_code == -32020 || response.error_code == -32021 || response.error_code == -32022 { 400 } else { 200 }
     } else { 200 }
     HttpResponse { status, headers: [HttpHeader { name: "Content-Type", value: "application/json" }, HttpHeader { name: "Cache-Control", value: "no-store" }], body: std.bytes.Bytes.into_vec(move reply) }
 }

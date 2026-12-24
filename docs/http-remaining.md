@@ -60,8 +60,8 @@ and Events webhook delivery are not silently included by adding a POST server.
 
 ## Verification for the first increment
 
-- Sixteen tests in src/http_tests.blood; the initial seven failed before implementation.
-- 569 development and 569 release tests passed; blood check passed.
+- Eighteen tests in src/http_tests.blood; the initial seven failed before implementation.
+- 571 development and 571 release tests passed; blood check passed.
 - Owned-source lint is clean. Whole-workspace lint also reports advisory findings
   in the fetched, pinned HTTP/TLS packages; those dependencies were not modified.
 - HTTP example build passed. `tests/http_interop.py --server build/http-echo`
@@ -93,6 +93,16 @@ in recognized routing headers is retained explicitly by HttpHeader.valid_utf8 an
 rejected as structured HeaderMismatch after parsing the body; it does not become
 an absent/empty valid header or bodyless 400. Malformed Origin remains an early 403.
 The real-TCP suite verifies a Latin-1 Mcp-Name returns 400/-32020 with the request ID.
+
+A third review confirmed all seven threaded issues resolved but raised a large-
+resource concern in its body. A regression reproduced a 12 MiB binary read returning
+HTTP 500 after Base64/envelope overhead crossed JSON-RPC's default parse limit.
+HttpOptions.max_response_bytes now independently bounds encoded responses (64 MiB
+default, configurable up to the parser's safe bound), and envelope inspection uses
+a borrowed ResponseView with that explicit limit. The regression now returns 200
+and verifies decoded bytes; a separate test checks explicit configured-limit errors.
+This does not make response construction streaming: buffered output and a slow
+client can still consume memory up to the chosen response/connection budgets.
 
 Useful commands:
 

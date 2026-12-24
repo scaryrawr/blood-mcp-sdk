@@ -69,6 +69,12 @@ strict Base64 name encoding and schema-declared `Mcp-Param-*` headers are valida
 before callback dispatch. Batches, client responses, stdio cancellation notifications,
 GET/DELETE streams and protocol sessions are not supported.
 
+`HttpOptions.max_body_bytes` bounds incoming JSON (1 MiB default);
+`max_response_bytes` separately bounds encoded replies (64 MiB default), including
+Base64/envelope overhead. A 12 MiB binary-resource regression exercises replies above
+JSON-RPC's default parser limit. Replies are still buffered, not streamed; choose
+response and connection budgets appropriate to the host's memory capacity.
+
 This is **not yet full Streamable HTTP**: the JSON adapter refuses subscription/event
 streaming configurations rather than advertising unsupported delivery. Long-lived SSE,
 stream-disconnect cancellation, CORS/preflight and HTTP authorization are not done.
