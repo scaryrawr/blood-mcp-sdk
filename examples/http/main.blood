@@ -1,0 +1,33 @@
+namespace mcp.http_example
+
+layer LocalEndpoint(move state: std.sync.Shared<std.sync.Mutex<mcp.HttpServer<mcp.example.Echo>>>): mcp_http.Endpoint needs { mcp.schema.Native } {
+    fn path() -> str { std.sync.Shared.with_mutex(state) { endpoint => endpoint.path() } }
+    fn max_body_bytes() -> u64 { std.sync.Shared.with_mutex(state) { endpoint => endpoint.max_body_bytes() } }
+    fn check_head(request: mcp.HttpRequest) -> Option<mcp.HttpResponse> { std.sync.Shared.with_mutex(state) { endpoint => endpoint.check_head(request) } }
+    fn handle(request: mcp.HttpRequest) -> mcp.HttpResponse { std.sync.Shared.with_mutex(state) { mut endpoint => endpoint.handle(request) } }
+}
+
+/// Local development server. Put authentication and an established HTTPS reverse
+/// proxy in front before exposing a remote endpoint; no OAuth server is supplied.
+pub fn main() -> u8 {
+    let server = mcp.Server.new(mcp.Implementation { name: "blood-http-echo", version: "0.2.0" },
+        mcp.Features { tools: true, resources: true, prompts: true }, mcp.example.Echo {})
+    let endpoint = mcp.HttpServer.new(move server, mcp.HttpOptions {}) catch { jsonrpc.RpcError { .. } => return 1 }
+    let state = std.sync.Shared.new_mutex<mcp.HttpServer<mcp.example.Echo>>(move endpoint)
+    provide { std.sys.Host, mcp.schema.Native, LocalEndpoint(move state) } {
+        let args = std.os.args()
+        let port: u16 = 8080
+        if args.len() > 0 {
+            let parsed = std.num.parse_u64(args[0]) catch { std.Malformed | std.Overflow => return 2 }
+            if parsed == 0 || parsed > 65535 { return 2 }
+            port = parsed.to_u16()
+        }
+        try {
+            mcp_http.serve(port)?
+            0
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("HTTP server I/O failed"); 1 },
+            mcp_http.Error { message } => { std.sys.Stdio.eprintln(message); 1 },
+        }
+    }
+}
