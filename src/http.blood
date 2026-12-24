@@ -3,7 +3,13 @@ namespace mcp
 /// Transport-neutral HTTP projection. An HTTP library remains responsible for
 /// framing, header syntax, timeouts, connections and request-body limits on read.
 @derive(Eq)
-pub struct HttpHeader { pub name: str, pub value: str }
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+    /// Byte-oriented HTTP adapters preserve invalid UTF-8 in recognized headers
+    /// as a validation failure, never an absent/empty valid routing value.
+    pub valid_utf8: bool = true,
+}
 pub struct HttpRequest { pub method: str, pub path: str, pub headers: Vec<HttpHeader> = [], pub body: Vec<u8> = [] }
 pub struct HttpResponse { pub status: u16, pub headers: Vec<HttpHeader> = [], pub body: Vec<u8> = [] }
 pub struct HttpOptions {
@@ -77,9 +83,9 @@ pub fn HttpServer.handle<H: Handler>(mut endpoint: HttpServer<H>, request: HttpR
     if endpoint.server.features.tools && (rpc.method == "tools/list" || rpc.method == "tools/call") {
         for tool in endpoint.server.handler.list_tools() {
             if rpc.method == "tools/list" || params.get_view("name") is .Some(value) && value.as_str() == .Some(tool.name.clone()) {
-                validate_tool_schema(tool) catch { jsonrpc.RpcError { message, .. } => return http_error(500, .Some(rpc.id.clone()), -32603, message) }
-                let mirrors: Vec<HttpMirror> = []
-                http_collect_mirrors(tool.input_schema, [], true, false, mut mirrors) catch { jsonrpc.RpcError { message, .. } => return http_error(500, .Some(rpc.id.clone()), -32603, message) }
+                // Only HTTP-specific bounded preflight here. The checked server
+                // dispatcher validates/compiles the schema once, not twice.
+                let mirrors = http_tool_mirrors(tool) catch { jsonrpc.RpcError { message, .. } => return http_error(500, .Some(rpc.id.clone()), -32603, message) }
                 if rpc.method == "tools/call" {
                     http_validate_parameters(params, mirrors, request.headers) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .Some(rpc.id.clone()), -32020, message) }
                 }

@@ -84,6 +84,8 @@ def main():
         headers["Mcp-Name"] = "different"
         status, _, reply = send(body, headers)
         assert status == 400 and reply["error"]["code"] == -32020 and reply["id"] == body["id"]
+        status, _, reply = send(body, {**headers, "Mcp-Name": "\u00ff"})
+        assert status == 400 and reply is not None and reply["error"]["code"] == -32020 and reply["id"] == body["id"]
         body, headers = request("server/discover")
         for name in ("MCP-Protocol-Version", "Mcp-Method"):
             changed = {k: v for k, v in headers.items() if k != name}

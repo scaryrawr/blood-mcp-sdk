@@ -219,3 +219,23 @@ test "HTTP mirror selection borrows nested values without copying large unrelate
     let missing: Vec<str> = ["nested", "absent"]
     assert http_mirror_value(params, missing).is_none()
 }
+test "HTTP invalid UTF8 routing headers retain structured mismatch errors" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        for name in ["Mcp-Name", "Mcp-Method", "MCP-Protocol-Version"] {
+            let request = http_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
+            for header in mut request.headers { if header.name == name { header.value = ""; header.valid_utf8 = false } }
+            let reply = endpoint.handle(request)
+            assert reply.status == 400
+            assert jsonrpc.parse_response_bytes(reply.body)?.error() is .Some(error) && error.code == -32020
+        }
+    }
+}
+test "HTTP specific tool preflight requires no native schema evaluation" {
+    // No schema.Native provider: only bounded tree/annotation work belongs here.
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"x":{"type":"string","x-mcp-header":"X"}}}"#)?
+    let mirrors = http_tool_mirrors(Tool { name: "echo", input_schema: schema })?
+    assert mirrors.len() == 1 && mirrors[0].name == "X"
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"x":{"type":"string"}}}"#)?
+    assert http_tool_mirrors(Tool { name: "echo", input_schema: schema })?.is_empty()
+}

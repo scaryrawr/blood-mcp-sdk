@@ -60,12 +60,12 @@ and Events webhook delivery are not silently included by adding a POST server.
 
 ## Verification for the first increment
 
-- Fourteen tests in src/http_tests.blood; the initial seven failed before implementation.
-- 567 development and 567 release tests passed; blood check passed.
+- Sixteen tests in src/http_tests.blood; the initial seven failed before implementation.
+- 569 development and 569 release tests passed; blood check passed.
 - Owned-source lint is clean. Whole-workspace lint also reports advisory findings
   in the fetched, pinned HTTP/TLS packages; those dependencies were not modified.
 - HTTP example build passed. `tests/http_interop.py --server build/http-echo`
-  passed **30 real TCP checks**, including chunked UTF-8 input, actual JSON method
+  passed **31 real TCP checks**, including chunked UTF-8 input, actual JSON method
   calls, encoded name mirrors, error mapping, Origin rejection before body/100-
   continue, no sessions, and notification mechanics. The test shuts down its server.
 
@@ -84,6 +84,15 @@ arguments and nested subtrees once per mirror. A max_heap_allocs: 0 helper guard
 256 selections beside a large unrelated payload cover this lookup path. This does
 not claim all HTTP validation is allocation-free. Remaining SSE/security scope is
 unchanged; current-head reviewer sign-off is still a separate publication gate.
+
+A second review confirmed the original five fixes and identified two follow-ups.
+The HTTP catalog preflight now performs only pure bounded annotation work; it no
+longer calls full native schema validation ahead of the checked dispatcher. Tests
+exercise HTTP-specific preflight without a schema.Native provider. Invalid UTF-8
+in recognized routing headers is retained explicitly by HttpHeader.valid_utf8 and
+rejected as structured HeaderMismatch after parsing the body; it does not become
+an absent/empty valid header or bodyless 400. Malformed Origin remains an early 403.
+The real-TCP suite verifies a Latin-1 Mcp-Name returns 400/-32020 with the request ID.
 
 Useful commands:
 

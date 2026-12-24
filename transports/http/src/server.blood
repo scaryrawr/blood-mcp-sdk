@@ -47,8 +47,13 @@ priv fn project(head: http.RequestHead, rx: [u8]) -> mcp.HttpRequest fails { Bad
         let right = line_end
         while left < right && (rx[left] == ' ' || rx[left] == '\t') { left += 1 }
         while right > left && (rx[right - 1] == ' ' || rx[right - 1] == '\t') { right -= 1 }
-        let value = std.text.from_utf8_slice(rx[left..right]) catch { std.Malformed { .. } => fail BadHead { status: if origin_name(name) { 403 } else { 400 } } }
-        headers.push(mcp.HttpHeader { name, value })
+        let valid_utf8 = true
+        let value = std.text.from_utf8_slice(rx[left..right]) catch { std.Malformed { .. } => {
+            if origin_name(name) { fail BadHead { status: 403 } }
+            valid_utf8 = false
+            ""
+        } }
+        headers.push(mcp.HttpHeader { name, value, valid_utf8 })
         at = line_end + 2
     }
     mcp.HttpRequest { method: http.method_name(head.method), path, headers }

@@ -15,6 +15,7 @@ priv fn http_single_header(headers: Vec<HttpHeader>, name: str) -> Option<str> f
     let result: Option<str> = .None
     for header in headers {
         if http_equal(header.name, name) {
+            if !header.valid_utf8 { fail jsonrpc.RpcError.invalid_params("Invalid UTF-8 HTTP metadata header") }
             if result.is_some() { fail jsonrpc.RpcError.invalid_params("Duplicate HTTP metadata header") }
             result = .Some(header.value.clone())
         }
@@ -68,6 +69,13 @@ priv fn http_validate_mirrors(rpc: jsonrpc.Request, params: std.json.Value, head
 }
 
 priv struct HttpMirror { priv name: str, priv path: Vec<str>, priv kind: str }
+priv fn http_tool_mirrors(tool: Tool) -> Vec<HttpMirror> fails { jsonrpc.RpcError } {
+    let remaining: u64 = 32_768
+    core_payload_tree(tool.input_schema, 0, mut remaining)?
+    let mirrors: Vec<HttpMirror> = []
+    http_collect_mirrors(tool.input_schema, [], true, false, mut mirrors)?
+    mirrors
+}
 priv fn http_token(value: str) -> bool {
     if value.is_empty() { return false }
     for byte in std.bytes.of_str(value) {
