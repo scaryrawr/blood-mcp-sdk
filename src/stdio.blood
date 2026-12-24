@@ -1,0 +1,66 @@
+namespace mcp.stdio
+
+@derive(Copy, Eq, std.Show)
+pub enum FramingError {
+    InvalidLimit,
+    MessageTooLarge,
+    UnterminatedMessage,
+}
+
+/// Bounded newline decoder, independent of I/O. UTF-8 is validated by the message parser.
+pub struct Lines {
+    priv pending: std.bytes.Bytes,
+    priv limit: u64,
+}
+
+pub fn Lines.new(limit: u64) -> Lines fails { FramingError } {
+    if limit == 0 { fail .InvalidLimit }
+    Lines { pending: std.bytes.Bytes.new(), limit }
+}
+
+/// Feeds arbitrary byte chunks. Handles split UTF-8, multiple lines per read and CRLF.
+/// A framing or callback failure terminates the stream; discard the decoder after failure.
+pub fn Lines.feed(mut lines: Lines, chunk: [u8], on_line: ([u8]) -> () fails E) fails { FramingError, E } {
+    let start: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] == '\n' {
+            let count = i - start
+            if count > lines.limit - lines.pending.len() { fail .MessageTooLarge }
+            lines.pending.push_bytes(chunk[start..i])
+            let end = lines.pending.len()
+            if end > 0 && lines.pending.view_of()[end - 1] == '\r' { end -= 1 }
+            on_line(lines.pending.view_of()[0..end])?
+            lines.pending.clear()
+            start = i + 1
+        }
+    }
+    let count = chunk.len() - start
+    if count > lines.limit - lines.pending.len() { fail .MessageTooLarge }
+    lines.pending.push_bytes(chunk[start..])
+}
+
+pub fn Lines.buffered_len(lines: Lines) -> u64 { lines.pending.len() }
+
+/// EOF is clean only at a message boundary; never executes a truncated final request.
+pub fn Lines.finish(lines: Lines) fails { FramingError } {
+    if lines.pending.len() != 0 { fail .UnterminatedMessage }
+}
+
+/// Runs a synchronous server until stdin EOF. Only framed MCP responses go to stdout.
+/// Oversized/truncated frames terminate the connection. Handlers should finish promptly;
+/// this loop cannot interrupt a running synchronous callback to process cancellation.
+pub fn serve<H: mcp.Handler>(mut server: mcp.Server<H>) needs { std.sys.Stdio, mcp.schema.Native } fails { std.sys.IoError, FramingError } {
+    let lines = Lines.new(server.max_message_bytes())?
+    let input = std.bytes.Bytes.new()
+    loop {
+        input.clear()
+        if std.sys.Stdio.read_in(mut input)? == 0 { break }
+        lines.feed(input) { line =>
+            if server.handle_bytes(line) is .Some(response) {
+                response.push_byte('\n')
+                std.sys.Stdio.write_out(response)?
+            }
+        }?
+    }
+    lines.finish()?
+}

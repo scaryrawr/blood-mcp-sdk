@@ -1,0 +1,73 @@
+namespace mcp.tasks
+
+// Active batches remain limited to 32. Lifetime history must never evict old bindings.
+priv const MAX_INPUT_KEYS: u64 = 4096
+
+/// Builds a private successor. Rejection must not reserve IDs from a partial batch.
+priv fn extend_input_history(record: Record, requests: std.json.Value) -> std.json.Value needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let history = std.json.object()
+    if record.input_history is .Object { keys, values } {
+        for i in 0..keys.len() { history.push(keys[i], values[i]) }
+    }
+    let count = record.input_history.len()
+    let pending = record.task.input_requests.clone().unwrap_or(mcp.empty_object())
+    if requests is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if record.input_history.get_view(keys[i]) is .Some(original) {
+                if record.inputs.get_view(keys[i]).is_some() {
+                    fail jsonrpc.RpcError.invalid_params("Task input request key was already answered")
+                }
+                if pending.get_view(keys[i]).is_none() {
+                    fail jsonrpc.RpcError.invalid_params("Task input request key was already retired")
+                }
+                if !same_input_request(original, values[i])? {
+                    fail jsonrpc.RpcError.invalid_params("Task input request key cannot be rebound")
+                }
+            } else {
+                if count >= MAX_INPUT_KEYS { fail jsonrpc.RpcError.invalid_params("Task lifetime input request limit reached") }
+                history.push(keys[i], values[i])
+                count += 1
+            }
+        }
+    }
+    history.finish()
+}
+
+/// Reject incomplete/corrupt history rather than silently permitting ID reuse after restart.
+priv fn validate_input_history(record: Record) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if !record.input_history.is_object() || record.input_history.len() > MAX_INPUT_KEYS || !record.inputs.is_object() {
+        fail jsonrpc.RpcError.invalid_params("Invalid task input history")
+    }
+    if record.input_history is .Object { keys, values } {
+        let seen: Vec<str> = []
+        for i in 0..keys.len() {
+            if seen.contains(keys[i]) { fail jsonrpc.RpcError.invalid_params("Duplicate task input history key") }
+            seen.push(keys[i].clone())
+            mcp.inputs.validate_request(values[i])?
+        }
+    }
+    if record.task.input_requests is .Some(requests) {
+        if record.task.status != .InputRequired { fail jsonrpc.RpcError.invalid_params("Unexpected pending task inputs") }
+        if requests is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let .Some(original) = record.input_history.get_view(keys[i]) else {
+                    fail jsonrpc.RpcError.invalid_params("Pending task input missing from history")
+                }
+                if record.inputs.get_view(keys[i]).is_some() || !same_input_request(original, values[i])? {
+                    fail jsonrpc.RpcError.invalid_params("Pending task input conflicts with history")
+                }
+            }
+        }
+    }
+    if record.inputs is .Object { keys, values } {
+        let seen: Vec<str> = []
+        for i in 0..keys.len() {
+            if seen.contains(keys[i]) { fail jsonrpc.RpcError.invalid_params("Duplicate answered task input key") }
+            seen.push(keys[i].clone())
+            let .Some(original) = record.input_history.get_view(keys[i]) else {
+                fail jsonrpc.RpcError.invalid_params("Answered task input missing from history")
+            }
+            mcp.inputs.validate_response(original, values[i])?
+        }
+    }
+}

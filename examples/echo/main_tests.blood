@@ -1,0 +1,24 @@
+namespace mcp.example
+
+test "echo example advertises a schema and validates tool inputs" {
+    let app = Echo {}
+    let tools = app.list_tools()
+    assert tools.len() == 1
+    assert tools[0].input_schema.is_object()
+    let reply = app.call_tool("echo", std.json.Value.parse(r#"{"text":"hello"}"#)?)?
+    assert !reply.is_error
+    assert app.call_tool("echo", mcp.empty_object())?.is_error
+    assert (try app.call_tool("missing", mcp.empty_object())).is_err()
+}
+
+test "echo example exposes readable resources and usable prompts" {
+    let app = Echo {}
+    assert app.list_resources().len() == 2
+    assert app.read_resource("memory://hello")?.contents[0].as_text() == .Some("Hello from Blood!")
+    let bytes: Vec<u8> = [0, 255, 128, 10]
+    assert app.read_resource("memory://bytes")?.contents[0].bytes()? == bytes
+    assert (try app.read_resource("memory://missing")).is_err()
+    assert app.list_prompts().len() == 1
+    assert app.get_prompt("greet", std.json.Value.parse(r#"{"name":"Ada"}"#)?)?.messages.len() == 1
+    assert (try app.get_prompt("missing", mcp.empty_object())).is_err()
+}

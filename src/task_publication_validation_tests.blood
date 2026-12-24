@@ -1,0 +1,70 @@
+namespace mcp
+
+priv fn completed_publication_task() -> tasks.Task {
+    tasks.Task { task_id: "completed-task", status: .Completed,
+        created_at: "2026-12-24T00:00:00Z", last_updated_at: "2026-12-24T00:00:00Z",
+        ttl_ms: .None, result: .Some(empty_object()) }
+}
+
+test "invalid completed task publication preserves matching and unrelated subscriptions" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let good = completed_publication_task()
+        task_delivery_listen(mut server, jsonrpc.Id.str("first"), NotificationFilter { task_ids: .Some([good.task_id.clone()]) }, .None)?
+        task_delivery_listen(mut server, jsonrpc.Id.int(2), NotificationFilter { task_ids: .Some([good.task_id.clone()]) }, .None)?
+        task_delivery_listen(mut server, jsonrpc.Id.int(3), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
+        task_delivery_listen(mut server, jsonrpc.Id.int(4), NotificationFilter { task_ids: .Some(["other-task"]) }, .None)?
+        for raw in ["null", r#""invalid-result""#, "[]", "[{}]", "true", "123", "0.5"] {
+            let malformed = good.clone()
+            malformed.result = .Some(std.json.Value.parse(raw)?)
+            let publication = try server.publish(Change.Task(malformed))
+            assert publication is .Err(error) && error.code == -32602 && error.message.contains("result")
+            assert server.subscription_count() == 4
+            let tools = server.publish(.Tools)?
+            assert tools.len() == 1
+            assert task_delivery_id(tools[0])? == jsonrpc.Id.int(3)
+            let delivered = server.publish(Change.Task(good.clone()))?
+            assert delivered.len() == 2
+            for frame in delivered {
+                let .Notification(note) = jsonrpc.parse_message(frame)? else { fail jsonrpc.RpcError.internal_error("Expected a task notification") }
+                assert note.method == "notifications/tasks"
+                let task = note.decode_params<tasks.Task>()?
+                assert task.status == .Completed
+                assert task.result is .Some(value) && value.is_object()
+            }
+        }
+        let other = good.clone()
+        other.task_id = "other-task"
+        let messages = server.publish(Change.Task(other))?
+        assert messages.len() == 1
+        assert task_delivery_id(messages[0])? == jsonrpc.Id.int(4)
+        assert server.subscription_count() == 4
+    }
+}
+
+test "client rejects malformed completed task notifications without closing a valid task subscription" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = test_client()
+        let (discovery, request) = c.discover()?
+        c.receive<DiscoverResult>(server.handle_str(request) ?? "", discovery)?
+        c.enable_extension(tasks.ID)?
+        let good = completed_publication_task()
+        let (id, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some([good.task_id.clone()]) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        for raw in ["null", r#""wrong""#, "[]", "false", "42"] {
+            let malformed = good.clone()
+            malformed.result = .Some(std.json.Value.parse(raw)?)
+            let notification = termination_note("notifications/tasks", id, to_value(malformed)?)?
+            let received = try c.receive_notification(notification)
+            assert received is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1
+            assert server.subscription_count() == 1
+        }
+        let delivered = server.publish(Change.Task(good))?
+        assert delivered.len() == 1
+        assert c.receive_notification(delivered[0])?.is_some()
+        for frame in server.close_subscriptions() { c.receive<Empty>(frame, id)? }
+        assert c.pending_count() == 0
+    }
+}

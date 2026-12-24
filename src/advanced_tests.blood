@@ -1,0 +1,151 @@
+namespace mcp
+
+@derive(Copy)
+priv struct StrictHandler {
+    priv calls: u64 = 0,
+}
+
+impl Handler for StrictHandler {
+    fn list_tools(_h: Self) -> Vec<Tool> {
+        let input = std.json.Value.parse(r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#) ?? empty_object()
+        [Tool { name: "strict", description: "strict", input_schema: input.clone(), output_schema: .Some(empty_object()) },
+            Tool { name: "second", description: "second", input_schema: input.clone() },
+            Tool { name: "third", description: "third", input_schema: input.clone() }]
+    }
+    fn call_tool(mut h: Self, _name: str, arguments: std.json.Value) -> CallToolResult fails { jsonrpc.RpcError } {
+        h.calls += 1
+        let result = CallToolResult.text(string_argument(arguments, "text")?)
+        result.structured_content = .Some(arguments.clone())
+        result
+    }
+    fn list_resources(_h: Self) -> Vec<Resource> { [] }
+    fn read_resource(mut _h: Self, uri: str) -> ReadResourceResult fails { jsonrpc.RpcError } {
+        ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {}, contents: [ResourceContents.from_text(uri, "template contents", "")] }
+    }
+    fn list_resource_templates(_h: Self) -> Vec<ResourceTemplate> {
+        [ResourceTemplate { name: "items", uri_template: "memory://items/{id}" }]
+    }
+    fn list_prompts(_h: Self) -> Vec<Prompt> { [] }
+    fn get_prompt(mut _h: Self, _name: str, _arguments: std.json.Value) -> GetPromptResult fails { jsonrpc.RpcError } {
+        fail jsonrpc.RpcError.invalid_params("Unknown prompt")
+    }
+    fn complete(mut _h: Self, params: CompleteParams) -> CompleteResult fails { jsonrpc.RpcError } {
+        CompleteResult { result: ResultInfo {}, completion: Completion { values: ["${params.argument.value}-one"] } }
+    }
+}
+
+priv fn strict_server() -> Server<StrictHandler> {
+    Server.new(Implementation { name: "strict", version: "1" }, Features {
+        tools: true, resources: true, completions: true, subscriptions: true,
+    }, StrictHandler {})
+}
+
+test "server validates tool arguments automatically before invoking application" {
+    provide { schema.Native } {
+        let s = strict_server()
+        let raw = s.handle_str(test_request("tools/call", r#"{"name":"strict","arguments":{"text":3}}"#)?) ?? ""
+        assert jsonrpc.parse_response(raw)?.decode_result<CallToolResult>()?.is_error
+        assert s.handler.calls == 0
+        let raw = s.handle_str(test_request("tools/call", r#"{"name":"strict","arguments":{"text":"ok"}}"#)?) ?? ""
+        assert !jsonrpc.parse_response(raw)?.decode_result<CallToolResult>()?.is_error
+        assert s.handler.calls == 1
+    }
+}
+
+test "effectful operation callbacks can access host filesystem effects" {
+    provide { schema.Native, std.sys.MemFs } {
+        let s = strict_server()
+        let request = test_request("tools/call", r#"{"name":"strict","arguments":{"text":"ok"}}"#)?
+        let raw = s.handle_with(request) { _h, context =>
+            std.sys.write_text("/effect-proof", context.method)?
+            let result = CallToolResult.text("wrote file")
+            result.structured_content = .Some(empty_object())
+            .Ok(OperationResult.Tool(result))
+        }? ?? std.bytes.Bytes.new()
+        assert std.sys.Fs.read_text("/effect-proof")? == "tools/call"
+        assert jsonrpc.parse_response_bytes(raw)?.is_ok()
+    }
+}
+
+test "pagination templates and completions use modern wire shapes" {
+    provide { schema.Native } {
+        let s = strict_server()
+        s.set_page_size(1)?
+        let raw = s.handle_str(test_request("tools/list", "{}")?) ?? ""
+        let first = jsonrpc.parse_response(raw)?.decode_result<ListToolsResult>()?
+        assert first.tools.len() == 1
+        let .Some(cursor) = first.next_cursor else {
+            assert false
+            return
+        }
+        let params = std.json.object()
+        params.push("cursor", .Str(cursor))
+        let raw = s.handle_str(test_request("tools/list", params.finish().encode())?) ?? ""
+        assert jsonrpc.parse_response(raw)?.decode_result<ListToolsResult>()?.tools[0].name == "second"
+        let raw = s.handle_str(test_request("resources/templates/list", "{}")?) ?? ""
+        assert jsonrpc.parse_response(raw)?.decode_result<ListResourceTemplatesResult>()?.resource_templates.len() == 1
+        let raw = s.handle_str(test_request("completion/complete", r#"{"ref":{"type":"ref/resource","uri":"memory://items/{id}"},"argument":{"name":"id","value":"a"}}"#)?) ?? ""
+        assert jsonrpc.parse_response(raw)?.decode_result<CompleteResult>()?.completion.values[0] == "a-one"
+    }
+}
+
+test "subscriptions acknowledge first filter changes and cancel silently" {
+    provide { schema.Native } {
+        let s = strict_server()
+        let request = test_request("subscriptions/listen", r#"{"notifications":{"toolsListChanged":true,"promptsListChanged":true,"resourceSubscriptions":["memory://one"]}}"#)?
+        let raw = s.handle_str(request) ?? ""
+        assert raw.contains("notifications/subscriptions/acknowledged")
+        assert !raw.contains("promptsListChanged")
+        assert s.subscription_count() == 1
+        assert s.publish(.Tools)?.len() == 1
+        assert s.publish(.Prompts)?.len() == 0
+        assert s.publish(Change.Resource("memory://one"))?.len() == 1
+        assert s.publish(Change.Resource("memory://two"))?.is_empty()
+        assert s.handle_str(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#).is_none()
+        assert s.subscription_count() == 0
+        assert s.publish(.Tools)?.is_empty()
+    }
+}
+
+test "MRTR server enforces capabilities and handles stateless retries" {
+    provide { schema.Native } {
+        let s = strict_server()
+        let requests = std.json.Value.parse(r#"{"confirm":{"method":"elicitation/create","params":{"mode":"form","message":"Continue?","requestedSchema":{"type":"object","properties":{}}}}}"#)?
+        let request = test_request("tools/call", r#"{"name":"strict","arguments":{"text":"ok"}}"#)?
+        let raw = s.handle_with(request) { _h, _context =>
+            .Ok(OperationResult.InputRequired(InputRequiredResult {
+                result_type: .InputRequired, request_state: .Some("opaque"),
+                input_requests: .Some(requests.clone()),
+            }))
+        } ?? std.bytes.Bytes.new()
+        let error = jsonrpc.parse_response_bytes(raw)?.error()
+        assert error is .Some(e) && e.code == -32021
+        let request = request.replace(r#""io.modelcontextprotocol/clientCapabilities":{}"#, r#""io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}}"#)
+        let raw = s.handle_with(request) { _h, _context =>
+            .Ok(OperationResult.InputRequired(InputRequiredResult {
+                result_type: .InputRequired, request_state: .Some("opaque"),
+                input_requests: .Some(requests.clone()),
+            }))
+        } ?? std.bytes.Bytes.new()
+        assert jsonrpc.parse_response_bytes(raw)?.decode_result<InputRequiredResult>()?.request_state == .Some("opaque")
+        let retry = test_request("tools/call", r#"{"name":"strict","arguments":{"text":"ok"},"inputResponses":{"confirm":{"action":"accept"}},"requestState":"opaque"}"#)?
+        let raw = s.handle_with(retry) { _h, context =>
+            assert context.request_state() == .Some("opaque")
+            assert context.input_responses().get_view("confirm").is_some()
+            let result = CallToolResult.text("confirmed")
+            result.structured_content = .Some(empty_object())
+            .Ok(OperationResult.Tool(result))
+        } ?? std.bytes.Bytes.new()
+        assert jsonrpc.parse_response_bytes(raw)?.is_ok()
+    }
+}
+
+test "progress is opt in and strictly monotonic" {
+    let context = RequestContext { id: jsonrpc.Id.int(1), method: "tools/call", params: empty_object(),
+        meta: RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object() } }
+    assert context.progress(1.0, .None, "ignored")?.is_none()
+    context.meta.progress_token = .Some(jsonrpc.Id.str("token"))
+    assert context.progress(1.0, .Some(10.0), "started")?.is_some()
+    assert (try context.progress(1.0, .None, "duplicate")).is_err()
+    assert context.progress(2.0, .None, "next")?.is_some()
+}

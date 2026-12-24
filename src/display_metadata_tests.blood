@@ -1,0 +1,255 @@
+namespace mcp
+
+priv fn display_implementation() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"name":"display-peer","version":"1","title":"Display peer ✨","icons":[{"src":"data:image/png;base64,AA==","mimeType":"image/png","sizes":["16x16","any"],"theme":"dark"},{"src":"custom:light","theme":"light"}],"description":"Peer description","websiteUrl":"https://example.test/peer"}"#)?
+}
+priv fn display_tool() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"name":"bound","description":"Tool description","inputSchema":{"type":"object"},"outputSchema":{"type":"integer"},"title":"Tool display","icons":[{"src":"custom:tool-icon","mimeType":"image/svg+xml","sizes":["any"],"theme":"light"}],"annotations":{"title":"Annotation fallback","readOnlyHint":true},"_meta":{"example.test/display":[null,0.5]}}"#)?
+}
+priv fn assert_display_fields(expected: std.json.Value, actual: std.json.Value, fields: Vec<str>)
+    needs { std.r#test.Asserts } fails { NotFound } {
+    for field in fields {
+        if expected.get_view(field) is .Some(value) {
+            assert actual.get_view(field).is_some()
+            assert actual.get(field)? == value.to_owned()
+        } else { assert actual.get_view(field).is_none() }
+    }
+}
+priv fn display_tools_page(tool: std.json.Value) -> std.json.Value fails { std.json.Bad, jsonrpc.RpcError } {
+    let tools: Vec<std.json.Value> = [tool.clone()]
+    control_field(envelope_tools()?, "tools", .Some(to_value(tools)?))
+}
+
+test "implementation optional titles icons descriptions and website URLs survive direct typed round trips" {
+    let original = display_implementation()?
+    let decoded = std.json.decode<Implementation>(original.encode())?
+    assert_display_fields(original, to_value(decoded)?, ["name", "version", "title", "icons", "description", "websiteUrl"])?
+}
+test "implementation metadata preserves absent versus explicitly empty title icons and icon optionals" {
+    let base = std.json.Value.parse(r#"{"name":"peer","version":"1"}"#)?
+    let cases: Vec<std.json.Value> = [base.clone(),
+        control_field(base, "title", .Some(.Str(""))),
+        control_field(base, "icons", .Some(std.json.Value.parse("[]")?)),
+        control_field(base, "icons", .Some(std.json.Value.parse(r#"[{"src":"custom:empty","mimeType":"","sizes":[]}]"#)?))]
+    for original in cases {
+        let decoded = std.json.decode<Implementation>(original.encode())?
+        assert_display_fields(original, to_value(decoded)?, ["title", "icons", "description", "websiteUrl"])?
+    }
+}
+test "tool optional titles icons and metadata survive direct typed round trips" {
+    let original = display_tool()?
+    let decoded = std.json.decode<Tool>(original.encode())?
+    assert_display_fields(original, to_value(decoded)?, ["name", "description", "inputSchema", "outputSchema", "title", "icons", "annotations", "_meta"])?
+}
+test "typed discovery receipt preserves optional implementation display metadata" {
+    provide { schema.Native } {
+        let c = test_client()
+        let original = display_implementation()?
+        let metadata = control_field(empty_object(), "io.modelcontextprotocol/serverInfo", .Some(original.clone()))
+        let body = control_field(declaration_discovery(empty_object())?, "_meta", .Some(metadata))
+        let (id, _request) = c.discover()?
+        let .Complete(result) = c.receive<DiscoverResult>(envelope_wire(id, body)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing discovery") }
+        let .Some(meta) = result.result.meta else { fail jsonrpc.RpcError.internal_error("Missing result metadata") }
+        let .Some(info) = meta.server_info else { fail jsonrpc.RpcError.internal_error("Missing server identity") }
+        assert_display_fields(original, to_value(info)?, ["title", "icons", "description", "websiteUrl"])?
+    }
+}
+test "client request emission retains optional implementation display fields in client info" {
+    provide { schema.Native } {
+        let original = display_implementation()?
+        let c = Client.new(std.json.decode<Implementation>(original.encode())?)
+        let (_id, raw) = c.list_tools()?
+        let .Request(request) = jsonrpc.parse_message(raw)? else { fail jsonrpc.RpcError.internal_error("Missing request") }
+        let params = request.decode_params<std.json.Value>()?
+        let info = params.get("_meta")?.get("io.modelcontextprotocol/clientInfo")?
+        assert_display_fields(original, info, ["name", "version", "title", "icons", "description", "websiteUrl"])?
+    }
+}
+test "server discovery and ordinary reply emission preserve configured implementation display metadata" {
+    provide { schema.Native } {
+        let original = display_implementation()?
+        let server = Server.new(std.json.decode<Implementation>(original.encode())?, Features { tools: true }, TestHandler {})
+        for method in ["server/discover", "tools/list"] {
+            let reply = jsonrpc.parse_response(server.handle_str(test_request(method, "{}")?) ?? "")?.decode_result<std.json.Value>()?
+            let info = reply.get("_meta")?.get("io.modelcontextprotocol/serverInfo")?
+            assert_display_fields(original, info, ["title", "icons", "description", "websiteUrl"])?
+        }
+    }
+}
+test "server tool emission and typed client list receipt preserve titles icons and descriptor metadata" {
+    provide { schema.Native } {
+        let original = display_tool()?
+        let tool = std.json.decode<Tool>(original.encode())?
+        let server = Server.new(Implementation { name: "display-server", version: "1" }, Features { tools: true }, PayloadHandler { tools: [tool] })
+        let c = test_client()
+        let (id, request) = c.list_tools()?
+        let raw = server.handle_str(request) ?? ""
+        let emitted = jsonrpc.parse_response(raw)?.decode_result<std.json.Value>()?.get("tools")?.at(0)?
+        assert_display_fields(original, emitted, ["title", "icons", "_meta"])?
+        let .Complete(result) = c.receive<ListToolsResult>(raw, id)? else { fail jsonrpc.RpcError.internal_error("Missing tools page") }
+        assert_display_fields(original, to_value(result.tools[0])?, ["title", "icons", "annotations", "_meta"])?
+    }
+}
+test "validated tool catalogs and asynchronous snapshots retain optional display fields" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let original = display_tool()?
+        let (page, _request) = c.list_tools()?
+        c.receive<Empty>(envelope_wire(page, display_tools_page(original)?)?, page)?
+        assert_display_fields(original, to_value(c.tool_catalog[0])?, ["title", "icons", "_meta"])?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        let replacement = control_field(original, "title", .Some(.Str("New display only")))
+        c.set_tools([std.json.decode<Tool>(replacement.encode())?])?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("display-task"))?)?, call)? is .Task(_)
+        let .Some(context) = c.task_tool_context("display-task") else { fail jsonrpc.RpcError.internal_error("Missing task context") }
+        assert_display_fields(original, to_value(context.descriptor)?, ["title", "icons", "_meta"])?
+        let restored = task_get_client()?
+        restored.restore_task_tool_context(std.json.decode<ToolTaskContext>(std.json.encode(context))?)?
+        let .Some(context) = restored.task_tool_context("display-task") else { fail jsonrpc.RpcError.internal_error("Missing restored context") }
+        assert_display_fields(original, to_value(context.descriptor)?, ["title", "icons", "_meta"])?
+    }
+}
+
+test "typed icon constructors preserve theme MIME and empty optional values without extra wire tags" {
+    let icon = Icon { src: "custom:typed", mime_type: .Some(""), sizes: .Some([]), theme: .Some(.Dark) }
+    let value = to_value(icon)?
+    assert value.get("src")?.as_str() == .Some("custom:typed")
+    assert value.get("mimeType")?.as_str() == .Some("")
+    assert value.get("sizes")?.is_array() && value.get("sizes")?.len() == 0
+    assert value.get("theme")?.as_str() == .Some("dark") && value.get_view("type").is_none()
+    assert std.json.decode<Icon>(value.encode())? == icon
+    let info = Implementation { name: "typed", version: "1", title: .Some(""), icons: .Some([icon.clone()]), description: .Some(""), website_url: .Some("") }
+    let value = to_value(info)?
+    assert value.get("title")?.as_str() == .Some("") && value.get("description")?.as_str() == .Some("")
+    assert value.get("websiteUrl")?.as_str() == .Some("")
+    assert std.json.decode<Implementation>(value.encode())?.icons == .Some([icon])
+}
+
+test "tool display metadata preserves absent versus explicitly empty fields" {
+    let base = std.json.Value.parse(r#"{"name":"plain","inputSchema":{"type":"object"}}"#)?
+    let cases: Vec<std.json.Value> = [base.clone(),
+        control_field(base, "title", .Some(.Str(""))),
+        control_field(base, "icons", .Some(std.json.Value.parse("[]")?)),
+        control_field(base, "_meta", .Some(empty_object()))]
+    for original in cases {
+        let value = to_value(std.json.decode<Tool>(original.encode())?)?
+        assert_display_fields(original, value, ["title", "icons", "_meta"])?
+    }
+}
+
+test "server typed request metadata receives all configured implementation display values" {
+    provide { schema.Native } {
+        let original = display_implementation()?
+        let c = Client.new(std.json.decode<Implementation>(original.encode())?)
+        let s = test_server()
+        let (id, request) = c.call_tool("echo", std.json.Value.parse(r#"{"text":"ok"}"#)?)?
+        let seen: u64 = 0
+        let .Some(reply) = s.handle_with(request) { _h, context =>
+            let .Some(info) = context.meta.client_info else { fail jsonrpc.RpcError.internal_error("Missing client info") }
+            assert_display_fields(original, to_value(info)?, ["title", "icons", "description", "websiteUrl"])?
+            seen += 1
+            .Ok(OperationResult.Tool(CallToolResult.text("ok")))
+        }? else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert seen == 1 && c.receive<CallToolResult>(reply, id)? is .Complete(_)
+    }
+}
+
+test "malformed optional client implementation values cannot disappear into nullable typed fields" {
+    provide { schema.Native } {
+        let server = test_server()
+        let seen: u64 = 0
+        for (field, raw) in [("title", "null"), ("icons", "null"), ("description", "null"), ("websiteUrl", "null"),
+            ("icons", r#"[{"src":"custom:x","mimeType":null}]"#),
+            ("icons", r#"[{"src":"custom:x","sizes":null}]"#),
+            ("icons", r#"[{"src":"custom:x","theme":null}]"#),
+            ("icons", r#"[{"src":"custom:x","theme":"automatic"}]"#)] {
+            let info = control_field(display_implementation()?, field, .Some(std.json.Value.parse(raw)?))
+            let meta = to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object() })?
+            let meta = control_field(meta, "io.modelcontextprotocol/clientInfo", .Some(info))
+            let params = control_field(std.json.Value.parse(r#"{"name":"echo","arguments":{"text":"ok"}}"#)?, "_meta", .Some(meta))
+            let request = jsonrpc.encode_request(jsonrpc.Request.with_params(jsonrpc.Id.int(31), "tools/call", params)?)?
+            let .Some(reply) = server.handle_with(request) { _h, _context =>
+                seen += 1
+                .Ok(OperationResult.Tool(CallToolResult.text("must not run")))
+            } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32602
+            assert seen == 0
+        }
+    }
+}
+
+test "invalid tool display fields reject atomically before catalog replacement or exposure" {
+    provide { schema.Native } {
+        let c = test_client()
+        let original = display_tool()?
+        c.set_tools([std.json.decode<Tool>(original.encode())?])?
+        let before = to_value(c.tool_catalog)?
+        for (field, raw) in [("title", "null"), ("title", "1"), ("icons", "null"),
+            ("icons", r#"[{"src":"custom:x","mimeType":null}]"#),
+            ("icons", r#"[{"src":"custom:x","sizes":[1]}]"#),
+            ("icons", r#"[{"src":"custom:x","theme":"automatic"}]"#), ("_meta", "null")] {
+            let bad = control_field(original, field, .Some(std.json.Value.parse(raw)?))
+            let (page, _request) = c.list_tools()?
+            let rejected = try c.receive<Empty>(envelope_wire(page, display_tools_page(bad)?)?, page)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+            assert to_value(c.tool_catalog)? == before && c.pending_count() == 0
+        }
+    }
+}
+
+test "icon enum codecs reject unknown theme types while raw future fields remain untouched" {
+    for raw in [r#"{}"#, r#"{"src":false}"#, r#"{"src":"custom:x","theme":"automatic"}"#,
+        r#"{"src":"custom:x","theme":42}"#, r#"{"src":"custom:x","sizes":[false]}"#] {
+        assert (try std.json.decode<Icon>(raw)).is_err()
+    }
+    provide { schema.Native } {
+        let c = test_client()
+        let tool = display_tool()?
+        let icon = std.json.Value.parse(r#"{"src":"custom:future","future":{"value":[null,0.5]}}"#)?
+        let icons: Vec<std.json.Value> = [icon]
+        let tool = control_field(tool, "icons", .Some(.List(icons.items)))
+        let page = display_tools_page(tool)?
+        let (id, _request) = c.list_tools()?
+        assert c.receive<std.json.Value>(envelope_wire(id, page)?, id)? is .Complete(value) && value == page
+    }
+}
+
+test "display titles and icon URLs do not rename tools advertise capabilities or grant authority" {
+    provide { schema.Native } {
+        let info = std.json.decode<Implementation>(display_implementation()?.encode())?
+        let tool = std.json.decode<Tool>(display_tool()?.encode())?
+        let server = Server.new(info.clone(), Features { tools: true }, PayloadHandler { tools: [tool] })
+        let client = Client.new(info)
+        let (id, request) = client.discover()?
+        let .Complete(discovery) = client.receive<DiscoverResult>(server.handle_str(request) ?? "", id)? else { fail jsonrpc.RpcError.internal_error("Missing discovery") }
+        assert discovery.capabilities.resources.is_none() && discovery.capabilities.prompts.is_none()
+        assert client.capabilities.len() == 0 && !client.extension_enabled(tasks.ID)
+        let (id, request) = client.call_tool("Tool display", empty_object())?
+        let rejected = try client.receive<CallToolResult>(server.handle_str(request) ?? "", id)
+        assert rejected is .Err(error) && error.kind == .RemoteError && error.code == -32602
+        assert client.pending_count() == 0
+    }
+}
+
+test "display metadata is owned and cosmetic catalog changes cannot rebind task validation" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let original = display_tool()?
+        let caller = std.json.decode<Tool>(original.encode())?
+        c.set_tools([caller.clone()])?
+        caller.title = .Some("Caller mutation")
+        caller.icons = .Some([Icon { src: "custom:caller-mutation" }])
+        assert_display_fields(original, to_value(c.tool_catalog[0])?, ["title", "icons", "_meta"])?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("cosmetic-task"))?)?, call)? is .Task(_)
+        c.set_tools([caller])?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("cosmetic-task"))?)?, call)? is .Task(_)
+        let .Some(saved) = c.task_tool_context("cosmetic-task") else { fail jsonrpc.RpcError.internal_error("Missing original task context") }
+        assert_display_fields(original, to_value(saved.descriptor)?, ["title", "icons", "_meta"])?
+        let (get, _request) = c.request("tasks/get", async_get_params("cosmetic-task"))?
+        let rejected = try c.receive<Empty>(envelope_wire(get, to_value(async_completed("cosmetic-task", .Str("still violates integer schema"))?)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}

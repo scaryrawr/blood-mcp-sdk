@@ -1,0 +1,224 @@
+namespace mcp
+
+priv fn descriptor_display_value(kind: str) -> std.json.Value fails { std.json.Bad } {
+    let value = std.json.Value.parse(match kind {
+        "Resource" => r#"{"uri":"custom:resource","name":"resource","description":"Description","mimeType":"application/json","annotations":{"priority":0.125},"_meta":{"example.test/source":"resource"}}"#,
+        "ResourceTemplate" => r#"{"uriTemplate":"custom:resource/{id}","name":"template","description":"Description","mimeType":"application/json","annotations":{"audience":["user"]},"_meta":{"example.test/source":"template"}}"#,
+        "Prompt" => r#"{"name":"prompt","description":"Description","arguments":[{"name":"id","description":"Identifier","required":true,"title":"Identifier display"}],"_meta":{"example.test/source":"prompt"}}"#,
+        _ => r#"{"name":"id","description":"Identifier","required":true}"#,
+    })?
+    let value = control_field(value, "title", .Some(.Str("$kind display ✨")))
+    if kind == "PromptArgument" { return value }
+    control_field(value, "icons", .Some(std.json.Value.parse(r#"[{"src":"custom:dark","mimeType":"image/png","sizes":["16x16","any"],"theme":"dark"},{"src":"custom:light","theme":"light"}]"#)?))
+}
+priv fn descriptor_kind(method: str) -> str {
+    match method { "resources/list" => "Resource", "resources/templates/list" => "ResourceTemplate", _ => "Prompt" }
+}
+priv fn descriptor_display_server() -> Server<ListCatalogHandler> fails { std.json.Bad } {
+    let resource = std.json.decode<Resource>(descriptor_display_value("Resource")?.encode())?
+    let template = std.json.decode<ResourceTemplate>(descriptor_display_value("ResourceTemplate")?.encode())?
+    let prompt = std.json.decode<Prompt>(descriptor_display_value("Prompt")?.encode())?
+    let second_resource = resource.clone()
+    second_resource.name = "second-resource"
+    second_resource.uri = "custom:second-resource"
+    let second_template = template.clone()
+    second_template.name = "second-template"
+    second_template.uri_template = "custom:second-resource/{id}"
+    let second_prompt = prompt.clone()
+    second_prompt.name = "second-prompt"
+    Server.new(Implementation { name: "descriptor-display", version: "1" }, Features { resources: true, prompts: true },
+        ListCatalogHandler { resources: [resource, second_resource], templates: [template, second_template], prompts: [prompt, second_prompt] })
+}
+priv fn assert_prompt_argument_display(expected: std.json.Value, actual: std.json.Value)
+    needs { std.r#test.Asserts } fails { NotFound } {
+    let before = expected.get("arguments")?.at(0)?
+    let after = actual.get("arguments")?.at(0)?
+    assert_display_fields(before, after, ["name", "description", "required", "title"])?
+}
+
+test "resource optional title and icons survive direct typed descriptor round trips" {
+    let original = descriptor_display_value("Resource")?
+    let value = to_value(std.json.decode<Resource>(original.encode())?)?
+    assert_display_fields(original, value, ["uri", "name", "title", "icons", "description", "mimeType", "annotations", "_meta"])?
+}
+test "resource template optional title and icons survive direct typed descriptor round trips" {
+    let original = descriptor_display_value("ResourceTemplate")?
+    let value = to_value(std.json.decode<ResourceTemplate>(original.encode())?)?
+    assert_display_fields(original, value, ["uriTemplate", "name", "title", "icons", "description", "mimeType", "annotations", "_meta"])?
+}
+test "prompt optional title icons and nested argument titles survive typed descriptor round trips" {
+    let original = descriptor_display_value("Prompt")?
+    let value = to_value(std.json.decode<Prompt>(original.encode())?)?
+    assert_display_fields(original, value, ["name", "description", "title", "icons", "_meta"])?
+    assert_prompt_argument_display(original, value)?
+}
+test "prompt argument optional title survives direct typed descriptor round trips" {
+    let original = descriptor_display_value("PromptArgument")?
+    let value = to_value(std.json.decode<PromptArgument>(original.encode())?)?
+    assert_display_fields(original, value, ["name", "description", "required", "title"])?
+    assert value.get_view("icons").is_none()
+}
+test "typed descriptor list receipt retains display fields for resources templates and prompts" {
+    provide { schema.Native } {
+        let c = test_client()
+        for method in ["resources/list", "resources/templates/list", "prompts/list"] {
+            let original = descriptor_display_value(descriptor_kind(method))?
+            let body = list_payload_page(method, original)?
+            let (id, _request) = c.request(method, empty_object())?
+            let actual = if method == "resources/list" {
+                let .Complete(result) = c.receive<ListResourcesResult>(envelope_wire(id, body)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing resources") }
+                to_value(result.resources[0])?
+            } else if method == "resources/templates/list" {
+                let .Complete(result) = c.receive<ListResourceTemplatesResult>(envelope_wire(id, body)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing templates") }
+                to_value(result.resource_templates[0])?
+            } else {
+                let .Complete(result) = c.receive<ListPromptsResult>(envelope_wire(id, body)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing prompts") }
+                to_value(result.prompts[0])?
+            }
+            assert_display_fields(original, actual, ["title", "icons", "_meta"])?
+            if method == "prompts/list" { assert_prompt_argument_display(original, actual)? }
+        }
+        assert c.pending_count() == 0
+    }
+}
+test "server descriptor emission retains configured titles icons and nested argument titles" {
+    provide { schema.Native } {
+        let server = descriptor_display_server()?
+        for method in ["resources/list", "resources/templates/list", "prompts/list"] {
+            let original = descriptor_display_value(descriptor_kind(method))?
+            let body = jsonrpc.parse_response(server.handle_str(test_request(method, "{}")?) ?? "")?.decode_result<std.json.Value>()?
+            let actual = body.get(list_payload_field(method))?.at(0)?
+            assert_display_fields(original, actual, ["title", "icons", "_meta"])?
+            if method == "prompts/list" { assert_prompt_argument_display(original, actual)? }
+        }
+    }
+}
+test "paginated server and typed client descriptor paths preserve display metadata on every page" {
+    provide { schema.Native } {
+        let server = descriptor_display_server()?
+        server.set_page_size(1)?
+        let c = test_client()
+        for method in ["resources/list", "resources/templates/list", "prompts/list"] {
+            let expected = descriptor_display_value(descriptor_kind(method))?
+            let params = empty_object()
+            for page in 0..2 {
+                let (id, request) = c.request(method, params)?
+                let wire = server.handle_str(request) ?? ""
+                let (actual, next) = if method == "resources/list" {
+                    let .Complete(result) = c.receive<ListResourcesResult>(wire, id)? else { fail jsonrpc.RpcError.internal_error("Missing resources") }
+                    assert result.resources.len() == 1
+                    (to_value(result.resources[0])?, result.next_cursor.clone())
+                } else if method == "resources/templates/list" {
+                    let .Complete(result) = c.receive<ListResourceTemplatesResult>(wire, id)? else { fail jsonrpc.RpcError.internal_error("Missing templates") }
+                    assert result.resource_templates.len() == 1
+                    (to_value(result.resource_templates[0])?, result.next_cursor.clone())
+                } else {
+                    let .Complete(result) = c.receive<ListPromptsResult>(wire, id)? else { fail jsonrpc.RpcError.internal_error("Missing prompts") }
+                    assert result.prompts.len() == 1
+                    (to_value(result.prompts[0])?, result.next_cursor.clone())
+                }
+                assert_display_fields(expected, actual, ["title", "icons", "_meta"])?
+                if method == "prompts/list" { assert_prompt_argument_display(expected, actual)? }
+                if page == 0 {
+                    assert next.is_some()
+                    params = control_field(empty_object(), "cursor", .Some(.Str(next.unwrap_or(""))))
+                } else { assert next.is_none() }
+            }
+        }
+        assert c.pending_count() == 0
+    }
+}
+test "descriptor title and applicable icon fields preserve absent versus explicitly empty values" {
+    for kind in ["Resource", "ResourceTemplate", "Prompt", "PromptArgument"] {
+        let base = control_field(control_field(descriptor_display_value(kind)?, "title", .None), "icons", .None)
+        let cases: Vec<std.json.Value> = [base.clone(), control_field(base, "title", .Some(.Str("")))]
+        if kind != "PromptArgument" { cases.push(control_field(base, "icons", .Some(std.json.Value.parse("[]")?))) }
+        for original in cases {
+            let value = match kind {
+                "Resource" => to_value(std.json.decode<Resource>(original.encode())?)?,
+                "ResourceTemplate" => to_value(std.json.decode<ResourceTemplate>(original.encode())?)?,
+                "Prompt" => to_value(std.json.decode<Prompt>(original.encode())?)?,
+                _ => to_value(std.json.decode<PromptArgument>(original.encode())?)?,
+            }
+            assert_display_fields(original, value, ["title", "icons"])?
+        }
+    }
+}
+
+test "typed descriptor display constructors use standard icon objects and default omitted fields" {
+    let icon = Icon { src: "custom:descriptor", mime_type: .Some("image/png"), sizes: .Some(["any"]), theme: .Some(.Light) }
+    let resource = Resource { uri: "custom:r", name: "r", title: .Some(""), icons: .Some([icon.clone()]) }
+    let template = ResourceTemplate { uri_template: "custom:{id}", name: "t", title: .Some("Template"), icons: .Some([]) }
+    let argument = PromptArgument { name: "id", title: .Some("Identifier"), required: true }
+    let prompt = Prompt { name: "p", title: .Some("Prompt"), icons: .Some([icon.clone()]), arguments: [argument] }
+    let value = to_value(resource)?
+    assert value.get("title")?.as_str() == .Some("")
+    assert std.json.decode<Resource>(value.encode())?.icons == .Some([icon.clone()])
+    let value = to_value(template)?
+    assert value.get("icons")?.is_array() && value.get("icons")?.len() == 0
+    assert std.json.decode<ResourceTemplate>(value.encode())?.title == .Some("Template")
+    let value = to_value(prompt)?
+    let restored = std.json.decode<Prompt>(value.encode())?
+    assert restored.icons == .Some([icon]) && restored.arguments[0].title == .Some("Identifier") && restored.arguments[0].required
+    assert to_value(restored.arguments[0])?.get_view("icons").is_none()
+    assert to_value(Resource { uri: "custom:plain", name: "plain" })?.get_view("title").is_none()
+    assert to_value(ResourceTemplate { uri_template: "custom:{id}", name: "plain" })?.get_view("icons").is_none()
+    assert to_value(Prompt { name: "plain" })?.get_view("icons").is_none()
+    assert to_value(PromptArgument { name: "plain" })?.get_view("title").is_none()
+}
+
+test "typed descriptor display values are owned and keep their original identity fields" {
+    let original = descriptor_display_value("Resource")?
+    let first = std.json.decode<Resource>(original.encode())?
+    let second = first.clone()
+    second.title = .Some("Renamed display only")
+    second.icons = .Some([Icon { src: "custom:changed" }])
+    assert first.uri == second.uri && first.name == second.name
+    assert_display_fields(original, to_value(first)?, ["title", "icons"])?
+    assert second.title == .Some("Renamed display only")
+    let template = std.json.decode<ResourceTemplate>(descriptor_display_value("ResourceTemplate")?.encode())?
+    let changed = template.clone()
+    changed.title = .Some("Other template label")
+    assert changed.uri_template == template.uri_template && changed.name == template.name
+    let prompt = std.json.decode<Prompt>(descriptor_display_value("Prompt")?.encode())?
+    let changed = prompt.clone()
+    changed.title = .Some("Other prompt label")
+    changed.arguments[0].title = .Some("Other argument label")
+    assert changed.name == prompt.name && changed.arguments[0].name == prompt.arguments[0].name
+    assert prompt.arguments[0].title == .Some("Identifier display")
+}
+
+test "malformed nullable descriptor display fields still reject before typed list exposure" {
+    provide { schema.Native } {
+        for method in ["resources/list", "resources/templates/list", "prompts/list"] {
+            let original = descriptor_display_value(descriptor_kind(method))?
+            for (field, raw) in [("title", "null"), ("icons", "null"),
+                ("icons", r#"[{"src":"custom:x","theme":null}]"#),
+                ("icons", r#"[{"src":"custom:x","mimeType":42}]"#)] {
+                let bad = list_payload_page(method, control_field(original, field, .Some(std.json.Value.parse(raw)?)))?
+                if method == "resources/list" { assert_bad_core_payload<ListResourcesResult>(method, bad)? }
+                else if method == "resources/templates/list" { assert_bad_core_payload<ListResourceTemplatesResult>(method, bad)? }
+                else { assert_bad_core_payload<ListPromptsResult>(method, bad)? }
+            }
+        }
+        let prompt = descriptor_display_value("Prompt")?
+        let argument = std.json.Value.parse(r#"{"name":"id","title":null}"#)?
+        let arguments: Vec<std.json.Value> = [argument]
+        let prompt = control_field(prompt, "arguments", .Some(.List(arguments.items)))
+        assert_bad_core_payload<ListPromptsResult>("prompts/list", list_payload_page("prompts/list", prompt)?)?
+    }
+}
+
+test "raw descriptor fields remain unchanged when typed title and icon support is available" {
+    provide { schema.Native } {
+        let c = test_client()
+        for method in ["resources/list", "resources/templates/list", "prompts/list"] {
+            let original = descriptor_display_value(descriptor_kind(method))?
+            let original = control_field(original, "future", .Some(std.json.Value.parse(r#"{"value":[null,0.5]}"#)?))
+            let body = list_payload_page(method, original)?
+            let (id, _request) = c.request(method, empty_object())?
+            assert c.receive<std.json.Value>(envelope_wire(id, body)?, id)? is .Complete(value) && value == body
+        }
+        assert c.pending_count() == 0
+    }
+}

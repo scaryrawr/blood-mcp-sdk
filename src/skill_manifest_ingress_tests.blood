@@ -1,0 +1,368 @@
+namespace mcp.skills
+
+priv fn remote_entry() -> Skill needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let catalog = Catalog.new()
+    catalog.register("skill://review", [File.text("SKILL.md", sample())])?
+}
+
+priv fn manifest_files(entry: Skill) -> Vec<ManifestFile> fails { std.json.Bad } {
+    std.json.decode<Vec<ManifestFile>>(entry.resources.encode())?
+}
+
+priv fn with_manifest(entry: Skill, files: Vec<ManifestFile>) -> Skill fails { jsonrpc.RpcError } {
+    let changed = entry.clone()
+    changed.resources = mcp.to_value(files)?
+    changed
+}
+
+priv fn with_raw_file(entry: Skill, file: std.json.Value) -> Skill fails { std.json.Bad } {
+    let changed = entry.clone()
+    let resources = std.buf.new<std.json.Value>()
+    let .List(existing) = entry.resources else { fail std.json.Bad { at: 0, expected: "manifest", found: .Other } }
+    for i in 0..existing.len() { resources.push(existing[i].clone()) }
+    resources.push(file.clone())
+    changed.resources = .List(move resources)
+    changed
+}
+
+priv fn remote_client() -> mcp.Client needs { mcp.schema.Native } fails { jsonrpc.Error } {
+    let c = mcp.Client.new(mcp.Implementation { name: "manifest-client", version: "1" })
+    let (id, _request) = c.discover()?
+    let extensions = std.json.object()
+    extensions.push(ID, mcp.empty_object())
+    let result = mcp.DiscoverResult { result: mcp.ResultInfo {}, cache: mcp.CacheInfo {}, supported_versions: [mcp.PROTOCOL_VERSION],
+        capabilities: mcp.Capabilities { resources: .Some(mcp.ResourceCapability {}), extensions: .Some(extensions.finish()) } }
+    c.receive<mcp.DiscoverResult>(jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), result))?, id)?
+    c.enable_extension(ID)?
+    c
+}
+
+priv fn remote_result(method: str, entry: Skill) -> std.json.Value fails { jsonrpc.RpcError } {
+    let fields = std.json.object()
+    fields.push("resultType", .Str("complete"))
+    fields.push("ttlMs", std.json.Value.from_u64(0))
+    fields.push("cacheScope", .Str("private"))
+    if method == "skills/get" { fields.push("skill", mcp.to_value(entry)?) }
+    else {
+        let entries: Vec<Skill> = [entry.clone()]
+        fields.push("skills", mcp.to_value(entries)?)
+    }
+    fields.finish()
+}
+
+test "duplicate manifest URIs are rejected before resolving or verifying any approved file" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        let files = manifest_files(entry)?
+        files.push(files[0].clone())
+        let duplicate = with_manifest(entry, files)?
+        let approval = Approval { origin: "peer", entry: duplicate }
+        assert (try Approval.new("peer", approval.entry)).is_err()
+        assert (try approval.resolve("SKILL.md")).is_err()
+        assert (try approval.verify("peer", entry.uri, sample())).is_err()
+    }
+}
+
+test "out of root lookalike traversal and encoded manifest URIs cannot be verified or retained for use" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        let bytes = "outside data"
+        let digest = mcp.schema.sha256(bytes)?
+        for uri in ["skill://other/file.md", "skill://review-evil/file.md", "skill://review/../outside.md",
+            "skill://review/%2e%2e/outside.md", "skill://review/references\\..\\outside.md", "skill://review/file.md?version=1",
+            "skill://review/file.md#fragment", "skill://review/directory/", "skill://review//alias.md"] {
+            let files = manifest_files(entry)?
+            files.push(ManifestFile { uri: uri.clone(), digest: digest.clone(), size: bytes.len() })
+            let approval = Approval { origin: "peer", entry: with_manifest(entry, files)? }
+            assert (try Approval.new("peer", approval.entry)).is_err()
+            // Matching bytes/digest do not authorize a file outside the skill root.
+            assert (try approval.verify("peer", uri, bytes)).is_err()
+            assert (try approval.resolve("SKILL.md")).is_err()
+        }
+    }
+}
+
+test "invalid digest fields in an unread manifest file reject the entire approval on use" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+        let digests: Vec<std.json.Value> = [.Null, .Bool(true), std.json.Value.from_i64(42), .Str(""),
+            .Str("sha256:short"), .Str("SHA256:$zeros"), .Str("sha512:$zeros"),
+            .Str("sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            .Str("sha256:gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg")]
+        for digest in digests {
+            let file = std.json.object()
+            file.push("uri", .Str("skill://review/references/unread.md"))
+            file.push("digest", digest)
+            file.push("size", std.json.Value.from_u64(0))
+            let approval = Approval { origin: "peer", entry: with_raw_file(entry, file.finish())? }
+            assert (try Approval.new("peer", approval.entry)).is_err()
+            assert (try approval.resolve("SKILL.md")).is_err()
+            assert (try approval.verify("peer", entry.uri, sample())).is_err()
+        }
+    }
+}
+
+test "invalid or excessive declared manifest sizes reject approval before reading files" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        let digest = mcp.schema.sha256("")?
+        for raw in ["18446744073709551615", "16777217", "-1", "0.5", r#""0""#, "null", "false", "[]"] {
+            let file = std.json.object()
+            file.push("uri", .Str("skill://review/unread.bin"))
+            file.push("digest", .Str(digest.clone()))
+            file.push("size", std.json.Value.parse(raw)?)
+            let approval = Approval { origin: "peer", entry: with_raw_file(entry, file.finish())? }
+            assert (try Approval.new("peer", approval.entry)).is_err()
+            assert (try approval.resolve("SKILL.md")).is_err()
+        }
+        let files = manifest_files(entry)?
+        files.push(ManifestFile { uri: "skill://review/a", digest: digest.clone(), size: 16_777_216 })
+        files.push(ManifestFile { uri: "skill://review/b", digest: digest.clone(), size: std.u64.MAX })
+        let approval = Approval { origin: "peer", entry: with_manifest(entry, files)? }
+        assert (try approval.verify("peer", entry.uri, sample())).is_err()
+    }
+}
+
+test "static manifests require their own SKILL md and obey the complete manifest entry limit" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        let files: Vec<ManifestFile> = [ManifestFile { uri: "skill://review/support.md", digest: mcp.schema.sha256("support")?, size: 7 }]
+        let missing_self = Approval { origin: "peer", entry: with_manifest(entry, files)? }
+        assert (try missing_self.resolve("support.md")).is_err()
+        assert (try missing_self.verify("peer", "skill://review/support.md", "support")).is_err()
+        let files = manifest_files(entry)?
+        let digest = mcp.schema.sha256("")?
+        for i in 0..512 { files.push(ManifestFile { uri: "skill://review/empty-$i", digest: digest.clone(), size: 0 }) }
+        let too_many = Approval { origin: "peer", entry: with_manifest(entry, files)? }
+        assert (try too_many.resolve("SKILL.md")).is_err()
+    }
+}
+
+test "client skill get and list reject malformed manifests even through raw JSON decoders" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        let files = manifest_files(entry)?
+        files.push(ManifestFile { uri: "skill://elsewhere/file", digest: mcp.schema.sha256("known")?, size: 5 })
+        let bad = with_manifest(entry, files)?
+        let c = remote_client()?
+        for method in ["skills/get", "skills/list"] {
+            let (id, _request) = c.extension_request(method, mcp.ReadResourceParams { uri: entry.uri.clone() })?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), remote_result(method, bad)?))?
+            let result = try c.receive<std.json.Value>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "valid nested supporting files empty files and per origin approval remain usable" {
+    provide { mcp.schema.Native } {
+        let catalog = Catalog.new()
+        let bytes: Vec<u8> = [0, 255, 128]
+        let entry = catalog.register("github://owner/skills/review", [File.text("SKILL.md", sample()), File.text("empty.md", ""),
+            File.text("nested/child/SKILL.md", "ordinary supporting content"), File { path: "data.bin", bytes: bytes.clone() }])?
+        let approval = Approval.new("host-assigned-peer", entry)?
+        assert approval.resolve("nested/child/SKILL.md")? == "github://owner/skills/review/nested/child/SKILL.md"
+        approval.verify("host-assigned-peer", entry.uri, sample())?
+        approval.verify("host-assigned-peer", "github://owner/skills/review/empty.md", "")?
+        approval.verify("host-assigned-peer", "github://owner/skills/review/data.bin", bytes)?
+        assert (try approval.verify("other-peer", entry.uri, sample())).is_err()
+    }
+}
+
+test "malformed remote entries cannot alter a separately retained valid approval" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        let approval = Approval.new("peer", entry)?
+        let files = manifest_files(entry)?
+        files.push(files[0].clone())
+        let malformed = Approval { origin: "peer", entry: with_manifest(entry, files)? }
+        assert (try malformed.resolve("SKILL.md")).is_err()
+        assert approval.resolve("SKILL.md")? == entry.uri
+        approval.verify("peer", entry.uri, sample())?
+    }
+}
+
+test "approval construction rejects malformed manifests and retains an immutable origin bound copy" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        assert (try Approval.new("", entry)).is_err()
+        let files = manifest_files(entry)?
+        files.push(files[0].clone())
+        let invalid = with_manifest(entry, files)?
+        assert (try Approval.new("peer", invalid)).is_err()
+        let approval = Approval.new("peer", entry)?
+        assert approval.origin() == "peer" && approval.skill_uri() == entry.uri
+        entry.resources = .Null
+        assert approval.resolve("SKILL.md")? == "skill://review/SKILL.md"
+        approval.verify("peer", "skill://review/SKILL.md", sample())?
+        // Even a corrupted internal object fails on use; external fields are private.
+        approval.entry.resources = .Null
+        assert (try approval.resolve("SKILL.md")).is_err()
+        assert (try approval.verify("peer", "skill://review/SKILL.md", sample())).is_err()
+    }
+}
+
+test "manifest validation accepts exact file count and total size limits including zero length support files" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        let files = manifest_files(entry)?
+        let zero = mcp.schema.sha256("")?
+        files.push(ManifestFile { uri: "skill://review/large.bin", digest: zero.clone(), size: MAX_SKILL_BYTES - files[0].size })
+        for i in 0..510 { files.push(ManifestFile { uri: "skill://review/empty-$i", digest: zero.clone(), size: 0 }) }
+        assert files.len() == 512
+        let boundary = with_manifest(entry, files)?
+        validate(boundary)?
+        let approval = Approval.new("peer", boundary)?
+        assert approval.resolve("empty-509")? == "skill://review/empty-509"
+        approval.verify("peer", "skill://review/empty-509", "")?
+        let too_large = files.clone()
+        too_large[1].size += 1
+        assert (try Approval.new("peer", with_manifest(entry, too_large)?)).is_err()
+        assert (try approval.verify("peer", "skill://review/large.bin", "")).is_err()
+    }
+}
+
+test "dynamic entries remain valid discovery data but cannot create or bypass content bound approval" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        entry.resources = .Str("dynamic")
+        validate(entry)?
+        assert decode(mcp.to_value(entry)?)? == entry
+        assert (try Approval.new("peer", entry)).is_err()
+        let direct = Approval { origin: "peer", entry: entry.clone() }
+        assert (try direct.resolve("SKILL.md")).is_err()
+        assert (try direct.verify("peer", entry.uri, sample())).is_err()
+        let c = remote_client()?
+        let (id, _request) = c.extension_request("skills/get", mcp.ReadResourceParams { uri: entry.uri.clone() })?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), remote_result("skills/get", entry)?))?
+        assert c.receive<std.json.Value>(raw, id)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "remote skill shape and path identity checks do not infer identity from scheme or name alone" {
+    provide { mcp.schema.Native } {
+        let original = remote_entry()?
+        let c = remote_client()?
+        for root in ["skill://team-a/review", "skill://team-b/review", "file:///skills/review", "custom:/team/review", "urn:review"] {
+            let entry = original.clone()
+            entry.uri = "$root/SKILL.md"
+            let files = manifest_files(original)?
+            files[0].uri = entry.uri.clone()
+            entry.resources = mcp.to_value(files)?
+            let approval = Approval.new("peer", entry)?
+            assert approval.resolve("SKILL.md")? == entry.uri
+            let catalog = Catalog.new()
+            assert catalog.register(root, [File.text("SKILL.md", sample())])?.uri == entry.uri
+        }
+        for uri in ["skill://review", "skill://review/OTHER.md", "skill://other/SKILL.md", "skill://org/../review/SKILL.md",
+            "skill://org/%2e%2e/review/SKILL.md", "review/SKILL.md", "1bad://review/SKILL.md", "skill://review/SKILL.md?version=1"] {
+            let entry = original.clone()
+            entry.uri = uri.clone()
+            assert (try Approval.new("peer", entry)).is_err()
+        }
+        // Different URIs with the same frontmatter name are not duplicates.
+        let second = original.clone()
+        second.uri = "skill://team/review/SKILL.md"
+        let files = manifest_files(original)?
+        files[0].uri = second.uri.clone()
+        second.resources = mcp.to_value(files)?
+        let entries: Vec<Skill> = [original, second]
+        let result = std.json.object()
+        result.push("ttlMs", std.json.Value.from_u64(0))
+        result.push("cacheScope", .Str("private"))
+        result.push("skills", mcp.to_value(entries)?)
+        let (id, _request) = c.extension_request("skills/list", mcp.Empty {})?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), result.finish()))?
+        assert c.receive<std.json.Value>(raw, id)? is .Complete(_)
+    }
+}
+
+@derive(Copy)
+priv struct ManifestHandler {}
+
+impl mcp.Handler for ManifestHandler {
+    fn list_tools(_h: Self) -> Vec<mcp.Tool> { [] }
+    fn call_tool(mut _h: Self, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_resources(_h: Self) -> Vec<mcp.Resource> { [] }
+    fn read_resource(mut _h: Self, _uri: str) -> mcp.ReadResourceResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_prompts(_h: Self) -> Vec<mcp.Prompt> { [] }
+    fn get_prompt(mut _h: Self, _name: str, _args: std.json.Value) -> mcp.GetPromptResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+}
+
+test "malformed skill publication rejects the entire list or get before emitting a manifest" {
+    provide { mcp.schema.Native } {
+        let server = mcp.Server.new(mcp.Implementation { name: "manifest-server", version: "1" }, mcp.Features { resources: true }, ManifestHandler {})
+        server.enable_extension(ID, mcp.empty_object())?
+        let c = remote_client()?
+        let entry = remote_entry()?
+        let files = manifest_files(entry)?
+        files.push(ManifestFile { uri: "skill://elsewhere/file", digest: mcp.schema.sha256("known")?, size: 5 })
+        let invalid = with_manifest(entry, files)?
+        for method in ["skills/get", "skills/list"] {
+            let (id, request) = c.extension_request(method, mcp.ReadResourceParams { uri: entry.uri.clone() })?
+            let value = remote_result(method, invalid)?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(mcp.OperationResult.Extension(value.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing rejected skill response") }
+            assert jsonrpc.parse_response_bytes(raw)?.error() is .Some(error) && error.code == -32603
+            assert !raw.to_str()?.contains("skill://review")
+            let rejected = try c.receive<std.json.Value>(raw, id)
+            assert rejected is .Err(error) && error.kind == .RemoteError && error.code == -32603
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "repeated invalid skill ingress releases matched request and progress state before valid retry" {
+    provide { mcp.schema.Native } {
+        let c = remote_client()?
+        let entry = remote_entry()?
+        let files = manifest_files(entry)?
+        files.push(files[0].clone())
+        let bad = remote_result("skills/get", with_manifest(entry, files)?)?
+        for _i in 0..256 {
+            let meta = std.json.object()
+            meta.push("progressToken", .Str("manifest-progress"))
+            let params = std.json.object()
+            params.push("uri", .Str(entry.uri.clone()))
+            params.push("_meta", meta.finish())
+            let (id, _request) = c.extension_request("skills/get", params.finish())?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), bad))?
+            let result = try c.receive<mcp.Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+        let (id, _request) = c.extension_request("skills/get", mcp.ReadResourceParams { uri: entry.uri.clone() })?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), remote_result("skills/get", entry)?))?
+        assert c.receive<std.json.Value>(raw, id)? is .Complete(_)
+        let approval = Approval.new("peer", entry)?
+        approval.verify("peer", entry.uri, sample())?
+    }
+}
+
+test "remote skill decoding rejects malformed entry frontmatter and resource container shapes" {
+    provide { mcp.schema.Native } {
+        let entry = remote_entry()?
+        for raw in ["null", "false", "42", "{}", "[]", r#""static""#] {
+            let invalid = entry.clone()
+            invalid.resources = std.json.Value.parse(raw)?
+            assert (try validate(invalid)).is_err()
+            assert (try decode(mcp.to_value(invalid)?)).is_err()
+        }
+        for raw in ["null", "[]", "{}", r#"{"name":"review"}"#, r#"{"description":"missing name"}"#,
+            r#"{"name":42,"description":"bad"}"#, r#"{"name":"Review","description":"bad"}"#,
+            r#"{"name":"review","description":"  "}"#,
+            r#"{"name":"review","name":"review","description":"duplicate"}"#,
+            r#"{"name":"review","description":"duplicate nested","metadata":{"x":1,"x":2}}"#] {
+            let invalid = entry.clone()
+            invalid.frontmatter = std.json.Value.parse(raw)?
+            assert (try Approval.new("peer", invalid)).is_err()
+        }
+        for raw in ["{}", r#"{"uri":"skill://review/SKILL.md","frontmatter":{"name":"review","description":"missing resources"}}"#,
+            r#"{"uri":"skill://review/SKILL.md","uri":"skill://review/SKILL.md","frontmatter":{},"resources":[]}"#] {
+            assert (try decode(std.json.Value.parse(raw)?)).is_err()
+        }
+    }
+}

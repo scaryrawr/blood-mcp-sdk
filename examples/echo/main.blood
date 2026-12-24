@@ -1,0 +1,83 @@
+namespace mcp.example
+
+/// A small, pure application exposing all three server feature families.
+@derive(Copy)
+pub struct Echo {}
+
+impl mcp.Handler for Echo {
+    fn list_tools(_h: Self) -> Vec<mcp.Tool> {
+        let text = std.json.object()
+        text.push("type", .Str("string"))
+        let properties = std.json.object()
+        properties.push("text", text.finish())
+        let schema = std.json.object()
+        schema.push("type", .Str("object"))
+        schema.push("properties", properties.finish())
+        schema.push("required", .List(std.buf.one(std.json.Value.Str("text"))))
+        [mcp.Tool { name: "echo", description: "Return the supplied text", input_schema: schema.finish() }]
+    }
+
+    fn call_tool(mut _h: Self, name: str, arguments: std.json.Value) -> mcp.CallToolResult fails { jsonrpc.RpcError } {
+        if name != "echo" { fail jsonrpc.RpcError.invalid_params("Unknown tool: $name") }
+        let text = mcp.string_argument(arguments, "text") catch {
+            jsonrpc.RpcError { message, .. } => return mcp.CallToolResult.error(message),
+        }
+        mcp.CallToolResult.text(text)
+    }
+
+    fn list_resources(_h: Self) -> Vec<mcp.Resource> {
+        [mcp.Resource { uri: "memory://hello", name: "hello", mime_type: "text/plain" },
+            mcp.Resource { uri: "memory://bytes", name: "bytes", mime_type: "application/octet-stream" }]
+    }
+
+    fn read_resource(mut _h: Self, uri: str) -> mcp.ReadResourceResult fails { jsonrpc.RpcError } {
+        if uri == "memory://bytes" {
+            let bytes: Vec<u8> = [0, 255, 128, 10]
+            return mcp.ReadResourceResult { result: mcp.ResultInfo {}, cache: mcp.CacheInfo {},
+                contents: [mcp.ResourceContents.from_bytes(uri, bytes, "application/octet-stream")] }
+        }
+        if uri != "memory://hello" { fail jsonrpc.RpcError.invalid_params("Resource not found: $uri") }
+        mcp.ReadResourceResult {
+            result: mcp.ResultInfo {}, cache: mcp.CacheInfo {},
+            contents: [mcp.ResourceContents.from_text(uri, "Hello from Blood!", "text/plain")],
+        }
+    }
+
+    fn list_prompts(_h: Self) -> Vec<mcp.Prompt> {
+        [mcp.Prompt {
+            name: "greet", description: "Generate a greeting",
+            arguments: [mcp.PromptArgument { name: "name", required: true }],
+        }]
+    }
+
+    fn get_prompt(mut _h: Self, name: str, arguments: std.json.Value) -> mcp.GetPromptResult fails { jsonrpc.RpcError } {
+        if name != "greet" { fail jsonrpc.RpcError.invalid_params("Unknown prompt: $name") }
+        let who = mcp.string_argument(arguments, "name")?
+        mcp.GetPromptResult {
+            result: mcp.ResultInfo {},
+            messages: [mcp.PromptMessage { role: .User, content: .Text { text: "Please greet $who warmly." } }],
+        }
+    }
+}
+
+/// Compile with: blood build mcp.example.main -o build/echo
+pub fn main() -> u8 {
+    provide { std.sys.Host, mcp.schema.Native } {
+        let server = mcp.Server.new(
+            mcp.Implementation { name: "blood-echo", version: "0.1.0" },
+            mcp.Features { tools: true, resources: true, prompts: true }, Echo {})
+        try {
+            mcp.stdio.serve(mut server)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("MCP stdio I/O failed")
+                1
+            },
+            mcp.stdio.FramingError.InvalidLimit | mcp.stdio.FramingError.MessageTooLarge | mcp.stdio.FramingError.UnterminatedMessage => {
+                std.sys.Stdio.eprintln("MCP input exceeded the message limit or ended without a newline")
+                1
+            },
+        }
+    }
+}

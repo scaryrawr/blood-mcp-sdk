@@ -1,0 +1,60 @@
+[
+  {
+    "methods": ["server/discover"], "status": "implemented",
+    "ingress": ["src/server.blood", "src/capability_declarations.blood"],
+    "egress": ["src/boundary_validation.blood", "src/client.blood"],
+    "evidence": ["src/capability_declaration_tests.blood", "src/boundary_review_tests.blood"]
+  },
+  {
+    "methods": ["tools/list", "tools/call", "resources/list", "resources/templates/list", "resources/read", "prompts/list", "prompts/get", "completion/complete"], "status": "implemented",
+    "ingress": ["src/server.blood", "src/operations.blood", "src/completion_context.blood"],
+    "egress": ["src/core_payloads.blood", "src/client.blood", "src/client_tools.blood"],
+    "evidence": ["src/core_payload_validation_tests.blood", "src/list_payload_validation_tests.blood", "src/completion_context_tests.blood", "src/async_method_output_tests.blood"]
+  },
+  {
+    "methods": ["subscriptions/listen", "notifications/subscriptions/acknowledged", "notifications/tools/list_changed", "notifications/prompts/list_changed", "notifications/resources/list_changed", "notifications/resources/updated"], "status": "implemented",
+    "ingress": ["src/server.blood", "src/boundary_validation.blood", "src/notifications.blood"],
+    "egress": ["src/subscriptions.blood", "src/client.blood"],
+    "evidence": ["src/notifications_tests.blood", "src/boundary_review_tests.blood", "src/task_subscription_capability_tests.blood"]
+  },
+  {
+    "methods": ["notifications/progress", "notifications/cancelled"], "status": "implemented",
+    "ingress": ["src/boundary_validation.blood", "src/notifications.blood", "src/server.blood", "native/io.cpp"],
+    "egress": ["src/operations.blood", "src/client.blood"],
+    "evidence": ["src/boundary_review_tests.blood", "tests/full_interop.py", "tests/io_cancellation_safety.cpp", "tests/native_stdio_lifecycle.py", "src/client_run_failure_tests.blood"]
+  },
+  {
+    "methods": ["notifications/message"], "status": "implemented",
+    "ingress": ["src/notifications.blood", "src/logging.blood"],
+    "egress": ["src/logging.blood"],
+    "evidence": ["src/logging_tests.blood", "tests/full_interop.py"]
+  },
+  {
+    "methods": ["elicitation/create", "sampling/createMessage", "roots/list"], "status": "mrtr",
+    "ingress": ["src/inputs.blood", "src/client.blood", "src/task_input_binding.blood"],
+    "egress": ["src/operations.blood", "src/inputs.blood"],
+    "evidence": ["src/mrtr_request_validation_tests.blood", "src/elicitation_capability_tests.blood", "src/sampling_capability_tests.blood", "src/task_input_history_tests.blood"]
+  },
+  {
+    "methods": ["events/list", "events/poll", "events/stream", "notifications/events/list_changed", "notifications/events/active", "notifications/events/event", "notifications/events/heartbeat", "notifications/events/error", "notifications/events/terminated"], "status": "implemented",
+    "ingress": ["src/client_events.blood", "src/event_control_frames.blood", "src/event_occurrences.blood", "src/boundary_validation.blood"],
+    "egress": ["src/events.blood", "src/operations.blood", "src/notifications.blood"],
+    "evidence": ["src/boundary_review_tests.blood", "src/client_event_payload_tests.blood", "src/event_control_validation_tests.blood", "src/event_termination_tests.blood", "src/events_restore_tests.blood"]
+  },
+  {
+    "methods": ["events/subscribe", "events/unsubscribe"], "status": "deferred-http",
+    "ingress": [], "egress": [], "evidence": []
+  },
+  {
+    "methods": ["skills/list", "skills/get", "resources/directory/read"], "status": "implemented",
+    "ingress": ["src/skill_manifests.blood", "src/boundary_validation.blood", "src/core_payloads.blood"],
+    "egress": ["src/skills.blood", "src/operations.blood", "src/client.blood"],
+    "evidence": ["src/boundary_review_tests.blood", "src/skill_manifest_ingress_tests.blood", "src/skills_capability_tests.blood", "src/skills_tests.blood"]
+  },
+  {
+    "methods": ["tasks/get", "tasks/update", "tasks/cancel", "notifications/tasks"], "status": "implemented",
+    "ingress": ["src/task_details.blood", "src/tasks.blood", "src/notifications.blood", "src/boundary_validation.blood"],
+    "egress": ["src/tasks.blood", "src/operations.blood", "src/client_task_outputs.blood", "src/subscriptions.blood"],
+    "evidence": ["src/task_get_validation_tests.blood", "src/task_input_history_tests.blood", "src/task_publication_validation_tests.blood", "src/async_tool_output_tests.blood"]
+  }
+]

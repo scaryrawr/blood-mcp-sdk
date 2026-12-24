@@ -1,0 +1,338 @@
+namespace mcp.events
+
+pub const ID: str = "io.modelcontextprotocol/events"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EventType {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None,
+    pub description: str,
+    pub input_schema: std.json.Value,
+    pub payload_schema: std.json.Value,
+    pub delivery: Vec<str> = ["poll", "push"],
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ListResult {
+    pub result_type: str = "complete",
+    pub events: Vec<EventType>,
+    @std.Json(omit_empty)
+    pub next_cursor: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Occurrence {
+    pub event_id: str,
+    pub name: str,
+    pub timestamp: str,
+    pub data: std.json.Value,
+    @std.Json(omit_empty)
+    pub cursor: Option<str> = .None,
+}
+
+@std.Json(rename_all: "camelCase")
+pub struct PollParams {
+    pub name: str,
+    pub cursor: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub arguments: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub max_age_ms: Option<u64> = .None,
+    pub max_events: u64 = 100,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PollResult {
+    pub result_type: str = "complete",
+    pub events: Vec<Occurrence>,
+    pub cursor: Option<str>,
+    pub truncated: bool,
+    pub has_more: bool,
+    pub next_poll_ms: mcp.Milliseconds = mcp.Milliseconds.from_u64(1000),
+}
+
+@derive(std.Json)
+priv struct Entry {
+    priv sequence: u64,
+    // Audit/arrival metadata only. Replay freshness always uses event.timestamp.
+    priv received_ms: u64,
+    priv event: Occurrence,
+}
+
+/// Bounded, snapshot-able upstream event journal. Arguments are evaluated by an application filter.
+@derive(std.Json)
+pub struct Journal {
+    priv types: Vec<EventType> = [],
+    priv entries: Vec<Entry> = [],
+    priv next_sequence: u64 = 1,
+    priv capacity: u64 = 1000,
+}
+
+pub fn Journal.new(capacity: u64) -> Journal fails { jsonrpc.RpcError } {
+    if capacity == 0 || capacity > 100_000 { fail jsonrpc.RpcError.invalid_params("Invalid event retention limit") }
+    Journal { capacity }
+}
+
+pub fn Journal.register(mut journal: Journal, event: EventType) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if journal.types.len() >= 1024 { fail jsonrpc.RpcError.invalid_params("Invalid event type") }
+    for existing in journal.types { if existing.name == event.name { fail jsonrpc.RpcError.invalid_params("Duplicate event name") } }
+    validate_descriptor(event)?
+    journal.types.push(event.clone())
+}
+
+priv fn event_type(journal: Journal, name: str) -> EventType fails { jsonrpc.RpcError } {
+    for event in journal.types { if event.name == name { return event.clone() } }
+    fail jsonrpc.RpcError.invalid_params("Unknown event type")
+}
+
+pub fn Journal.list(journal: Journal) -> Vec<EventType> { journal.types.clone() }
+
+priv fn occurrence_milliseconds(timestamp: str) -> i64 fails { jsonrpc.RpcError } {
+    let instant = std.time.parse_rfc3339(timestamp) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("Occurrence timestamp must be valid RFC 3339"),
+    }
+    // Floor, rather than truncate, negative instants. Integer-millisecond cutoffs
+    // then preserve sub-millisecond boundary decisions on both sides of the epoch.
+    let milliseconds = instant.ns / 1_000_000
+    if instant.ns < 0 && instant.ns % 1_000_000 != 0 { milliseconds -= 1 }
+    milliseconds
+}
+
+priv fn older_than(occurred_ms: i64, now_ms: u64, max_age_ms: u64) -> bool {
+    // Compare with now - age without overflowing u64 or narrowing an unsigned
+    // clock/age to i64. Pre-epoch timestamps and arbitrarily large age limits work.
+    if now_ms >= max_age_ms {
+        if occurred_ms < 0 { return true }
+        return occurred_ms.to_u64() < now_ms - max_age_ms
+    }
+    if occurred_ms >= 0 { return false }
+    let before_epoch = (-(occurred_ms + 1)).to_u64() + 1
+    before_epoch > max_age_ms - now_ms
+}
+
+/// Validates the occurrence timestamp before any retention/sequence mutation.
+/// now_ms records ingestion time for audit only; it is not the event's replay age.
+pub fn Journal.append(mut journal: Journal, event: Occurrence, now_ms: u64) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let definition = event_type(journal, event.name)?
+    validate_occurrence(definition, event)?
+    for entry in journal.entries {
+        if entry.event.name == event.name && entry.event.event_id == event.event_id { return }
+    }
+    if journal.next_sequence == std.u64.MAX { fail jsonrpc.RpcError.internal_error("Event sequence exhausted") }
+    if journal.entries.len() >= journal.capacity { let _ = journal.entries.remove(0) ?? Entry { sequence: 0, received_ms: 0, event: event.clone() } }
+    journal.entries.push(Entry { sequence: journal.next_sequence, received_ms: now_ms, event: event.clone() })
+    journal.next_sequence += 1
+}
+
+/// now_ms is Unix epoch milliseconds. maxAgeMs is compared to the occurrence's
+/// RFC 3339 instant, including offsets/fractions, never to its arrival time.
+pub fn Journal.poll(journal: Journal, params: PollParams, now_ms: u64,
+    matches: (std.json.Value, Occurrence) -> bool,
+) -> PollResult needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    journal.poll_replay(params, now_ms, std.u64.MAX, matches)?
+}
+
+// For push, the age floor and the set of replayed positions are fixed when the
+// request opens. Later live arrivals must not become a rolling replay ceiling.
+priv fn Journal.poll_replay(journal: Journal, params: PollParams, now_ms: u64, replay_end: u64,
+    matches: (std.json.Value, Occurrence) -> bool,
+) -> PollResult needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let definition = event_type(journal, params.name)?
+    let arguments = params.arguments.clone().unwrap_or(mcp.empty_object())
+    if !arguments.is_object() || params.max_events == 0 || params.max_events > 1000 { fail jsonrpc.RpcError.invalid_params("Invalid event poll arguments") }
+    let valid = mcp.schema.validate(definition.input_schema, arguments) catch { mcp.schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message) }
+    if !valid { fail jsonrpc.RpcError.invalid_params("Event arguments violate inputSchema") }
+    // The full subscription identity is part of the cursor, preventing cross-filter reuse.
+    let binding = std.json.object()
+    binding.push("name", .Str(params.name.clone()))
+    binding.push("arguments", arguments)
+    let binding = binding.finish().encode()
+    let position = journal.next_sequence - 1
+    let truncated = false
+    if params.cursor is .Some(cursor) {
+        let separator = cursor.find("|") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Invalid event cursor") }
+        if cursor[separator + 1..] != binding { fail jsonrpc.RpcError.invalid_params("Cursor belongs to another event/filter") }
+        position = std.num.parse_u64(cursor[..separator]) catch {
+            std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("Invalid event cursor"),
+            std.Overflow { .. } => fail jsonrpc.RpcError.invalid_params("Invalid event cursor"),
+        }
+        if position >= journal.next_sequence { fail jsonrpc.RpcError.invalid_params("Future event cursor") }
+    }
+    if journal.entries.get_view(0) is .Some(first) {
+        if position + 1 < first.sequence { truncated = true }
+    }
+    let events: Vec<Occurrence> = []
+    let has_more = for entry in journal.entries {
+        if entry.sequence <= position { continue }
+        let occurred_ms = occurrence_milliseconds(entry.event.timestamp)?
+        if params.max_age_ms is .Some(max_age) {
+            if entry.sequence <= replay_end && older_than(occurred_ms, now_ms, max_age) {
+                position = entry.sequence
+                truncated = true
+                continue
+            }
+        }
+        if entry.event.name == params.name && matches(arguments, entry.event) {
+            if events.len() >= params.max_events { break true }
+            let event = entry.event.clone()
+            event.cursor = .Some("${entry.sequence}|$binding")
+            events.push(event)
+        }
+        position = entry.sequence
+    } else { false }
+    PollResult { events, cursor: .Some("$position|$binding"), truncated, has_more }
+}
+
+pub fn Journal.snapshot(journal: Journal) -> str { std.json.encode(journal) }
+
+/// Restores only a fully validated registry, retained occurrence suffix, and counter.
+/// Never repair/renumber invalid snapshots, since doing so would rebind replay cursors.
+pub fn Journal.restore(snapshot: str) -> Journal needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    validate_snapshot_fields(snapshot)?
+    let journal = std.json.decode<Journal>(snapshot) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid event journal") }
+    validate_snapshot(journal)?
+    journal
+}
+
+/// Discovery/poll routing. Authorization must be rechecked by the application before each call.
+pub fn Journal.handle(journal: Journal, context: mcp.RequestContext, now_ms: u64, page_size: u64,
+    matches: (std.json.Value, Occurrence) -> bool,
+) -> std.json.Value needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if context.method == "events/list" {
+        let (page, next) = mcp.paginate(journal.list(), context.params, context.method, page_size)?
+        let result = std.json.object()
+        result.push("events", mcp.to_value(page)?)
+        if next is .Some(cursor) { result.push("nextCursor", .Str(cursor.clone())) }
+        return result.finish()
+    }
+    if context.method == "events/poll" {
+        let params = mcp.decode_context<PollParams>(context)?
+        let definition = event_type(journal, params.name)?
+        if !definition.delivery.contains("poll") { fail jsonrpc.RpcError.invalid_params("Event does not support poll delivery") }
+        return mcp.to_value(journal.poll(params, now_ms, matches)?)?
+    }
+    fail jsonrpc.RpcError.method_not_found()
+}
+
+priv struct Push {
+    priv id: jsonrpc.Id,
+    priv params: PollParams,
+    priv heartbeat_ms: mcp.Milliseconds,
+    priv last_delivery_ms: u64,
+    priv replay_now_ms: u64,
+    priv replay_end: u64,
+}
+
+pub struct Streams {
+    priv streams: Vec<Push> = [],
+}
+
+pub fn Streams.new() -> Streams { Streams {} }
+
+priv fn notification(method: str, id: jsonrpc.Id, fields: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let params = std.json.object()
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != "_meta" { params.push(keys[i], values[i]) } }
+    }
+    let meta = std.json.object()
+    meta.push("io.modelcontextprotocol/subscriptionId", mcp.to_value(id)?)
+    params.push("_meta", meta.finish())
+    let note = jsonrpc.Notification.with_params(method.clone(), params.finish()) catch { jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.internal_error(message) }
+    jsonrpc.encode_notification(note) catch { jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.internal_error(message) }
+}
+
+priv fn delivery_cursor(result: PollResult) -> Option<str> fails { jsonrpc.RpcError } {
+    if result.events.get_view(0) is .Some(first) {
+        if first.cursor is .Some(position) {
+            let split = position.find("|") catch { NotFound => fail jsonrpc.RpcError.internal_error("Invalid generated event cursor") }
+            let seq = std.num.parse_u64(position[..split]) catch {
+                std.Malformed { .. } => fail jsonrpc.RpcError.internal_error("Invalid generated event sequence"),
+                std.Overflow { .. } => fail jsonrpc.RpcError.internal_error("Invalid generated event sequence"),
+            }
+            return .Some("${seq - 1}${position[split..]}")
+        }
+    }
+    result.cursor.clone()
+}
+
+/// Returns the required first active notification. Replay is delivered by pump AFTER this frame.
+pub fn Streams.open(mut streams: Streams, journal: Journal, id: jsonrpc.Id, params: PollParams, now_ms: u64, heartbeat_ms: u64) -> str needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    streams.open_with_interval(journal, id, params, now_ms, mcp.Milliseconds.from_u64(heartbeat_ms))?
+}
+
+/// Fractional-capable grant; the legacy integer open method delegates here.
+pub fn Streams.open_with_interval(mut streams: Streams, journal: Journal, id: jsonrpc.Id, params: PollParams, now_ms: u64, heartbeat_ms: mcp.Milliseconds) -> str needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if id.is_null() || !heartbeat_ms.at_least(1) || !heartbeat_ms.at_most(300_000) || streams.streams.len() >= 128 { fail jsonrpc.RpcError.invalid_params("Invalid event stream limits") }
+    for stream in streams.streams { if stream.id == id { fail jsonrpc.RpcError.invalid_params("Duplicate stream ID") } }
+    let definition = event_type(journal, params.name)?
+    if !definition.delivery.contains("push") { fail jsonrpc.RpcError.invalid_params("Event does not support push delivery") }
+    let initial_params = params.clone()
+    initial_params.max_events = 1
+    let initial = journal.poll(initial_params, now_ms) { _args, _event => true }?
+    let cursor = delivery_cursor(initial)?
+    let fields = std.json.object()
+    fields.push("cursor", mcp.to_value(cursor)?)
+    fields.push("truncated", .Bool(initial.truncated))
+    fields.push("heartbeatMs", mcp.to_value(heartbeat_ms)?)
+    let active = notification("notifications/events/active", id, fields.finish())?
+    let follow = params.clone()
+    follow.cursor = cursor
+    if params.cursor.is_none() { follow.max_age_ms = .None }
+    streams.streams.push(Push { id: id.clone(), params: follow, heartbeat_ms: heartbeat_ms.clone(), last_delivery_ms: now_ms,
+        replay_now_ms: now_ms, replay_end: journal.next_sequence - 1 })
+    active
+}
+
+pub fn Streams.cancel(mut streams: Streams, id: jsonrpc.Id) {
+    streams.streams.retain { stream => stream.id != id }
+}
+
+/// Pump on an idle tick. Filtering/authorization is application-supplied and re-evaluated at delivery.
+pub fn Streams.pump(mut streams: Streams, journal: Journal, now_ms: u64,
+    matches: (std.json.Value, Occurrence) -> bool,
+) -> Vec<str> needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let messages: Vec<str> = []
+    for stream in mut streams.streams {
+        let result = journal.poll_replay(stream.params, stream.replay_now_ms, stream.replay_end, matches)?
+        if result.truncated {
+            let fields = std.json.object()
+            fields.push("cursor", mcp.to_value(delivery_cursor(result)?)?)
+            fields.push("truncated", .Bool(true))
+            fields.push("heartbeatMs", mcp.to_value(stream.heartbeat_ms)?)
+            messages.push(notification("notifications/events/active", stream.id, fields.finish())?)
+        }
+        for event in result.events { messages.push(notification("notifications/events/event", stream.id, mcp.to_value(event)?)?) }
+        stream.params.cursor = result.cursor.clone()
+        if !result.events.is_empty() { stream.last_delivery_ms = now_ms }
+        if now_ms >= stream.last_delivery_ms && stream.heartbeat_ms.elapsed(now_ms - stream.last_delivery_ms) {
+            let fields = std.json.object()
+            fields.push("cursor", mcp.to_value(result.cursor)?)
+            messages.push(notification("notifications/events/heartbeat", stream.id, fields.finish())?)
+            stream.last_delivery_ms = now_ms
+        }
+    }
+    messages
+}
+
+pub fn Streams.close(mut streams: Streams) -> Vec<str> fails { jsonrpc.RpcError } {
+    let messages: Vec<str> = []
+    for stream in streams.streams {
+        let meta = std.json.object()
+        meta.push("io.modelcontextprotocol/subscriptionId", mcp.to_value(stream.id)?)
+        let result = std.json.object()
+        result.push("resultType", .Str("complete"))
+        result.push("_meta", meta.finish())
+        let out = std.bytes.Bytes.new()
+        jsonrpc.encode_result_into(stream.id, result.finish(), mut out)
+        messages.push(out.to_str() ?? "")
+    }
+    streams.streams.clear()
+    messages
+}

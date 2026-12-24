@@ -1,0 +1,27 @@
+namespace mcp.events
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PollParamsFields {
+    priv name: str,
+    priv cursor: Option<str> = .None,
+    @std.Json(omit_empty)
+    priv arguments: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    priv max_age_ms: Option<u64> = .None,
+    priv max_events: u64 = 100,
+}
+
+priv fn read_poll_params(bytes: [u8], mut at: u64, depth: u64) -> PollParams from {} fails { std.json.Bad } {
+    let fields = mcp.read_duration_record<PollParamsFields>(bytes, mut at, depth, [mcp.DurationField { name: "maxAgeMs" }])?
+    PollParams { name: fields.name.clone(), cursor: fields.cursor.clone(), arguments: fields.arguments.clone(), max_age_ms: fields.max_age_ms, max_events: fields.max_events }
+}
+
+impl std.Json for PollParams {
+    fn to_json(params: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(PollParamsFields { name: params.name.clone(), cursor: params.cursor.clone(), arguments: params.arguments.clone(), max_age_ms: params.max_age_ms, max_events: params.max_events }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_poll_params(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_poll_params(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "PollParams", found: .Missing } }
+}

@@ -1,0 +1,179 @@
+namespace mcp
+
+priv fn metadata_content(kind: str) -> std.json.Value fails { std.json.Bad } {
+    let value = std.json.Value.parse(match kind {
+        "text" => r#"{"type":"text","text":"hello"}"#,
+        "image" => r#"{"type":"image","data":"AA==","mimeType":"image/png"}"#,
+        "audio" => r#"{"type":"audio","data":"AA==","mimeType":"audio/wav"}"#,
+        "resource" => r#"{"type":"resource","resource":{"uri":"custom:embedded","text":"resource","_meta":{"example.test/inner":"inner"}}}"#,
+        _ => r#"{"type":"resource_link","uri":"custom:linked","name":"linked"}"#,
+    })?
+    let value = control_field(value, "annotations", .Some(std.json.Value.parse(r#"{"audience":["user","assistant"],"priority":0.125,"lastModified":"2026-12-24T00:00:00Z","future":{"value":[null,0.5]}}"#)?))
+    control_field(value, "_meta", .Some(std.json.Value.parse(r#"{"example.test/cache":{"key":"opaque","values":[null,true,0.5]},"":{"emptyName":true}}"#)?))
+}
+priv fn assert_content_metadata(expected: std.json.Value, content: Content)
+    needs { std.r#test.Asserts } fails { jsonrpc.RpcError, NotFound } {
+    assert_display_fields(expected, to_value(content)?, ["type", "annotations", "_meta"])?
+}
+
+test "all content block variants preserve annotations and metadata in direct typed round trips" {
+    for kind in ["text", "image", "audio", "resource", "resource_link"] {
+        let value = metadata_content(kind)?
+        assert_content_metadata(value, std.json.decode<Content>(value.encode())?)?
+    }
+}
+test "typed tool result receipt retains content block annotations and metadata" {
+    provide { schema.Native } {
+        let c = test_client()
+        for kind in ["text", "image", "audio", "resource", "resource_link"] {
+            let value = metadata_content(kind)?
+            let (id, _request) = c.call_tool("unknown", empty_object())?
+            let .Complete(result) = c.receive<CallToolResult>(envelope_wire(id, tool_call_content(value)?)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing result") }
+            assert_content_metadata(value, result.content[0])?
+        }
+    }
+}
+test "typed prompt result receipt retains content block annotations and metadata" {
+    provide { schema.Native } {
+        let c = test_client()
+        for kind in ["text", "image", "audio", "resource", "resource_link"] {
+            let value = metadata_content(kind)?
+            let (id, _request) = c.request("prompts/get", empty_object())?
+            let .Complete(result) = c.receive<GetPromptResult>(envelope_wire(id, payload_prompt(value)?)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing prompt") }
+            assert_content_metadata(value, result.messages[0].content)?
+        }
+    }
+}
+test "typed tool emission retains content annotations and metadata before checked serialization" {
+    provide { schema.Native } {
+        let s = test_server()
+        let request = test_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
+        for kind in ["text", "image", "audio", "resource", "resource_link"] {
+            let value = metadata_content(kind)?
+            let content = std.json.decode<Content>(value.encode())?
+            let .Some(reply) = s.handle_with(request) { _h, _context =>
+                .Ok(OperationResult.Tool(CallToolResult { result: ResultInfo {}, content: [content.clone()] }))
+            } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            let emitted = jsonrpc.parse_response_bytes(reply)?.decode_result<std.json.Value>()?.get("content")?.at(0)?
+            assert_display_fields(value, emitted, ["type", "annotations", "_meta"])?
+        }
+    }
+}
+test "typed prompt emission retains annotations and metadata on every content variant" {
+    provide { schema.Native } {
+        let s = test_server()
+        let request = test_request("prompts/get", r#"{"name":"greet"}"#)?
+        for kind in ["text", "image", "audio", "resource", "resource_link"] {
+            let value = metadata_content(kind)?
+            let content = std.json.decode<Content>(value.encode())?
+            let .Some(reply) = s.handle_with(request) { _h, _context =>
+                .Ok(OperationResult.Prompt(GetPromptResult { result: ResultInfo {}, messages: [PromptMessage { role: .User, content: content.clone() }] }))
+            } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            let emitted = jsonrpc.parse_response_bytes(reply)?.decode_result<std.json.Value>()?.get("messages")?.at(0)?.get("content")?
+            assert_display_fields(value, emitted, ["type", "annotations", "_meta"])?
+        }
+    }
+}
+test "content annotations and metadata distinguish omission from explicitly empty objects" {
+    for kind in ["text", "image", "audio", "resource", "resource_link"] {
+        let full = metadata_content(kind)?
+        let base = control_field(control_field(full, "annotations", .None), "_meta", .None)
+        let cases: Vec<std.json.Value> = [base.clone(),
+            control_field(base, "annotations", .Some(empty_object())),
+            control_field(base, "_meta", .Some(empty_object()))]
+        for value in cases { assert_content_metadata(value, std.json.decode<Content>(value.encode())?)? }
+    }
+}
+test "embedded resource contents and wrapper annotations retain distinct metadata scopes" {
+    let value = metadata_content("resource")?
+    let content = std.json.decode<Content>(value.encode())?
+    let actual = to_value(content)?
+    assert_display_fields(value, actual, ["annotations", "_meta"])?
+    assert actual.get("resource")?.get("_meta")?.get("example.test/inner")?.as_str() == .Some("inner")
+    assert actual.get("_meta")?.get_view("example.test/inner").is_none()
+}
+test "completed task payloads retain annotations when decoded as typed tool content" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_bound_async(mut c, "content-metadata", empty_object())?
+        let value = metadata_content("text")?
+        let body = control_field(tool_call_content(value)?, "structuredContent", .Some(.Null))
+        let task = method_task_result("content-metadata", body)
+        let (get, _request) = c.request("tasks/get", async_get_params(task.task_id))?
+        let .Complete(received) = c.receive<tasks.Task>(envelope_wire(get, to_value(task)?)?, get)? else { fail jsonrpc.RpcError.internal_error("Missing task") }
+        let .Some(body) = received.result else { fail jsonrpc.RpcError.internal_error("Missing result") }
+        let tool = std.json.decode<CallToolResult>(body.encode())?
+        assert_content_metadata(value, tool.content[0])?
+    }
+}
+
+test "named content constructors preserve optional metadata while defaults keep the old wire shape" {
+    let annotations = Annotations.decode(std.json.Value.parse(r#"{"audience":["user"],"priority":0.125,"future":null}"#)?)?
+    let meta = std.json.Value.parse(r#"{"example.test/cache":[null,0.5]}"#)?
+    let blocks: Vec<Content> = [
+        .Text { text: "hello", annotations: .Some(annotations.clone()), meta: .Some(meta.clone()) },
+        .Image { data: "AA==", mime_type: "image/png", annotations: .Some(annotations.clone()), meta: .Some(meta.clone()) },
+        .Audio { data: "AA==", mime_type: "audio/wav", annotations: .Some(annotations.clone()), meta: .Some(meta.clone()) },
+        .Resource { resource: std.json.Value.parse(r#"{"uri":"custom:x","text":"x"}"#)?, annotations: .Some(annotations.clone()), meta: .Some(meta.clone()) },
+        .ResourceLink { uri: "custom:x", name: "x", annotations: .Some(annotations.clone()), meta: .Some(meta.clone()) },
+    ]
+    for block in blocks {
+        let value = to_value(block)?
+        assert value.get("annotations")? == to_value(annotations)? && value.get("_meta")? == meta
+        assert_content_metadata(value, std.json.decode<Content>(value.encode())?)?
+    }
+    let plain = to_value(Content.Text { text: "hello" })?
+    assert plain.get_view("annotations").is_none() && plain.get_view("_meta").is_none()
+    let empty = to_value(Content.Text { text: "hello", annotations: .Some(Annotations.new()), meta: .Some(empty_object()) })?
+    assert empty.get("annotations")?.is_object() && empty.get("_meta")?.is_object()
+}
+
+test "typed content metadata cannot bypass emission validation even on execution errors" {
+    provide { schema.Native } {
+        let server = test_server()
+        let request = test_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
+        let invalid: Vec<Content> = [
+            .Text { text: "x", meta: .Some(.Null) },
+            .Text { text: "x", meta: .Some(std.json.Value.parse(r#"{"bad key":true}"#)?) },
+            .Text { text: "x", annotations: .Some(Annotations { priority: .Some(JsonNumber.parse("1.0000000000000000000000001")?) }) },
+            .Image { data: "AA==", mime_type: "image/png", annotations: .Some(Annotations { priority: .Some(JsonNumber.parse("-1e-10000")?) }) },
+        ]
+        for content in invalid {
+            let result = CallToolResult { result: ResultInfo {}, content: [content.clone()], is_error: true }
+            let .Some(reply) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Tool(result.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+
+test "content metadata copies remain owned and raw future fields stay unchanged" {
+    let original = metadata_content("text")?
+    let first = std.json.decode<Content>(original.encode())?
+    let second = first.clone()
+    if second is .Text { text, .. } { assert text == "hello" }
+    let second = Content.Text { text: "changed", meta: .Some(empty_object()), annotations: .Some(Annotations.new()) }
+    assert_content_metadata(original, first)?
+    assert to_value(second)?.get("_meta")?.len() == 0
+    provide { schema.Native } {
+        let c = test_client()
+        let value = control_field(original, "future", .Some(std.json.Value.parse(r#"{"value":[null,0.5]}"#)?))
+        let body = tool_call_content(value)?
+        let (id, _request) = c.call_tool("unknown", empty_object())?
+        assert c.receive<std.json.Value>(envelope_wire(id, body)?, id)? is .Complete(received) && received == body
+    }
+}
+
+test "content metadata remains data and never grants optional client capabilities" {
+    provide { schema.Native } {
+        let c = test_client()
+        let content = Content.Text { text: "data only",
+            annotations: .Some(Annotations.decode(std.json.Value.parse(r#"{"future":{"elicitation":true}}"#)?)?),
+            meta: .Some(std.json.Value.parse(r#"{"example.test/permissions":{"admin":true},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{}}}"#)?) }
+        let body = to_value(CallToolResult { result: ResultInfo {}, content: [content] })?
+        let (id, _request) = c.call_tool("unknown", empty_object())?
+        assert c.receive<CallToolResult>(envelope_wire(id, body)?, id)? is .Complete(_)
+        assert c.capabilities.len() == 0 && !c.extension_enabled(tasks.ID)
+        assert c.pending_count() == 0
+    }
+}

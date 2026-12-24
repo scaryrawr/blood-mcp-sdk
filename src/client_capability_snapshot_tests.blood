@@ -1,0 +1,262 @@
+namespace mcp
+
+priv fn snapshot_sampling_input() -> InputRequiredResult fails { std.json.Bad } {
+    retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"tools":[],"toolChoice":{"mode":"none"}}"#)?)
+}
+
+priv fn snapshot_operation_params(method: str) -> std.json.Value fails { jsonrpc.RpcError } {
+    match method {
+        "resources/read" => to_value(ReadResourceParams { uri: "memory://snapshot" })?,
+        "prompts/get" => to_value(GetPromptParams { name: "snapshot" })?,
+        _ => retry_original(),
+    }
+}
+
+test "adding sampling tools after transmission cannot retroactively authorize an incoming MRTR result" {
+    provide { schema.Native } {
+        let input = snapshot_sampling_input()?
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            let c = test_client()
+            c.set_capability("sampling", empty_object())?
+            let params = control_field(snapshot_operation_params(method)?, "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"snapshot-progress"}"#)?))
+            let (id, _request) = c.request(method, params)?
+            c.set_capability("sampling", sampling_settings(.Some(empty_object())))?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse && error.code == 0
+            assert c.pending_count() == 0
+            assert (try c.receive_notification(run_failure_progress("snapshot-progress")?)).is_err()
+        }
+    }
+}
+
+test "request authorized MRTR receipt survives capability removal while current fulfillment still refuses it" {
+    provide { schema.Native } {
+        let c = test_client()
+        c.set_capability("sampling", sampling_settings(.Some(empty_object())))?
+        let (id, _request) = c.request("tools/call", retry_original())?
+        c.set_capability("sampling", empty_object())?
+        let input = snapshot_sampling_input()?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+        let .InputRequired(received) = c.receive<Empty>(raw, id)? else { fail jsonrpc.RpcError.internal_error("Expected a request-authorized input") }
+        let calls: u64 = 0
+        let response = sampling_result()?
+        let result = try c.retry("tools/call", retry_original(), received) { _method, _params =>
+            calls += 1
+            response.clone()
+        }
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert calls == 0 && c.pending_count() == 0
+    }
+}
+
+test "concurrent form and URL requests validate incoming inputs against their own transmitted declarations" {
+    provide { schema.Native } {
+        let c = test_client()
+        c.set_capability("elicitation", task_delivery_settings("form"))?
+        let (form, _request) = c.request("tools/call", retry_original())?
+        c.set_capability("elicitation", task_delivery_settings("url"))?
+        let (url, _request) = c.request("tools/call", retry_original())?
+        let both = std.json.object()
+        both.push("form", empty_object())
+        both.push("url", empty_object())
+        c.set_capability("elicitation", both.finish())?
+        let wrong = jsonrpc.encode_response(jsonrpc.Response.ok(form.clone(), elicitation_url_input()))?
+        let rejected = try c.receive<Empty>(wrong, form)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 1
+        // A later downgrade must not invalidate a response the URL request allowed.
+        c.set_capability("elicitation", task_delivery_settings("form"))?
+        let valid = jsonrpc.encode_response(jsonrpc.Response.ok(url.clone(), elicitation_url_input()))?
+        assert c.receive<Empty>(valid, url)? is .InputRequired(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "task creation and get inputs cannot gain sampling tools permission from later capability changes" {
+    provide { schema.Native } {
+        let input = snapshot_sampling_input()?
+        let task = input_required_task(input)
+        for method in ["tools/call", "resources/read", "prompts/get", "tasks/get"] {
+            let c = task_get_client()?
+            c.set_capability("sampling", empty_object())?
+            let params = if method == "tasks/get" { task_get_params() } else { snapshot_operation_params(method)? }
+            let (id, _request) = c.request(method, params)?
+            c.set_capability("sampling", sampling_settings(.Some(empty_object())))?
+            let value = if method == "tasks/get" { to_value(task)? } else { tasks.creation_result(task)? }
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), value))?
+            let received = try c.receive<std.json.Value>(raw, id)
+            assert received is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "task inputs allowed by the originating request remain receivable after current capabilities narrow" {
+    provide { schema.Native } {
+        let task = input_required_task(snapshot_sampling_input()?)
+        for method in ["tools/call", "tasks/get"] {
+            let c = task_get_client()?
+            c.set_capability("sampling", sampling_settings(.Some(empty_object())))?
+            let params = control_field(task_get_params(), "taskId", .Some(.Str(task.task_id.clone())))
+            let (id, _request) = c.request(method, params)?
+            c.set_capability("sampling", empty_object())?
+            let value = if method == "tasks/get" { to_value(task)? } else { tasks.creation_result(task)? }
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), value))?
+            let received = c.receive<tasks.Task>(raw, id)?
+            if method == "tasks/get" { assert received is .Complete(task) && task.input_requests.is_some() }
+            else { assert received is .Task(task) && task.input_requests.is_some() }
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "enabling tasks after transmission cannot authorize a task result for the earlier request" {
+    provide { schema.Native } {
+        let c = test_client()
+        let server = task_delivery_server()?
+        let (id, request) = c.discover()?
+        c.receive<DiscoverResult>(server.handle_str(request) ?? "", id)?
+        let (id, _request) = c.request("tools/call", retry_original())?
+        c.enable_extension(tasks.ID)?
+        let value = tasks.creation_result(bare_creation_task(.Working))?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), value))?
+        let result = try c.receive<Empty>(raw, id)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+
+test "task notification snapshots preserve each subscription and unrelated pending state after rejected inputs" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let server = task_delivery_server()?
+        let filter = ListenParams { notifications: NotificationFilter { task_ids: .Some(["task-handle-must-not-leak"]) } }
+        c.set_capability("elicitation", task_delivery_settings("form"))?
+        let (form, request) = c.request("subscriptions/listen", filter)?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        c.set_capability("elicitation", task_delivery_settings("url"))?
+        let (url, request) = c.request("subscriptions/listen", filter)?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        c.set_capability("elicitation", task_delivery_settings("form"))?
+        let (ordinary, _request) = c.request("tools/list", run_failure_params("ordinary-progress"))?
+        let (tools, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let url_task = to_value(input_required_task(elicitation_url_input()))?
+        let form_task = to_value(input_required_task(elicitation_form_input(true)))?
+        let bad = termination_note("notifications/tasks", form, url_task)?
+        let rejected = try c.receive_notification(bad)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 4 && server.subscription_count() == 3
+        assert c.receive_notification(termination_note("notifications/tasks", form, form_task)?)?.is_some()
+        assert c.receive_notification(termination_note("notifications/tasks", url, url_task)?)?.is_some()
+        assert c.receive_notification(run_failure_progress("ordinary-progress")?)?.is_some()
+        let notifications = server.publish(.Tools)?
+        assert notifications.len() == 1 && c.receive_notification(notifications[0])?.is_some()
+        let response = jsonrpc.encode_response(jsonrpc.Response.ok(ordinary.clone(), envelope_tools()?))?
+        c.receive<Empty>(response, ordinary)?
+        for frame in server.close_subscriptions() {
+            let response = jsonrpc.parse_response(frame)?
+            c.receive<Empty>(frame, response.id)?
+        }
+        assert c.pending_count() == 0
+        assert c.cancel(form, "done")?.is_none() && c.cancel(url, "done")?.is_none() && c.cancel(tools, "done")?.is_none()
+    }
+}
+
+test "wrong response IDs cannot consume a capability snapshot from another pending request" {
+    provide { schema.Native } {
+        let c = test_client()
+        c.set_capability("elicitation", task_delivery_settings("form"))?
+        let (form, _request) = c.request("tools/call", retry_original())?
+        c.set_capability("elicitation", task_delivery_settings("url"))?
+        let (url, _request) = c.request("tools/call", retry_original())?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(url.clone(), elicitation_url_input()))?
+        assert (try c.receive<Empty>(raw, form)).is_err()
+        assert c.pending_count() == 2
+        c.set_capability("elicitation", task_delivery_settings("form"))?
+        assert c.receive<Empty>(raw, url)? is .InputRequired(_)
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(form.clone(), elicitation_form_input(true)))?
+        assert c.receive<Empty>(raw, form)? is .InputRequired(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "repeated request time capability rejection releases matched pending and progress slots" {
+    provide { schema.Native } {
+        let c = test_client()
+        let input = snapshot_sampling_input()?
+        for _i in 0..32 {
+            c.set_capability("sampling", empty_object())?
+            let (id, _request) = c.request("tools/call", run_failure_params("snapshot-progress"))?
+            c.set_capability("sampling", sampling_settings(.Some(empty_object())))?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0 && c.routes.watches.is_empty()
+        }
+    }
+}
+
+test "capability snapshots reflect sanitized transmitted metadata rather than caller extras" {
+    provide { schema.Native } {
+        let c = test_client()
+        let params = std.json.Value.parse(r#"{"name":"tool","_meta":{"io.modelcontextprotocol/clientCapabilities":{"roots":{}}}}"#)?
+        let (id, request) = c.request("tools/call", params)?
+        let .Request(parsed) = jsonrpc.parse_message(request)? else { fail jsonrpc.RpcError.internal_error("Expected a request") }
+        let metadata = parsed.decode_params<std.json.Value>()?.get("_meta")?
+        assert metadata.get("io.modelcontextprotocol/clientCapabilities")?.get_view("roots").is_none()
+        c.set_capability("roots", empty_object())?
+        let input = retry_input("roots/list", empty_object())
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+        let result = try c.receive<Empty>(raw, id)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+
+test "standalone task routers retain original declarations and ignore peer capability echoes" {
+    provide { schema.Native } {
+        let router = NotificationRouter.new()
+        let id = jsonrpc.Id.str("snapshot")
+        let filter = ListenParams { notifications: NotificationFilter { task_ids: .Some(["task-handle-must-not-leak"]) } }
+        let capabilities = task_delivery_capabilities(.Some(task_delivery_settings("form")))
+        let params = to_value(filter)?
+        params = control_field(params, "_meta", .Some(to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: capabilities })?))
+        router.register(id, "subscriptions/listen", params)?
+        let ack = to_value(filter)?
+        router.receive(termination_note("notifications/subscriptions/acknowledged", id, ack)?)?
+        // A server cannot upgrade the declaration by echoing capabilities in its
+        // own metadata, even if the notification otherwise has a valid task body.
+        let forged_meta = std.json.object()
+        forged_meta.push("io.modelcontextprotocol/subscriptionId", to_value(id)?)
+        forged_meta.push("io.modelcontextprotocol/clientCapabilities", task_delivery_capabilities(.Some(task_delivery_settings("url"))))
+        let task = to_value(input_required_task(elicitation_url_input()))?
+        let forged = control_field(task, "_meta", .Some(forged_meta.finish()))
+        let result = try router.receive(control_note("notifications/tasks", forged))
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert router.watches.len() == 1 && router.watches[0].acknowledged
+        assert router.receive(termination_note("notifications/tasks", id, to_value(input_required_task(elicitation_form_input(true)))?)?)?.is_some()
+    }
+}
+
+test "late task negotiation cannot upgrade an earlier task notification subscription" {
+    provide { schema.Native } {
+        let c = test_client()
+        let server = task_delivery_server()?
+        let (discovery, request) = c.discover()?
+        c.receive<DiscoverResult>(server.handle_str(request) ?? "", discovery)?
+        let filter = ListenParams { notifications: NotificationFilter { task_ids: .Some(["creation-handle"]) } }
+        let (id, _request) = c.request("subscriptions/listen", filter)?
+        c.enable_extension(tasks.ID)?
+        // A malicious/nonconforming peer acknowledges instead of returning the
+        // required missing-extension error for that original listen request.
+        c.receive_notification(termination_note("notifications/subscriptions/acknowledged", id, to_value(filter)?)?)?
+        let note = termination_note("notifications/tasks", id, to_value(bare_creation_task(.Working))?)?
+        let result = try c.receive_notification(note)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 1
+        assert c.cancel(id, "cleanup")?.is_some()
+        assert c.pending_count() == 0
+    }
+}

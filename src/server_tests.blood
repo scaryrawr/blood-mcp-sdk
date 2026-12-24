@@ -1,0 +1,329 @@
+namespace mcp
+
+@derive(Copy)
+priv struct TestHandler {
+    priv calls: u64 = 0,
+    priv notifications: u64 = 0,
+}
+
+impl Handler for TestHandler {
+    fn notification(mut h: Self, _note: jsonrpc.Notification) { h.notifications += 1 }
+    fn list_tools(_h: Self) -> Vec<Tool> {
+        [Tool { name: "echo", description: "Echo text", input_schema: object_schema() }]
+    }
+
+    fn call_tool(mut h: Self, name: str, arguments: std.json.Value) -> CallToolResult fails { jsonrpc.RpcError } {
+        if name == "error" { return CallToolResult.error("Tool execution failed") }
+        if name != "echo" { fail jsonrpc.RpcError.invalid_params("Unknown tool") }
+        let text = string_argument(arguments, "text")?
+        if text == "__fail" { return CallToolResult.error("Tool execution failed") }
+        h.calls += 1
+        CallToolResult.text(text)
+    }
+
+    fn list_resources(_h: Self) -> Vec<Resource> {
+        [Resource { uri: "memory://hello", name: "hello", mime_type: "text/plain" }]
+    }
+
+    fn read_resource(mut _h: Self, uri: str) -> ReadResourceResult fails { jsonrpc.RpcError } {
+        if uri != "memory://hello" { fail jsonrpc.RpcError.invalid_params("Resource not found") }
+        ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {}, contents: [ResourceContents.from_text(uri, "hello", "")] }
+    }
+
+    fn list_prompts(_h: Self) -> Vec<Prompt> {
+        [Prompt { name: "greet", arguments: [PromptArgument { name: "name", required: true }] }]
+    }
+
+    fn get_prompt(mut _h: Self, name: str, arguments: std.json.Value) -> GetPromptResult fails { jsonrpc.RpcError } {
+        if name != "greet" { fail jsonrpc.RpcError.invalid_params("Unknown prompt") }
+        let who = string_argument(arguments, "name")?
+        GetPromptResult { result: ResultInfo {}, messages: [PromptMessage { role: .User, content: .Text { text: "Hello $who" } }] }
+    }
+}
+
+priv fn test_server() -> Server<TestHandler> {
+    Server.new(Implementation { name: "test", version: "0.1.0" },
+        Features { tools: true, resources: true, prompts: true }, TestHandler {})
+}
+
+/// Adds modern protocol metadata to ordinary method parameters.
+priv fn test_request(method: str, params: str) -> str fails { std.json.Bad, jsonrpc.Error } {
+    let object = std.json.Value.parse(params)?
+    let fields = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push(keys[i], values[i]) }
+    }
+    let meta = RequestMeta {
+        protocol_version: PROTOCOL_VERSION,
+        client_capabilities: empty_object(),
+        client_info: .Some(Implementation { name: "test-client", version: "1" }),
+    }
+    fields.push("_meta", std.json.Value.parse(std.json.encode(meta))?)
+    jsonrpc.encode_request(jsonrpc.Request.with_params(jsonrpc.Id.int(1), method.clone(), fields.finish())?)?
+}
+
+priv fn test_reply(mut s: Server<TestHandler>, method: str, params: str) -> jsonrpc.Response needs { schema.Native } fails { jsonrpc.Error, std.json.Bad } {
+    let request = test_request(method, params)?
+    let .Some(raw) = s.handle_str(request) else {
+        fail jsonrpc.Error { kind: .InvalidResponse, message: "Expected a response" }
+    }
+    jsonrpc.parse_response(raw)?
+}
+
+test "discovery advertises the current version capabilities identity and caching" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    let response = test_reply(mut s, "server/discover", "{}")?
+    let result = response.decode_result<DiscoverResult>()?
+    assert result.supported_versions[0] == "2026-07-28"
+    assert result.capabilities.tools.is_some()
+    assert result.capabilities.resources.is_some()
+    assert result.capabilities.prompts.is_some()
+    assert result.result.result_type == .Complete
+    assert result.result.meta.is_some()
+    assert result.cache.ttl_ms.is_zero()
+    assert result.cache.cache_scope == .Private
+    }
+}
+
+test "requests do not require discovery or initialization" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    assert test_reply(mut s, "tools/list", "{}")?.is_ok()
+    assert test_reply(mut s, "prompts/list", "{}")?.is_ok()
+    }
+}
+
+test "required request metadata is validated on every request" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    assert test_reply(mut s, "tools/list", "{}")?.is_ok()
+    for params in ["{}", r#"{"_meta":{}}"#,
+        r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}"#,
+        r#"{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":[]}}"#] {
+        let request = jsonrpc.Request.with_params_raw(jsonrpc.Id.int(2), "tools/list", params.clone())?
+        let payload = jsonrpc.encode_request(request)?
+        let raw = s.handle_str(payload) ?? ""
+        let error = jsonrpc.parse_response(raw)?.error()
+        assert error is .Some(e) && e.code == -32602
+    }
+    }
+}
+
+test "unsupported versions return -32022 with supported and requested versions" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    let request = test_request("server/discover", "{}")?.replace(PROTOCOL_VERSION, "1900-01-01")
+    let raw = s.handle_str(request) ?? ""
+    let response = jsonrpc.parse_response(raw)?
+    let .Some(error) = response.error() else {
+        assert false
+        return
+    }
+    assert error.code == -32022
+    let data = error.decode_data<UnsupportedVersion>()?
+    assert data is .Some(d) && d.supported[0] == PROTOCOL_VERSION && d.requested == "1900-01-01"
+    // The failed request cannot poison a later request on the same connection.
+    assert test_reply(mut s, "tools/list", "{}")?.is_ok()
+    }
+}
+
+test "legacy initialization and removed ping are not implemented" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    let raw = s.handle_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#) ?? ""
+    assert raw.contains(PROTOCOL_VERSION)
+    assert jsonrpc.parse_response(raw)?.is_err()
+    let error = test_reply(mut s, "ping", "{}")?.error()
+    assert error is .Some(e) && e.code == -32601
+    }
+}
+
+test "tools list and call return typed complete results" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    let listed = test_reply(mut s, "tools/list", "{}")?.decode_result<ListToolsResult>()?
+    assert listed.tools.len() == 1
+    assert listed.tools[0].name == "echo"
+    let result = test_reply(mut s, "tools/call", r#"{"name":"echo","arguments":{"text":"hi\n世界"}}"#)?.decode_result<CallToolResult>()?
+    assert !result.is_error
+    assert result.result.result_type == .Complete
+    assert result.content.len() == 1
+    assert std.json.encode(result.content[0]) == r#"{"type":"text","text":"hi\n世界"}"#
+    }
+}
+
+test "tool execution errors differ from protocol errors" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    let response = test_reply(mut s, "tools/call", r#"{"name":"echo","arguments":{"text":"__fail"}}"#)?
+    assert response.is_ok()
+    assert response.decode_result<CallToolResult>()?.is_error
+    assert test_reply(mut s, "tools/call", r#"{"name":"missing"}"#)?.is_err()
+    }
+}
+
+test "invalid tool arguments and missing names are protocol errors" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    assert test_reply(mut s, "tools/call", r#"{"name":"echo","arguments":[]}"#)?.is_err()
+    assert test_reply(mut s, "tools/call", r#"{"name":"echo","arguments":null}"#)?.is_err()
+    assert test_reply(mut s, "tools/call", r#"{"name":"echo","arguments":{"text":3}}"#)?.is_err()
+    assert test_reply(mut s, "tools/call", "{}")?.is_err()
+    }
+}
+
+test "resources list read and missing resource use current error code" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    let listed = test_reply(mut s, "resources/list", "{}")?.decode_result<ListResourcesResult>()?
+    assert listed.resources[0].uri == "memory://hello"
+    let read = test_reply(mut s, "resources/read", r#"{"uri":"memory://hello"}"#)?.decode_result<ReadResourceResult>()?
+    assert read.contents[0].as_text() == .Some("hello")
+    assert read.cache.cache_scope == .Private
+    let error = test_reply(mut s, "resources/read", r#"{"uri":"memory://missing"}"#)?.error()
+    assert error is .Some(e) && e.code == -32602
+    let templates = test_reply(mut s, "resources/templates/list", "{}")?.decode_result<ListResourceTemplatesResult>()?
+    assert templates.resource_templates.is_empty()
+    }
+}
+
+test "prompts list and get enforce string arguments" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    let listed = test_reply(mut s, "prompts/list", "{}")?.decode_result<ListPromptsResult>()?
+    assert listed.prompts[0].name == "greet"
+    let prompt = test_reply(mut s, "prompts/get", r#"{"name":"greet","arguments":{"name":"Ada"}}"#)?.decode_result<GetPromptResult>()?
+    assert prompt.messages.len() == 1
+    assert std.json.encode(prompt.messages[0]) == r#"{"role":"user","content":{"type":"text","text":"Hello Ada"}}"#
+    assert test_reply(mut s, "prompts/get", r#"{"name":"greet","arguments":{"name":123}}"#)?.is_err()
+    assert test_reply(mut s, "prompts/get", r#"{"name":"greet","arguments":null}"#)?.is_err()
+    }
+}
+
+test "unknown methods and unsupported list cursors are rejected" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    assert test_reply(mut s, "missing", "{}")?.is_err()
+    assert test_reply(mut s, "tools/list", r#"{"cursor":"next"}"#)?.is_err()
+    }
+}
+
+test "notifications never invoke tools or produce responses" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    assert s.handle_str(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo","arguments":{"text":"ignore"}}}"#).is_none()
+    assert s.handler.calls == 0
+    assert s.handle_str(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#).is_none()
+    assert s.handle_str(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#).is_none()
+    }
+}
+
+test "malformed envelopes batches and null ids produce errors without null id" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    for payload in ["{", "[]", r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"1.0","id":1,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/list"}"#] {
+        let raw = s.handle_str(payload) ?? ""
+        let object = std.json.Value.parse(raw)?
+        assert object.get_view("error").is_some()
+        assert object.get_view("id").is_none()
+    }
+    }
+}
+
+test "message limits are enforced" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    s.set_max_message_bytes(8)?
+    assert s.max_message_bytes() == 8
+    let raw = s.handle_str("0123456789") ?? ""
+    assert std.json.Value.parse(raw)?.get_view("error").is_some()
+    assert (try s.set_max_message_bytes(0)).is_err()
+    }
+}
+
+test "unadvertised capabilities cannot be invoked" {
+    provide { mcp.schema.Native } {
+    let s = Server.new(Implementation { name: "none", version: "1" }, Features {}, TestHandler {})
+    let result = test_reply(mut s, "server/discover", "{}")?.decode_result<DiscoverResult>()?
+    assert result.capabilities.tools.is_none()
+    assert std.json.encode(result.capabilities) == "{}"
+    assert test_reply(mut s, "tools/list", "{}")?.is_err()
+    }
+}
+
+test "string request identifiers are echoed exactly" {
+    provide { mcp.schema.Native } {
+    let s = test_server()
+    let payload = test_request("tools/list", "{}")?.replace(r#""id":1"#, r#""id":"a\"b""#)
+    let raw = s.handle_str(payload) ?? ""
+    assert jsonrpc.parse_response(raw)?.id == jsonrpc.Id.str("a\"b")
+    }
+}
+
+test "stdio serves messages immediately and exits cleanly at EOF" {
+    provide { mcp.schema.Native } {
+    provide { std.sys.Stdio.Capture } {
+        let s = test_server()
+        let request = test_request("server/discover", "{}")?
+        std.sys.Stdio.Capture.feed_text("$request\n")
+        mcp.stdio.serve(mut s)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.ends_with("\n")
+        assert jsonrpc.parse_response(output)?.decode_result<DiscoverResult>()?.result.result_type == .Complete
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stdin_left() == 0
+    }
+    }
+}
+
+test "stdio rejects truncated input without executing it" {
+    provide { mcp.schema.Native } {
+    provide { std.sys.Stdio.Capture } {
+        let s = test_server()
+        std.sys.Stdio.Capture.feed_text(test_request("tools/list", "{}")?)
+        let rejected = try {
+            mcp.stdio.serve(mut s)?
+            false
+        } catch {
+            mcp.stdio.FramingError.UnterminatedMessage => true,
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+    }
+}
+
+test "stdio errors on oversize input without allocating an unbounded line" {
+    provide { mcp.schema.Native } {
+    provide { std.sys.Stdio.Capture } {
+        let s = test_server()
+        s.set_max_message_bytes(8)?
+        std.sys.Stdio.Capture.feed_text("123456789\n")
+        let rejected = try {
+            mcp.stdio.serve(mut s)?
+            false
+        } catch {
+            mcp.stdio.FramingError.MessageTooLarge => true,
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+    }
+}
+
+test "stdio writes no response to notifications" {
+    provide { mcp.schema.Native } {
+    provide { std.sys.Stdio.Capture } {
+        let s = test_server()
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n")
+        mcp.stdio.serve(mut s)?
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+    }
+}

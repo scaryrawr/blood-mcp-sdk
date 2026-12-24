@@ -1,0 +1,20 @@
+namespace mcp
+
+/// Display hint only. The SDK never fetches or renders an icon URI.
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "lowercase")
+pub enum IconTheme { Light, Dark }
+
+/// Typed protocol icon metadata. A missing optional field is distinct from an
+/// explicitly empty MIME type or sizes array. Rendering and URI trust are host policy.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Icon {
+    pub src: str,
+    @std.Json(omit_empty)
+    pub mime_type: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub sizes: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub theme: Option<IconTheme> = .None,
+}

@@ -1,0 +1,100 @@
+namespace mcp.inputs
+
+/// Checks a server-issued input request for task registration or matched MRTR response validation.
+pub fn validate_request(request: std.json.Value) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let shape = input_request_schema()?
+    let valid = mcp.schema.validate(shape, request) catch {
+        mcp.schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message),
+    }
+    if !valid { fail jsonrpc.RpcError.invalid_params("Malformed input request shape") }
+    let method = mcp.string_argument(request, "method")?
+    match method {
+        "elicitation/create" => {
+            let params = request.get("params") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing elicitation params") }
+            mcp.string_argument(params, "message")?
+            let mode = if params.get_view("mode") is .Some(value) {
+                let .Some(mode) = value.as_str() else { fail jsonrpc.RpcError.invalid_params("Elicitation mode must be a string") }
+                mode
+            } else { "form" }
+            if mode == "form" {
+                let requested = params.get("requestedSchema") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing requestedSchema") }
+                if mcp.string_argument(requested, "type")? != "object" { fail jsonrpc.RpcError.invalid_params("Form requestedSchema must have type object") }
+                mcp.schema.check(requested) catch { mcp.schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message) }
+            } else if mode == "url" {
+                let _ = mcp.string_argument(params, "url")?
+            } else { fail jsonrpc.RpcError.invalid_params("Unsupported elicitation mode") }
+        },
+        "sampling/createMessage" => {
+            let params = request.get("params") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing sampling params") }
+            if !params.is_object() { fail jsonrpc.RpcError.invalid_params("Sampling params must be an object") }
+        },
+        "roots/list" => {},
+        _ => fail jsonrpc.RpcError.invalid_params("Unknown input request method"),
+    }
+}
+
+/// A pending map is untrusted on restoration/receipt, just like fresh requests.
+pub fn validate_requests(requests: std.json.Value) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if !requests.is_object() || requests.len() == 0 || requests.len() > 32 {
+        fail jsonrpc.RpcError.invalid_params("inputRequests must be a nonempty object of at most 32 requests")
+    }
+    if requests is .Object { keys, values } {
+        let seen: Vec<str> = []
+        for i in 0..values.len() {
+            if seen.contains(keys[i]) { fail jsonrpc.RpcError.invalid_params("Duplicate input request ID") }
+            seen.push(keys[i].clone())
+            validate_request(values[i])?
+        }
+    }
+}
+
+/// Validate the method-specific result shape and, for accepted forms, the original requested schema.
+/// Unknown response keys are handled by the caller; this function validates only a matched pair.
+pub fn validate_response(request: std.json.Value, response: std.json.Value) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    validate_request(request)?
+    let method = mcp.string_argument(request, "method")?
+    let name = match method {
+        "elicitation/create" => "ElicitResult",
+        "sampling/createMessage" => "CreateMessageResult",
+        "roots/list" => "ListRootsResult",
+        _ => fail jsonrpc.RpcError.invalid_params("Unknown input request method"),
+    }
+    let shape = response_schema(name)?
+    let valid = mcp.schema.validate(shape, response) catch {
+        mcp.schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message),
+    }
+    if !valid { fail jsonrpc.RpcError.invalid_params("Input response does not match $method result shape") }
+    if method == "elicitation/create" {
+        let params = request.get("params") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing elicitation params") }
+        let action = mcp.string_argument(response, "action")?
+        let url_mode = if params.get_view("mode") is .Some(mode) { mode.as_str() == .Some("url") } else { false }
+        if action != "accept" || url_mode {
+            if response.get_view("content").is_some() { fail jsonrpc.RpcError.invalid_params("Only accepted form elicitation may contain content") }
+        } else {
+            let content = response.get("content") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Accepted form elicitation requires content") }
+            let requested = params.get("requestedSchema") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing requestedSchema") }
+            let matches = mcp.schema.validate(requested, content) catch {
+                mcp.schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message),
+            }
+            if !matches { fail jsonrpc.RpcError.invalid_params("Elicitation content violates requestedSchema") }
+        }
+    }
+    if method == "roots/list" {
+        let roots = response.get("roots") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing roots") }
+        if roots is .List(items) {
+            for i in 0..items.len() {
+                if !mcp.string_argument(items[i], "uri")?.starts_with("file://") { fail jsonrpc.RpcError.invalid_params("Root URI must start with file://") }
+            }
+        }
+    }
+}
+
+/// All known responses are checked before the caller mutates state. Unknown keys are ignored.
+pub fn validate_responses(requests: std.json.Value, responses: std.json.Value) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if !requests.is_object() || !responses.is_object() { fail jsonrpc.RpcError.invalid_params("Expected input request/response objects") }
+    if requests is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if responses.get_view(keys[i]) is .Some(response) { validate_response(values[i], response)? }
+        }
+    }
+}

@@ -1,0 +1,64 @@
+namespace mcp
+
+priv struct Extension {
+    priv id: str,
+    priv settings: std.json.Value,
+}
+
+priv fn extension_method(method: str) -> Option<str> {
+    if method.starts_with("tasks/") { return .Some(tasks.ID) }
+    if method.starts_with("events/") { return .Some(events.ID) }
+    if method.starts_with("skills/") || method == "resources/directory/read" { return .Some(skills.ID) }
+    .None
+}
+
+/// Enable only extensions for which the application wires a backend.
+pub fn Server.enable_extension<H: Handler>(mut s: Server<H>, id: str, settings: std.json.Value) fails { jsonrpc.RpcError } {
+    if id != tasks.ID && id != events.ID && id != skills.ID { fail jsonrpc.RpcError.invalid_params("Unknown extension") }
+    capability_document(settings)?
+    validate_extension_settings(id, settings, true)?
+    if id == skills.ID && !s.features.resources { fail jsonrpc.RpcError.invalid_params("Skills require resources support") }
+    for existing in s.extensions {
+        if existing.id == id { fail jsonrpc.RpcError.invalid_params("Extension already enabled") }
+    }
+    s.extensions.push(Extension { id: id.clone(), settings: settings.clone() })
+}
+
+pub fn Server.extension_capabilities<H: Handler>(s: Server<H>) -> std.json.Value {
+    let result = std.json.object()
+    for extension in s.extensions { result.push(extension.id, extension.settings) }
+    result.finish()
+}
+
+pub fn Server.extension_settings<H: Handler>(s: Server<H>, id: str) -> Option<std.json.Value> {
+    for extension in s.extensions { if extension.id == id { return .Some(extension.settings.clone()) } }
+    .None
+}
+
+pub fn Server.require_extension<H: Handler>(s: Server<H>, meta: RequestMeta, id: str) fails { jsonrpc.RpcError } {
+    let supported = s.extensions.any { extension => extension.id == id }
+    if !supported { fail jsonrpc.RpcError.method_not_found() }
+    if meta.client_capabilities.get_view("extensions") is .Some(extensions) {
+        if extensions.get_view(id) is .Some(settings) {
+            if settings.is_object() { return }
+        }
+    }
+    let required = std.json.object()
+    let extensions = std.json.object()
+    extensions.push(id, empty_object())
+    required.push("extensions", extensions.finish())
+    fail jsonrpc.RpcError.with_data(-32021, "Missing required client extension", MissingCapabilities {
+        required_capabilities: required.finish(),
+    })
+}
+
+/// Serializes a typed backend result for extension dispatch.
+pub fn to_value<T: std.Json>(value: T) -> std.json.Value fails { jsonrpc.RpcError } {
+    std.json.Value.parse(std.json.encode(value)) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("Invalid extension result"),
+    }
+}
+
+namespace mcp.skills
+
+pub const ID: str = "io.modelcontextprotocol/skills"

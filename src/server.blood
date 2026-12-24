@@ -1,0 +1,349 @@
+namespace mcp
+
+/// Synchronous application callbacks. List methods return a complete, stable page.
+/// Unknown tool/prompt names and missing resources should fail with invalid_params (-32602).
+/// Callbacks MUST NOT infer conversation, identity, or capabilities from connection history.
+pub trait Handler {
+    fn list_tools(h: Self) -> Vec<Tool>;
+    fn call_tool(mut h: Self, name: str, arguments: std.json.Value) -> CallToolResult fails { jsonrpc.RpcError };
+    fn list_resources(h: Self) -> Vec<Resource>;
+    fn read_resource(mut h: Self, uri: str) -> ReadResourceResult fails { jsonrpc.RpcError };
+    fn list_prompts(h: Self) -> Vec<Prompt>;
+    fn get_prompt(mut h: Self, name: str, arguments: std.json.Value) -> GetPromptResult fails { jsonrpc.RpcError };
+    fn list_resource_templates(_h: Self) -> Vec<ResourceTemplate> { [] }
+    fn complete(mut _h: Self, _params: CompleteParams) -> CompleteResult fails { jsonrpc.RpcError } {
+        fail jsonrpc.RpcError.method_not_found()
+    }
+    fn extension(mut _h: Self, _context: RequestContext) -> std.json.Value fails { jsonrpc.RpcError } {
+        fail jsonrpc.RpcError.method_not_found()
+    }
+    fn notification(mut _h: Self, _note: jsonrpc.Notification) {}
+    fn closing(mut _h: Self) -> Vec<str> { [] }
+    /// Applications serving private task IDs must explicitly authorize the subscription.
+    fn authorize_subscription(h: Self, filter: NotificationFilter) -> NotificationFilter fails { jsonrpc.RpcError } {
+        if filter.task_ids.is_some() { fail jsonrpc.RpcError.invalid_params("Task subscriptions require an authorization hook") }
+        filter.clone()
+    }
+}
+
+/// Stateless MCP dispatcher. It does not retain protocol context between requests.
+pub struct Server<H: Handler> {
+    priv handler: H,
+    priv info: Implementation,
+    priv features: Features,
+    priv max_message_bytes: u64,
+    priv page_size: u64,
+    priv subscriptions: Vec<Subscription>,
+    priv extensions: Vec<Extension>,
+    priv runtime_handle: u64,
+}
+
+/// Builds a modern-only server with a 1 MiB incoming message limit.
+pub fn Server.new<H: Handler>(move info: Implementation, features: Features, move handler: H) -> Server<H> {
+    Server<H> { handler, info, features, max_message_bytes: 1_048_576, page_size: 100, subscriptions: [], extensions: [], runtime_handle: 0 }
+}
+
+/// For transport adapters: borrow application state during idle ticks.
+pub fn Server.with_handler<H: Handler, T>(mut s: Server<H>, body: (mut H) -> T fails E) -> T fails E {
+    body(mut s.handler)?
+}
+
+pub fn Server.set_runtime_handle<H: Handler>(mut s: Server<H>, handle: u64) { s.runtime_handle = handle }
+
+/// Maximum incoming message bytes (excluding the stdio newline).
+pub fn Server.max_message_bytes<H: Handler>(s: Server<H>) -> u64 { s.max_message_bytes }
+
+/// Changes the limit; values must be between 1 byte and the JSON-RPC parser's safe limit.
+pub fn Server.set_max_message_bytes<H: Handler>(mut s: Server<H>, limit: u64) fails { jsonrpc.RpcError } {
+    if limit == 0 || limit > jsonrpc.MAX_SAFE_PAYLOAD_BYTES {
+        fail jsonrpc.RpcError.invalid_params("Invalid message size limit")
+    }
+    s.max_message_bytes = limit
+}
+
+/// Handles one unframed MCP message. Notifications and unsolicited responses have no reply.
+/// Rejects batches and null request identifiers. Errors with unreadable IDs omit id.
+pub fn Server.handle_bytes<H: Handler>(mut s: Server<H>, payload: [u8]) -> Option<std.bytes.Bytes> needs { schema.Native } {
+    s.handle_with(payload) { h, context =>
+        try {
+            match context.method {
+                "tools/call" => {
+                    let params = decode_context<CallToolParams>(context)?
+                    OperationResult.Tool(h.call_tool(params.name, arguments_or_empty(params.arguments)?)?)
+                },
+                "resources/read" => {
+                    let params = decode_context<ReadResourceParams>(context)?
+                    OperationResult.Resource(h.read_resource(params.uri)?)
+                },
+                "prompts/get" => {
+                    let params = decode_context<GetPromptParams>(context)?
+                    OperationResult.Prompt(h.get_prompt(params.name, arguments_or_empty(params.arguments)?)?)
+                },
+                "completion/complete" => OperationResult.Completion(h.complete(decode_context<CompleteParams>(context)?)?),
+                _ => OperationResult.Extension(h.extension(context)?),
+            }
+        }
+    }
+}
+
+/// Effect-polymorphic operation callbacks may use any effects held by their caller.
+/// Return Err for a protocol error. Host failures propagate to the transport/application.
+pub fn Server.handle_with<H: Handler>(mut s: Server<H>, payload: [u8],
+    invoke: (mut H, mut RequestContext) -> Result<OperationResult, jsonrpc.RpcError> fails E,
+) -> Option<std.bytes.Bytes> needs { schema.Native } fails E {
+    let out = std.bytes.Bytes.new()
+    let message = try {
+        jsonrpc.parse_message_bytes_with(payload, jsonrpc.Options {
+            max_payload_bytes: s.max_message_bytes,
+            max_batch_len: 1,
+        })?
+    } catch {
+        jsonrpc.Error { kind, .. } => {
+            let error = if kind is .ParseError { jsonrpc.RpcError.parse_error() }
+                else { jsonrpc.RpcError.invalid_request() }
+            encode_error(.None, error, mut out)
+            return .Some(move out)
+        },
+    }
+    match message {
+        .Request(request) => {
+            if request.id.is_null() {
+                encode_error(.None, jsonrpc.RpcError.invalid_request(), mut out)
+            } else {
+                try {
+                    s.dispatch(request, mut out, invoke)?
+                } catch {
+                    jsonrpc.RpcError { code, message, data } => {
+                        out.clear()
+                        encode_error(.Some(request.id.clone()), jsonrpc.RpcError { code, message, data }, mut out)
+                    },
+                    _ => ?,
+                }
+            }
+            .Some(move out)
+        },
+        .Notification(note) => {
+            let params = if note.params is .Some(raw) {
+                std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+            } else { empty_object() }
+            validate_notification_payload(note.method, params) catch { jsonrpc.RpcError { .. } => return .None }
+            s.handler.notification(note)
+            if note.method == "notifications/cancelled" {
+                if (try note.decode_params<CancelParams>()).ok() is .Some(params) {
+                    s.cancel_subscription(params.request_id)
+                }
+            }
+            .None
+        },
+        .Response(_) => .None,
+    }
+}
+
+/// String convenience wrapper around handle_bytes.
+pub fn Server.handle_str<H: Handler>(mut s: Server<H>, payload: str) -> Option<str> needs { schema.Native } {
+    if s.handle_bytes(payload) is .Some(bytes) {
+        let text = bytes.to_str() catch { std.Malformed { .. } => return .None }
+        return .Some(text)
+    }
+    .None
+}
+
+/// MCP 2026 errors with unreadable IDs omit id rather than emitting JSON-RPC's null id.
+priv fn encode_error(id: Option<jsonrpc.Id>, error: jsonrpc.RpcError, mut out: std.bytes.Bytes) {
+    out.push_str(r#"{"jsonrpc":"2.0","error":"#)
+    jsonrpc.encode_rpc_error_object_into(error, mut out)
+    if id is .Some(value) {
+        out.push_str(r#", "id":"#)
+        jsonrpc.encode_id_into(value, mut out)
+    }
+    out.push_byte('}')
+}
+
+priv fn object_params(request: jsonrpc.Request) -> std.json.Value fails { jsonrpc.RpcError } {
+    let value = if request.params is .Some(raw) {
+        std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid parameter object"),
+        }
+    } else { empty_object() }
+    if !value.is_object() { fail jsonrpc.RpcError.invalid_params("Expected an object for params") }
+    value
+}
+
+@derive(std.Json)
+priv struct RequiredMetadata {
+    @std.Json(rename: "_meta")
+    priv meta: RequestMeta,
+}
+
+@derive(std.Json)
+priv struct UnsupportedVersion {
+    priv supported: Vec<str>,
+    priv requested: str,
+}
+
+priv fn validate_metadata(request: jsonrpc.Request) -> RequestMeta fails { jsonrpc.RpcError } {
+    validate_request_capability_metadata(object_params(request)?)?
+    let envelope = request.decode_params<RequiredMetadata>()?
+    if envelope.meta.protocol_version != PROTOCOL_VERSION {
+        fail jsonrpc.RpcError.with_data(-32022, "Unsupported protocol version", UnsupportedVersion {
+            supported: [PROTOCOL_VERSION], requested: envelope.meta.protocol_version.clone(),
+        })
+    }
+    if envelope.meta.progress_token is .Some(token) {
+        if token.is_null() { fail jsonrpc.RpcError.invalid_params("progressToken cannot be null") }
+    }
+    envelope.meta.clone()
+}
+
+pub fn Server.set_page_size<H: Handler>(mut s: Server<H>, size: u64) fails { jsonrpc.RpcError } {
+    if size == 0 || size > 1000 { fail jsonrpc.RpcError.invalid_params("page size must be 1..1000") }
+    s.page_size = size
+}
+
+priv fn arguments_or_empty(arguments: Option<std.json.Value>) -> std.json.Value fails { jsonrpc.RpcError } {
+    if arguments is .Some(value) {
+        if !value.is_object() { fail jsonrpc.RpcError.invalid_params("Expected an argument object") }
+        return value.clone()
+    }
+    empty_object()
+}
+
+pub fn Server.result_info<H: Handler>(s: Server<H>) -> ResultInfo {
+    ResultInfo { meta: .Some(ResultMeta { server_info: .Some(s.info.clone()) }) }
+}
+
+priv fn Server.dispatch<H: Handler>(mut s: Server<H>, request: jsonrpc.Request, mut out: std.bytes.Bytes,
+    invoke: (mut H, mut RequestContext) -> Result<OperationResult, jsonrpc.RpcError> fails E,
+) needs { schema.Native } fails { jsonrpc.RpcError, E } {
+    if request.method == "initialize" {
+        fail jsonrpc.RpcError.invalid_params("Legacy initialization is not supported; use per-request metadata and server/discover (2026-07-28)")
+    }
+    let params_object = object_params(request)?
+    let meta = validate_metadata(request)?
+    match request.method {
+        "server/discover" => {
+            let capabilities = Capabilities {
+                logging: if s.features.logging { .Some(Empty {}) } else { .None },
+                tools: if s.features.tools { .Some(ListCapability { list_changed: s.features.subscriptions }) } else { .None },
+                resources: if s.features.resources { .Some(ResourceCapability { list_changed: s.features.subscriptions, subscribe: s.features.subscriptions }) } else { .None },
+                prompts: if s.features.prompts { .Some(ListCapability { list_changed: s.features.subscriptions }) } else { .None },
+                completions: if s.features.completions { .Some(Empty {}) } else { .None },
+                extensions: if s.extensions.is_empty() { .None } else { .Some(s.extension_capabilities()) },
+            }
+            let result = DiscoverResult {
+                result: s.result_info(),
+                cache: CacheInfo {},
+                supported_versions: [PROTOCOL_VERSION],
+                capabilities,
+            }
+            validate_server_capabilities(to_value(result.capabilities)?) catch {
+                jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+            }
+            encode_checked_result(request.id, request.method, result, mut out)?
+        },
+        "tools/list" if s.features.tools => {
+            let tools = s.handler.list_tools()
+            for tool in tools { validate_tool_schema(tool)? }
+            let (page, next) = paginate(tools, params_object, request.method, s.page_size)?
+            encode_checked_result(request.id, request.method, ListToolsResult {
+                result: s.result_info(), cache: CacheInfo {}, tools: page, next_cursor: next,
+            }, mut out)?
+        },
+        "tools/call" if s.features.tools => {
+            if params_object.get_view("arguments") is .Some(arguments) {
+                if !arguments.is_object() { fail jsonrpc.RpcError.invalid_params("Expected an argument object") }
+            }
+            let params = request.decode_params<CallToolParams>()?
+            let arguments = arguments_or_empty(params.arguments)?
+            let catalog = s.handler.list_tools()
+            let .Some(tool) = find_tool(catalog, params.name) else { fail jsonrpc.RpcError.invalid_params("Unknown tool") }
+            validate_tool_schema(tool)?
+            let valid = schema.validate(tool.input_schema, arguments) catch {
+                schema.Error { message } => fail jsonrpc.RpcError.internal_error(message),
+            }
+            if !valid {
+                let result = CallToolResult.error("Tool arguments do not satisfy inputSchema")
+                result.result = s.result_info()
+                encode_checked_result(request.id, request.method, result, mut out)?
+                return
+            }
+            execute(mut s, request, params_object, meta, mut out, invoke)?
+        },
+        "resources/list" if s.features.resources => {
+            let catalog = s.handler.list_resources()
+            for entry in catalog {
+                validate_listed_descriptor("Resource", to_value(entry)?) catch {
+                    jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+                }
+            }
+            let (page, next) = paginate(catalog, params_object, request.method, s.page_size)?
+            encode_checked_result(request.id, request.method, ListResourcesResult {
+                result: s.result_info(), cache: CacheInfo {}, resources: page, next_cursor: next,
+            }, mut out)?
+        },
+        "resources/templates/list" if s.features.resources => {
+            let catalog = s.handler.list_resource_templates()
+            for entry in catalog {
+                validate_listed_descriptor("ResourceTemplate", to_value(entry)?) catch {
+                    jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+                }
+            }
+            let (page, next) = paginate(catalog, params_object, request.method, s.page_size)?
+            encode_checked_result(request.id, request.method, ListResourceTemplatesResult {
+                result: s.result_info(), cache: CacheInfo {}, resource_templates: page, next_cursor: next,
+            }, mut out)?
+        },
+        "resources/read" if s.features.resources => {
+            request.decode_params<ReadResourceParams>()?
+            execute(mut s, request, params_object, meta, mut out, invoke)?
+        },
+        "prompts/list" if s.features.prompts => {
+            let catalog = s.handler.list_prompts()
+            for entry in catalog {
+                validate_listed_descriptor("Prompt", to_value(entry)?) catch {
+                    jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+                }
+            }
+            let (page, next) = paginate(catalog, params_object, request.method, s.page_size)?
+            encode_checked_result(request.id, request.method, ListPromptsResult {
+                result: s.result_info(), cache: CacheInfo {}, prompts: page, next_cursor: next,
+            }, mut out)?
+        },
+        "prompts/get" if s.features.prompts => {
+            if params_object.get_view("arguments") is .Some(arguments) {
+                if !arguments.is_object() { fail jsonrpc.RpcError.invalid_params("Expected an argument object") }
+            }
+            let params = request.decode_params<GetPromptParams>()?
+            let arguments = arguments_or_empty(params.arguments)?
+            if arguments is .Object { keys, .. } {
+                for i in 0..keys.len() { string_argument(arguments, keys[i])? }
+            }
+            execute(mut s, request, params_object, meta, mut out, invoke)?
+        },
+        "completion/complete" if s.features.completions => {
+            validate_completion_params_context(params_object)?
+            let _ = request.decode_params<CompleteParams>()?
+            execute(mut s, request, params_object, meta, mut out, invoke)?
+        },
+        "subscriptions/listen" if s.features.subscriptions => {
+            validate_subscription_filter(params_object)?
+            let params = request.decode_params<ListenParams>()?
+            if params.notifications.task_ids.is_some() { s.require_extension(meta, tasks.ID)? }
+            if params.notifications.events_list_changed == .Some(true) { s.require_extension(meta, events.ID)? }
+            let authorized = s.handler.authorize_subscription(params.notifications)?
+            listen(mut s, request.id, authorized, meta.client_capabilities, mut out)?
+        },
+        method if extension_method(method).is_some() => {
+            if extension_method(method) is .Some(id) { s.require_extension(meta, id)? }
+            if method == "resources/directory/read" {
+                let enabled = if s.extension_settings(skills.ID) is .Some(settings) {
+                    if settings.get_view("directoryRead") is .Some(value) { value.as_bool() == .Some(true) } else { false }
+                } else { false }
+                if !enabled { fail jsonrpc.RpcError.method_not_found() }
+            }
+            validate_extension_params(method, params_object)?
+            execute(mut s, request, params_object, meta, mut out, invoke)?
+        },
+        _ => fail jsonrpc.RpcError.method_not_found_name(request.method),
+    }
+}

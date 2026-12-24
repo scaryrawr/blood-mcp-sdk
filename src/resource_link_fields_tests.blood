@@ -1,0 +1,151 @@
+namespace mcp
+
+priv fn complete_resource_link() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"type":"resource_link","uri":"custom:linked","name":"linked","title":"Linked display","icons":[{"src":"custom:link-icon","mimeType":"image/png","sizes":["any"],"theme":"dark"}],"description":"Linked description","mimeType":"application/json","size":0.125,"annotations":{"priority":0.5},"_meta":{"example.test/source":[null,0.5]}}"#)?
+}
+priv fn assert_link_fields(expected: std.json.Value, content: Content)
+    needs { std.r#test.Asserts } fails { jsonrpc.RpcError, NotFound } {
+    assert_display_fields(expected, to_value(content)?, ["type", "uri", "name", "title", "icons", "description", "mimeType", "size", "annotations", "_meta"])?
+}
+
+test "resource link optional display description MIME and numeric size fields survive typed round trips" {
+    let value = complete_resource_link()?
+    assert_link_fields(value, std.json.decode<Content>(value.encode())?)?
+}
+test "resource link size retains fractional signed large and exponent numeric encodings" {
+    provide { schema.Native } {
+        let c = test_client()
+        for raw in ["0", "-0", "0.125", "-1.25", "1.2300e+4", "1e-300", "9007199254740993", "18446744073709551616", "1.2345678901234567890123456789"] {
+            let value = control_field(complete_resource_link()?, "size", .Some(std.json.Value.parse(raw)?))
+            assert_link_fields(value, std.json.decode<Content>(value.encode())?)?
+            let (id, _request) = c.call_tool("unknown", empty_object())?
+            let .Complete(result) = c.receive<CallToolResult>(envelope_wire(id, tool_call_content(value)?)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing result") }
+            assert_link_fields(value, result.content[0])?
+        }
+    }
+}
+test "resource link optional fields preserve omission and explicit empty or zero values" {
+    let base = std.json.Value.parse(r#"{"type":"resource_link","uri":"custom:plain","name":"plain"}"#)?
+    let cases: Vec<std.json.Value> = [base.clone(),
+        control_field(base, "title", .Some(.Str(""))),
+        control_field(base, "icons", .Some(std.json.Value.parse("[]")?)),
+        control_field(base, "description", .Some(.Str(""))),
+        control_field(base, "mimeType", .Some(.Str(""))),
+        control_field(base, "size", .Some(std.json.Value.from_u64(0)))]
+    for value in cases { assert_link_fields(value, std.json.decode<Content>(value.encode())?)? }
+}
+test "typed tool content receipt preserves complete resource link descriptors" {
+    provide { schema.Native } {
+        let c = test_client()
+        let value = complete_resource_link()?
+        let (id, _request) = c.call_tool("unknown", empty_object())?
+        let .Complete(result) = c.receive<CallToolResult>(envelope_wire(id, tool_call_content(value)?)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing tool result") }
+        assert_link_fields(value, result.content[0])?
+    }
+}
+test "typed prompt content receipt preserves complete resource link descriptors" {
+    provide { schema.Native } {
+        let c = test_client()
+        let value = complete_resource_link()?
+        let (id, _request) = c.request("prompts/get", empty_object())?
+        let .Complete(result) = c.receive<GetPromptResult>(envelope_wire(id, payload_prompt(value)?)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing prompt result") }
+        assert_link_fields(value, result.messages[0].content)?
+    }
+}
+test "typed tool emission preserves resource link descriptors without fetching or narrowing size" {
+    provide { schema.Native } {
+        let server = test_server()
+        let value = complete_resource_link()?
+        let content = std.json.decode<Content>(value.encode())?
+        let request = test_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
+        let .Some(reply) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Tool(CallToolResult { result: ResultInfo {}, content: [content.clone()] })) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        let emitted = jsonrpc.parse_response_bytes(reply)?.decode_result<std.json.Value>()?.get("content")?.at(0)?
+        assert_display_fields(value, emitted, ["title", "icons", "description", "mimeType", "size", "annotations", "_meta"])?
+    }
+}
+test "typed prompt emission preserves resource link descriptors" {
+    provide { schema.Native } {
+        let server = test_server()
+        let value = complete_resource_link()?
+        let content = std.json.decode<Content>(value.encode())?
+        let request = test_request("prompts/get", r#"{"name":"greet"}"#)?
+        let .Some(reply) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Prompt(GetPromptResult { result: ResultInfo {}, messages: [PromptMessage { role: .User, content: content.clone() }] })) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        let emitted = jsonrpc.parse_response_bytes(reply)?.decode_result<std.json.Value>()?.get("messages")?.at(0)?.get("content")?
+        assert_display_fields(value, emitted, ["title", "icons", "description", "mimeType", "size"])?
+    }
+}
+test "asynchronous tool result decoding retains complete typed resource links" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_bound_async(mut c, "linked-task", empty_object())?
+        let value = complete_resource_link()?
+        let body = control_field(tool_call_content(value)?, "structuredContent", .Some(.Null))
+        let (get, _request) = c.request("tasks/get", async_get_params("linked-task"))?
+        let .Complete(task) = c.receive<tasks.Task>(envelope_wire(get, to_value(method_task_result("linked-task", body))?)?, get)? else { fail jsonrpc.RpcError.internal_error("Missing task") }
+        let .Some(body) = task.result else { fail jsonrpc.RpcError.internal_error("Missing result") }
+        let result = std.json.decode<CallToolResult>(body.encode())?
+        assert_link_fields(value, result.content[0])?
+    }
+}
+
+test "typed resource link constructors emit optional fields and exact number scalars without wrappers" {
+    let size = JsonNumber.parse("1.2300e+4")?
+    let content = Content.ResourceLink { uri: "custom:typed", name: "typed", title: .Some(""), icons: .Some([]),
+        description: .Some(""), mime_type: .Some(""), size: .Some(size.clone()) }
+    let value = to_value(content)?
+    assert value.get("size")? == std.json.Value.parse("1.2300e+4")?
+    assert value.get("title")?.as_str() == .Some("") && value.get("icons")?.len() == 0
+    assert value.get("description")?.as_str() == .Some("") && value.get("mimeType")?.as_str() == .Some("")
+    let restored = std.json.decode<Content>(value.encode())?
+    if restored is .ResourceLink { size: .Some(number), .. } { assert number.text() == "1.2300e+4" }
+    else { fail jsonrpc.RpcError.internal_error("Missing typed resource-link size") }
+    assert std.json.encode(size) == "1.2300e+4"
+    assert std.json.encode(JsonNumber.from_i64(-1)) == "-1"
+    assert std.json.encode(JsonNumber.from_u64(std.u64.MAX)) == "18446744073709551615"
+}
+
+test "JSON numeric scalar rejects invalid tokens and nonnumbers without narrowing numeric syntax" {
+    for raw in ["", "NaN", "Infinity", "+1", "01", "1.", ".5", "1e", "null", "true", r#""1""#, "[]", "{}"] {
+        assert (try JsonNumber.parse(raw)).is_err()
+        assert (try std.json.decode<JsonNumber>(raw)).is_err()
+    }
+    for raw in ["-0", "1e-10000", "1e10000", "18446744073709551616", "-1.000000000000000000000001"] {
+        assert JsonNumber.parse(raw)?.text() == raw
+        assert std.json.encode(JsonNumber.parse(raw)?) == raw
+    }
+    let at: u64 = 0
+    assert (try std.Json.from_json_at<JsonNumber>(std.bytes.of_str("{}"), mut at, 128)).is_err()
+}
+
+test "invalid resource link optionals remain rejected before nullable typed decoding can hide them" {
+    provide { schema.Native } {
+        for (field, raw) in [("title", "null"), ("icons", "null"), ("icons", r#"[{"src":false}]"#),
+            ("description", "null"), ("mimeType", "null"), ("size", "null"), ("size", r#""1""#), ("size", "true")] {
+            let link = control_field(complete_resource_link()?, field, .Some(std.json.Value.parse(raw)?))
+            let body = tool_call_content(link)?
+            assert_bad_core_payload<CallToolResult>("tools/call", body)?
+            assert_bad_core_payload<std.json.Value>("tools/call", body)?
+            assert_bad_core_payload<Empty>("tools/call", body)?
+        }
+    }
+}
+
+test "resource descriptor sizes reuse exact numeric representation through typed list receipt and emission" {
+    provide { schema.Native } {
+        for raw in ["0.125", "-0", "-1.25", "18446744073709551616", "1.2345678901234567890123456789"] {
+            let descriptor = Resource { uri: "custom:size", name: "size", size: .Some(JsonNumber.parse(raw)?) }
+            let server = Server.new(Implementation { name: "resource-size", version: "1" }, Features { resources: true },
+                ListCatalogHandler { resources: [descriptor], templates: [], prompts: [] })
+            let c = test_client()
+            let (id, request) = c.list_resources()?
+            let wire = server.handle_str(request) ?? ""
+            let emitted = jsonrpc.parse_response(wire)?.decode_result<std.json.Value>()?.get("resources")?.at(0)?.get("size")?
+            assert emitted == std.json.Value.parse(raw)?
+            let .Complete(result) = c.receive<ListResourcesResult>(wire, id)? else { fail jsonrpc.RpcError.internal_error("Missing resources") }
+            let .Some(size) = result.resources[0].size else { fail jsonrpc.RpcError.internal_error("Missing resource size") }
+            assert size.text() == raw
+        }
+    }
+}

@@ -1,0 +1,345 @@
+namespace mcp
+
+priv fn payload_tool() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}"#)?
+}
+priv fn payload_tools_page(tool: std.json.Value) -> std.json.Value fails { jsonrpc.RpcError, std.json.Bad } {
+    let tools: Vec<std.json.Value> = [tool.clone()]
+    control_field(envelope_tools()?, "tools", .Some(to_value(tools)?))
+}
+priv fn payload_prompt(content: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    let body = std.json.Value.parse(r#"{"resultType":"complete","messages":[{"role":"user","content":{"type":"text","text":"hello"}}]}"#)?
+    let message = control_field(std.json.Value.parse(r#"{"role":"user"}"#)?, "content", .Some(content.clone()))
+    let messages: Vec<std.json.Value> = [message]
+    control_field(body, "messages", .Some(std.json.Value.List(messages.items)))
+}
+priv fn bad_tools_pages() -> Vec<std.json.Value> fails { std.json.Bad, jsonrpc.RpcError, NotFound } {
+    let pages: Vec<std.json.Value> = []
+    let base = payload_tools_page(payload_tool()?)?
+    pages.push(control_field(base, "tools", .None))
+    for raw in ["null", "{}", "true", r#""tools""#] { pages.push(control_field(base, "tools", .Some(std.json.Value.parse(raw)?))) }
+    for raw in ["null", "{}", r#"{"name":"bad"}"#, r#"{"inputSchema":{"type":"object"}}"#,
+        r#"{"name":1,"inputSchema":{"type":"object"}}"#,
+        r#"{"name":"bad","inputSchema":{}}"#, r#"{"name":"bad","inputSchema":true}"#,
+        r#"{"name":"bad","inputSchema":{"type":"array"}}"#,
+        r#"{"name":"bad","inputSchema":{"type":"object","properties":{"x":{"pattern":"["}}}}"#] {
+        pages.push(payload_tools_page(std.json.Value.parse(raw)?)?)
+    }
+    for (name, raw) in [("description", "null"), ("title", "42"), ("outputSchema", "false"),
+        ("outputSchema", r#"{"type":17}"#), ("annotations", r#"{"readOnlyHint":"yes"}"#),
+        ("annotations", r#"{"destructiveHint":null}"#), ("icons", "{}"), ("icons", r#"[{"src":false}]"#), ("_meta", "[]")] {
+        pages.push(payload_tools_page(control_field(payload_tool()?, name, .Some(std.json.Value.parse(raw)?)))?)
+    }
+    for (name, raw) in [("nextCursor", "null"), ("cacheScope", r#""shared""#)] {
+        pages.push(control_field(base, name, .Some(std.json.Value.parse(raw)?)))
+    }
+    for name in ["ttlMs", "cacheScope"] { pages.push(control_field(base, name, .None)) }
+    pages.push(payload_tools_page(duplicate_control_field(payload_tool()?, "name")?)?)
+    pages
+}
+
+priv fn bad_prompt_results() -> Vec<std.json.Value> fails { std.json.Bad, NotFound } {
+    let pages: Vec<std.json.Value> = []
+    let text = std.json.Value.parse(r#"{"type":"text","text":"hello"}"#)?
+    let base = payload_prompt(text)?
+    pages.push(control_field(base, "messages", .None))
+    for raw in ["null", "{}", r#"[{"role":"system","content":{"type":"text","text":"hello"}}]"#,
+        r#"[{"role":"user"}]"#, r#"[{"content":{"type":"text","text":"hello"}}]"#] {
+        pages.push(control_field(base, "messages", .Some(std.json.Value.parse(raw)?)))
+    }
+    pages.push(control_field(base, "description", .Some(.Null)))
+    for raw in ["null", "{}", r#"{"type":"unknown"}"#, r#"{"type":"text"}"#,
+        r#"{"type":"text","text":1}"#, r#"{"type":"text","text":"hello","annotations":{"priority":2}}"#,
+        r#"{"type":"text","text":"hello","annotations":{"audience":["system"]}}"#,
+        r#"{"type":"image","data":"not base64","mimeType":"image/png"}"#,
+        r#"{"type":"audio","data":"AA==","mimeType":null}"#,
+        r#"{"type":"resource","resource":{}}"#,
+        r#"{"type":"resource","resource":{"uri":"memory://x","text":"x","blob":"AA=="}}"#,
+        r#"{"type":"resource","resource":{"uri":"memory://x","blob":"AB=="}}"#,
+        r#"{"type":"resource_link","uri":"memory://x"}"#,
+        r#"{"type":"resource_link","uri":"memory://x","name":"x","icons":[{}]}"#,
+        r#"{"type":"text","text":"x","_meta":false}"#] {
+        pages.push(payload_prompt(std.json.Value.parse(raw)?)?)
+    }
+    pages.push(payload_prompt(duplicate_control_field(text, "text")?)?)
+    pages
+}
+
+priv fn bad_completion_results() -> Vec<std.json.Value> fails { std.json.Bad, jsonrpc.RpcError, NotFound } {
+    let pages: Vec<std.json.Value> = [std.json.Value.parse(r#"{"resultType":"complete"}"#)?]
+    for raw in ["null", "[]", "{}", r#"{"values":null}"#, r#"{"values":[1]}"#,
+        r#"{"values":[],"total":null}"#, r#"{"values":[],"total":"1"}"#,
+        r#"{"values":[],"hasMore":null}"#, r#"{"values":[],"hasMore":"yes"}"#] {
+        pages.push(control_field(empty_object(), "completion", .Some(std.json.Value.parse(raw)?)))
+    }
+    let values: Vec<str> = []
+    for _i in 0..101 { values.push("x") }
+    let completion = control_field(empty_object(), "values", .Some(to_value(values)?))
+    pages.push(control_field(empty_object(), "completion", .Some(completion)))
+    let completion = duplicate_control_field(std.json.Value.parse(r#"{"values":[]}"#)?, "values")?
+    pages.push(control_field(empty_object(), "completion", .Some(completion)))
+    pages
+}
+
+priv fn assert_bad_core_payload<R: std.Json>(method: str, body: std.json.Value)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error } {
+    let c = test_client()
+    let (id, _request) = c.request(method, run_failure_params("core-payload-progress"))?
+    let result = try c.receive<R>(envelope_wire(id, body)?, id)
+    assert result is .Err(error) && error.kind == .InvalidResponse && error.code == 0
+    assert c.pending_count() == 0 && c.routes.watches.is_empty()
+}
+
+test "tools list validates required optional schema and pagination fields through every client decoder" {
+    provide { schema.Native } {
+        for value in bad_tools_pages()? {
+            assert_bad_core_payload<ListToolsResult>("tools/list", value)?
+            assert_bad_core_payload<std.json.Value>("tools/list", value)?
+            assert_bad_core_payload<Empty>("tools/list", value)?
+        }
+    }
+}
+test "prompts get validates content variants annotations and embedded bytes through every client decoder" {
+    provide { schema.Native } {
+        for value in bad_prompt_results()? {
+            assert_bad_core_payload<GetPromptResult>("prompts/get", value)?
+            assert_bad_core_payload<std.json.Value>("prompts/get", value)?
+            assert_bad_core_payload<Empty>("prompts/get", value)?
+        }
+    }
+}
+test "completion complete validates values count optional fields and duplicates through every client decoder" {
+    provide { schema.Native } {
+        for value in bad_completion_results()? {
+            assert_bad_core_payload<CompleteResult>("completion/complete", value)?
+            assert_bad_core_payload<std.json.Value>("completion/complete", value)?
+            assert_bad_core_payload<Empty>("completion/complete", value)?
+        }
+    }
+}
+
+priv struct PayloadHandler { priv tools: Vec<Tool> }
+impl Handler for PayloadHandler {
+    fn list_tools(h: Self) -> Vec<Tool> { h.tools.clone() }
+    fn call_tool(mut _h: Self, _name: str, _args: std.json.Value) -> CallToolResult fails { jsonrpc.RpcError } { CallToolResult.text("ok") }
+    fn list_resources(_h: Self) -> Vec<Resource> { [] }
+    fn read_resource(mut _h: Self, _uri: str) -> ReadResourceResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_prompts(_h: Self) -> Vec<Prompt> { [] }
+    fn get_prompt(mut _h: Self, _name: str, _args: std.json.Value) -> GetPromptResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+}
+
+test "server refuses malformed tool descriptors anywhere in the catalog before emitting a page" {
+    provide { schema.Native } {
+        for annotations in [std.json.Value.parse(r#"{"readOnlyHint":"yes"}"#)?, .Null] {
+            let good = Tool { name: "good", description: "", input_schema: object_schema() }
+            // Typed fields cannot represent these malformed hints. Exercise the
+            // checked descriptor decoder before a host can install the catalog.
+            let raw = control_field(payload_tool()?, "annotations", .Some(annotations.clone()))
+            assert (try validate_listed_tool(raw)).is_err()
+            if !annotations.is_null() { assert (try std.json.decode<Tool>(raw.encode())).is_err() }
+            // Malformed opaque extensions are still guarded at emission.
+            let bad = Tool { name: "bad", description: "", input_schema: object_schema(), annotations: .Some(ToolAnnotations { extensions: std.json.Value.parse(r#"{"future":{"x":1,"x":2}}"#)? }) }
+            let s = Server.new(Implementation { name: "payload", version: "1" }, Features { tools: true }, PayloadHandler { tools: [good, bad] })
+            s.set_page_size(1)?
+            let response = jsonrpc.parse_response(s.handle_str(test_request("tools/list", "{}")?) ?? "")?
+            assert response.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+test "server refuses malformed prompt embedded resources before serializing a result" {
+    provide { schema.Native } {
+        let s = test_server()
+        for raw in ["{}", r#"{"uri":"memory://x","blob":"AB=="}"#,
+            r#"{"uri":"memory://x","text":"x","blob":"AA=="}"#] {
+            let result = GetPromptResult { result: ResultInfo {}, messages: [PromptMessage { role: .User, content: .Resource { resource: std.json.Value.parse(raw)? } }] }
+            let request = test_request("prompts/get", r#"{"name":"anything"}"#)?
+            let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Prompt(result.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+test "completion emission enforces the hundred value limit without disturbing subscriptions" {
+    provide { schema.Native } {
+        let s = strict_server()
+        let c = test_client()
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(s.handle_str(request) ?? "")?
+        let values: Vec<str> = []
+        for _i in 0..101 { values.push("x") }
+        let result = CompleteResult { result: ResultInfo {}, completion: Completion { values } }
+        let request = test_request("completion/complete", r#"{"ref":{"type":"ref/prompt","name":"p"},"argument":{"name":"x","value":""}}"#)?
+        let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Completion(result.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32603
+        let frames = s.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.pending_count() == 1 && c.cancel(listen, "done")?.is_some()
+    }
+}
+
+test "repeated invalid core payloads preserve unrelated subscriptions and progress routes" {
+    provide { schema.Native } {
+        let c = test_client()
+        let s = task_delivery_server()?
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(s.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("other-core-progress"))?
+        for _i in 0..256 {
+            let (id, _request) = c.request("prompts/get", run_failure_params("reusable-core-progress"))?
+            let body = payload_prompt(std.json.Value.parse(r#"{"type":"resource","resource":{}}"#)?)?
+            let result = try c.receive<Empty>(envelope_wire(id, body)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        }
+        assert c.receive_notification(run_failure_progress("other-core-progress")?)?.is_some()
+        let frames = s.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+
+test "valid empty core results and untyped tool descriptions remain interoperable" {
+    provide { schema.Native } {
+        let c = test_client()
+        let minimal = payload_tools_page(std.json.Value.parse(r#"{"name":"minimal","inputSchema":{"type":"object"}}"#)?)?
+        let (id, _request) = c.list_tools()?
+        assert c.receive<ListToolsResult>(envelope_wire(id, minimal)?, id)? is .Complete(result) && result.tools.len() == 1
+        let (id, _request) = c.request("prompts/get", empty_object())?
+        assert c.receive<GetPromptResult>(envelope_wire(id, std.json.Value.parse(r#"{"messages":[]}"#)?)?, id)? is .Complete(result) && result.messages.is_empty()
+        let (id, _request) = c.request("completion/complete", empty_object())?
+        assert c.receive<CompleteResult>(envelope_wire(id, std.json.Value.parse(r#"{"completion":{"values":[]}}"#)?)?, id)? is .Complete(result) && result.completion.values.is_empty()
+    }
+}
+
+test "valid prompt content variants and open metadata remain intact through raw receipt" {
+    provide { schema.Native } {
+        let c = test_client()
+        let contents: Vec<std.json.Value> = []
+        for raw in [r#"{"type":"text","text":"hello","annotations":{"priority":0.125,"audience":["user","assistant"],"lastModified":"2026-12-24T00:00:00Z"},"_meta":{"example.test/future":[null,0.5]},"future":true}"#,
+            r#"{"type":"image","data":"AP+A","mimeType":"image/png"}"#,
+            r#"{"type":"audio","data":"","mimeType":"audio/wav"}"#,
+            r#"{"type":"resource","resource":{"uri":"custom:text","text":"hello","_meta":{"example.test/future":null}}}"#,
+            r#"{"type":"resource","resource":{"uri":"custom:binary","blob":"AP+A","mimeType":"application/octet-stream"}}"#,
+            r#"{"type":"resource_link","name":"linked","uri":"custom:linked","size":0.5,"icons":[{"src":"custom:icon","theme":"light","sizes":["any"]}],"future":null}"#] {
+            contents.push(std.json.Value.parse(raw)?)
+        }
+        for content in contents {
+            let body = payload_prompt(content)?
+            let (id, _request) = c.request("prompts/get", empty_object())?
+            assert c.receive<std.json.Value>(envelope_wire(id, body)?, id)? is .Complete(value) && value == body
+            let (id, _request) = c.request("prompts/get", empty_object())?
+            assert c.receive<GetPromptResult>(envelope_wire(id, body)?, id)? is .Complete(value) && value.messages.len() == 1
+        }
+        assert c.pending_count() == 0
+    }
+}
+
+test "tool pages support valid composed schemas optional descriptions and opaque future fields" {
+    provide { schema.Native } {
+        let c = test_client()
+        let tool = std.json.Value.parse(r##"{"name":"composed","inputSchema":{"type":"object","$defs":{"Args":{"type":"object","properties":{"x":{"type":"string"}}}},"$ref":"#/$defs/Args"},"outputSchema":{"oneOf":[{"type":"array"},{"type":"object"}]},"annotations":{"readOnlyHint":true,"future":null},"icons":[{"src":"custom:icon","sizes":["any"]}],"_meta":{"example.test/future":[null,0.5]},"future":true}"##)?
+        let page = payload_tools_page(tool)?
+        let page = control_field(page, "ttlMs", .Some(std.json.Value.parse("0.5")?))
+        let page = control_field(page, "nextCursor", .Some(.Str("opaque")))
+        let (id, _request) = c.list_tools()?
+        assert c.receive<std.json.Value>(envelope_wire(id, page)?, id)? is .Complete(value) && value == page
+        let (id, _request) = c.list_tools()?
+        let .Complete(value) = c.receive<ListToolsResult>(envelope_wire(id, page)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing tools page") }
+        assert value.tools.len() == 1 && value.tools[0].description.is_empty()
+        assert value.tools[0].input_schema == tool.get("inputSchema")?
+        assert value.tools[0].output_schema == .Some(tool.get("outputSchema")?)
+        assert value.next_cursor == .Some("opaque") && value.cache.ttl_ms.as_integer().is_none()
+    }
+}
+
+test "completion accepts exactly one hundred values and preserves broader raw numeric totals" {
+    provide { schema.Native } {
+        let c = test_client()
+        let values: Vec<str> = []
+        for _i in 0..100 { values.push("x") }
+        let typed = CompleteResult { result: ResultInfo {}, completion: Completion { values, total: .Some(JsonNumber.from_u64(1000)), has_more: .Some(true) } }
+        let (id, _request) = c.request("completion/complete", empty_object())?
+        assert c.receive<CompleteResult>(envelope_wire(id, to_value(typed)?)?, id)? is .Complete(value) && value.completion.values.len() == 100
+        let raw = std.json.Value.parse(r#"{"completion":{"values":[],"total":0.5,"future":[null,1.5]}}"#)?
+        let (id, _request) = c.request("completion/complete", empty_object())?
+        assert c.receive<std.json.Value>(envelope_wire(id, raw)?, id)? is .Complete(value) && value == raw
+        let s = strict_server()
+        let request = test_request("completion/complete", r#"{"ref":{"type":"ref/prompt","name":"p"},"argument":{"name":"x","value":""}}"#)?
+        let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Completion(typed.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert jsonrpc.parse_response_bytes(reply)?.decode_result<CompleteResult>()?.completion.values.len() == 100
+    }
+}
+
+test "annotation numeric bounds metadata keys and embedded representation checks cannot be rounded away" {
+    provide { schema.Native } {
+        for raw in [r#"{"type":"text","text":"x","annotations":{"priority":1.00000000000000000000000001}}"#,
+            r#"{"type":"text","text":"x","annotations":{"priority":-1e-10000}}"#,
+            r#"{"type":"text","text":"x","_meta":{"bad key":true}}"#,
+            r#"{"type":"resource","resource":{"uri":"custom:x","text":"x","_meta":{"bad key":true}}}"#] {
+            let body = payload_prompt(std.json.Value.parse(raw)?)?
+            assert_bad_core_payload<Empty>("prompts/get", body)?
+        }
+        let tool = control_field(payload_tool()?, "_meta", .Some(std.json.Value.parse(r#"{"bad key":true}"#)?))
+        assert_bad_core_payload<Empty>("tools/list", payload_tools_page(tool)?)?
+    }
+}
+
+test "wrong response IDs do not consume pending context before method payload validation" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (tools, _request) = c.list_tools()?
+        let (prompt, _request) = c.request("prompts/get", empty_object())?
+        let malformed = payload_prompt(std.json.Value.parse(r#"{"type":"resource","resource":{}}"#)?)?
+        let wire = envelope_wire(prompt, malformed)?
+        assert (try c.receive<Empty>(wire, tools)).is_err()
+        assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        assert (try c.receive<Empty>(wire, prompt)).is_err()
+        assert c.pending_count() == 1
+        assert c.receive<Empty>(envelope_wire(tools, envelope_tools()?)?, tools)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "completed payload checks do not reinterpret prompt MRTR or task creation variants" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let input = to_value(InputRequiredResult { result_type: .InputRequired, request_state: .Some("opaque") })?
+        let (id, _request) = c.request("prompts/get", empty_object())?
+        assert c.receive<GetPromptResult>(envelope_wire(id, input)?, id)? is .InputRequired(_)
+        let task = tasks.creation_result(bare_creation_task(.Working))?
+        let (id, _request) = c.request("prompts/get", empty_object())?
+        assert c.receive<GetPromptResult>(envelope_wire(id, task)?, id)? is .Task(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "core payload duplicate and node limits are checked before arbitrary result decoders" {
+    provide { schema.Native } {
+        let body = control_field(envelope_tools()?, "future", .Some(std.json.Value.parse(r#"{"x":1,"x":2}"#)?))
+        assert_bad_core_payload<Empty>("tools/list", body)?
+        // root + tools array + ttl/cacheScope/resultType + this array + its items
+        let nodes: Vec<std.json.Value> = []
+        for _i in 0..32_762 { nodes.push(.Null) }
+        let body = control_field(envelope_tools()?, "future", .Some(.List(nodes.items.clone())))
+        validate_core_payload("tools/list", body)?
+        nodes.push(.Null)
+        let body = control_field(envelope_tools()?, "future", .Some(.List(nodes.items)))
+        assert (try validate_core_payload("tools/list", body)).is_err()
+    }
+}
+
+test "server refuses rootless input schemas boolean output schemas and invalid annotations" {
+    provide { schema.Native } {
+        let tools: Vec<Tool> = [Tool { name: "rootless", input_schema: empty_object() },
+            Tool { name: "output", input_schema: object_schema(), output_schema: .Some(.Bool(true)) },
+            Tool { name: "annotation", input_schema: object_schema(), annotations: .Some(ToolAnnotations { extensions: std.json.Value.parse(r#"{"openWorldHint":"true"}"#)? }) }]
+        for tool in tools {
+            let s = Server.new(Implementation { name: "payload", version: "1" }, Features { tools: true }, PayloadHandler { tools: [tool.clone()] })
+            let response = jsonrpc.parse_response(s.handle_str(test_request("tools/list", "{}")?) ?? "")?
+            assert response.error() is .Some(error) && error.code == -32603
+        }
+    }
+}

@@ -1,0 +1,42 @@
+namespace mcp.events
+
+/// Validates a published descriptor, including optional delivery modes a client
+/// cannot itself use. Validation does not authorize or activate an event source.
+pub fn validate_type(event: EventType) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if event.name.is_empty() { fail jsonrpc.RpcError.invalid_params("Invalid event type") }
+    if event.meta is .Some(meta) { mcp.validate_metadata_object(meta)? }
+    if !event.input_schema.is_object() || mcp.string_argument(event.input_schema, "type")? != "object" {
+        fail jsonrpc.RpcError.invalid_params("Event inputSchema must have type object")
+    }
+    // The pinned EventType requires object-valued schemas, even though general
+    // JSON Schema evaluation elsewhere in the SDK also supports boolean schemas.
+    if !event.payload_schema.is_object() { fail jsonrpc.RpcError.invalid_params("Event payloadSchema must be an object") }
+    if event.delivery.is_empty() || event.delivery.len() > 3 { fail jsonrpc.RpcError.invalid_params("Event requires a nonempty delivery subset") }
+    let seen: Vec<str> = []
+    for mode in event.delivery {
+        if mode != "poll" && mode != "push" && mode != "webhook" { fail jsonrpc.RpcError.invalid_params("Unknown event delivery mode") }
+        if seen.contains(mode) { fail jsonrpc.RpcError.invalid_params("Duplicate event delivery mode") }
+        seen.push(mode.clone())
+    }
+    mcp.schema.check(event.input_schema) catch { mcp.schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message) }
+    mcp.schema.check(event.payload_schema) catch { mcp.schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message) }
+}
+
+/// The local journal only implements poll/push; remote descriptors may also
+/// advertise webhook without enabling HTTP support in this SDK.
+priv fn validate_descriptor(event: EventType) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    for mode in event.delivery { if mode == "webhook" { fail jsonrpc.RpcError.invalid_params("Only poll/push delivery is enabled without HTTP") } }
+    validate_type(event)?
+}
+
+/// Occurrence semantics shared by append and restore; neither may expose unchecked data.
+priv fn validate_occurrence(definition: EventType, event: Occurrence) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if event.name != definition.name || event.event_id.is_empty() || !event.data.is_object() {
+        fail jsonrpc.RpcError.invalid_params("Invalid occurrence")
+    }
+    let _ = occurrence_milliseconds(event.timestamp)?
+    let valid = mcp.schema.validate(definition.payload_schema, event.data) catch {
+        mcp.schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message),
+    }
+    if !valid { fail jsonrpc.RpcError.invalid_params("Event violates payloadSchema") }
+}

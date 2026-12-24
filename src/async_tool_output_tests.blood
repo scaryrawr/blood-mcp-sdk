@@ -1,0 +1,358 @@
+namespace mcp
+
+priv fn async_handle(id: str) -> tasks.Task {
+    let task = bare_creation_task(.Working)
+    task.task_id = id.clone()
+    task
+}
+priv fn async_completed(id: str, value: std.json.Value) -> tasks.Task fails { jsonrpc.RpcError } {
+    let task = async_handle(id)
+    task.status = .Completed
+    task.result = .Some(bound_result(.Some(value.clone()), false)?)
+    task
+}
+priv fn create_bound_async(mut c: Client, id: str, schema: std.json.Value) needs { schema.Native } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    c.set_tools([output_tool("bound", .Some(schema.clone()))])?
+    let (request, _raw) = c.call_tool("bound", empty_object())?
+    let task = tasks.creation_result(async_handle(id))?
+    let received = c.receive<Empty>(envelope_wire(request, task)?, request)?
+    if !(received is .Task(_)) { fail jsonrpc.RpcError.internal_error("Missing asynchronous task handle") }
+}
+priv fn async_get_params(id: str) -> std.json.Value {
+    control_field(empty_object(), "taskId", .Some(.Str(id.clone())))
+}
+priv fn assert_async_output_rejected<R: std.Json>() needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error, jsonrpc.RpcError, std.json.Bad } {
+    let c = task_get_client()?
+    create_bound_async(mut c, "async-tool", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+    c.set_tools([output_tool("bound", .None)])?
+    let (get, _request) = c.request("tasks/get", async_get_params("async-tool"))?
+    let bad = async_completed("async-tool", .Str("wrong for original schema"))?
+    let received = try c.receive<R>(envelope_wire(get, to_value(bad)?)?, get)
+    assert received is .Err(error) && error.kind == .InvalidResponse && error.code == 0
+    assert c.pending_count() == 0 && c.routes.watches.is_empty()
+}
+
+test "completed asynchronous tool results use originating output schemas across all decoders" {
+    provide { schema.Native } {
+        assert_async_output_rejected<tasks.Task>()?
+        assert_async_output_rejected<std.json.Value>()?
+        assert_async_output_rejected<Empty>()?
+    }
+}
+test "task origins capture call time descriptors rather than catalogs current at handle receipt" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))])?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("late-handle"))?)?, call)? is .Task(_)
+        let (get, _request) = c.request("tasks/get", async_get_params("late-handle"))?
+        assert c.receive<tasks.Task>(envelope_wire(get, to_value(async_completed("late-handle", std.json.Value.from_u64(42))?)?)?, get)? is .Complete(_)
+        let (get, _request) = c.request("tasks/get", async_get_params("late-handle"))?
+        let rejected = try c.receive<Empty>(envelope_wire(get, to_value(async_completed("late-handle", .Str("must reject"))?)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+test "supplied results in asynchronous creation handles validate before exposure in every status" {
+    provide { schema.Native } {
+        for status in [tasks.Status.Working, tasks.Status.Completed] {
+            let c = task_get_client()?
+            c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
+            let (call, _request) = c.call_tool("bound", empty_object())?
+            let task = async_completed("embedded", .Str("wrong"))?
+            task.status = status
+            let result = try c.receive<Empty>(envelope_wire(call, tasks.creation_result(task)?)?, call)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0 && c.routes.watches.is_empty()
+        }
+    }
+}
+test "invalid completed task notifications preserve listeners progress and repaired delivery" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let server = task_delivery_server()?
+        create_bound_async(mut c, "notify-tool", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        c.set_tools([])?
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some(["notify-tool"]) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("async-other-progress"))?
+        let bad = termination_note("notifications/tasks", listen, to_value(async_completed("notify-tool", .Str("wrong"))?)?)?
+        for _i in 0..256 {
+            let rejected = try c.receive_notification(bad)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 2 && server.subscription_count() == 1
+        }
+        let repaired = termination_note("notifications/tasks", listen, to_value(async_completed("notify-tool", std.json.Value.from_u64(7))?)?)?
+        assert c.receive_notification(repaired)?.is_some()
+        assert c.receive_notification(run_failure_progress("async-other-progress")?)?.is_some()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+test "validated terminal observations do not erase schemas needed for later task get replies" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_bound_async(mut c, "repeat-completed", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let (get, _request) = c.request("tasks/get", async_get_params("repeat-completed"))?
+        assert c.receive<tasks.Task>(envelope_wire(get, to_value(async_completed("repeat-completed", std.json.Value.from_u64(1))?)?)?, get)? is .Complete(_)
+        c.set_tools([])?
+        let (get, _request) = c.request("tasks/get", async_get_params("repeat-completed"))?
+        let rejected = try c.receive<Empty>(envelope_wire(get, to_value(async_completed("repeat-completed", .Str("terminal must not unbind"))?)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+test "task get response IDs and creation identity cannot bypass originating tool schemas" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_bound_async(mut c, "requested", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let (get, _request) = c.request("tasks/get", async_get_params("requested"))?
+        let wrong_id = async_completed("other-task", .Str("unknown ID must not escape binding"))?
+        let rejected = try c.receive<Empty>(envelope_wire(get, to_value(wrong_id)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        let changed = async_completed("requested", std.json.Value.from_u64(42))?
+        changed.created_at = "2026-12-24T00:00:02Z"
+        let (get, _request) = c.request("tasks/get", async_get_params("requested"))?
+        let rejected = try c.receive<Empty>(envelope_wire(get, to_value(changed)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+test "reused asynchronous task IDs cannot replace the originating tool output contract" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_bound_async(mut c, "collision", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        c.set_tools([output_tool("bound", .Some(empty_object()))])?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        let rejected = try c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("collision"))?)?, call)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        let (get, _request) = c.request("tasks/get", async_get_params("collision"))?
+        let rejected = try c.receive<Empty>(envelope_wire(get, to_value(async_completed("collision", .Str("must still reject"))?)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+test "base only terminal task handles still bind later detailed results without requiring eager content" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        let handle = async_handle("base-only")
+        handle.status = .Completed
+        assert c.receive<tasks.Task>(envelope_wire(call, tasks.creation_result(handle)?)?, call)? is .Task(task) && task.result.is_none()
+        let (get, _request) = c.request("tasks/get", async_get_params("base-only"))?
+        let rejected = try c.receive<std.json.Value>(envelope_wire(get, to_value(async_completed("base-only", .Str("wrong"))?)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+
+test "exported task contexts restore original schemas on fresh clients without trusting current catalogs" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_bound_async(mut c, "resumed", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let .Some(saved) = c.task_tool_context("resumed") else { fail jsonrpc.RpcError.internal_error("Missing saved context") }
+        let stored = std.json.encode(saved)
+        let restored = task_get_client()?
+        restored.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))])?
+        restored.restore_task_tool_context(std.json.decode<ToolTaskContext>(stored)?)?
+        let (get, _request) = restored.request("tasks/get", async_get_params("resumed"))?
+        let rejected = try restored.receive<Empty>(envelope_wire(get, to_value(async_completed("resumed", .Str("wrong original type"))?)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        let (get, _request) = restored.request("tasks/get", async_get_params("resumed"))?
+        assert restored.receive<tasks.Task>(envelope_wire(get, to_value(async_completed("resumed", std.json.Value.from_u64(3))?)?)?, get)? is .Complete(_)
+        let changed = saved.clone()
+        changed.descriptor.output_schema = .Some(empty_object())
+        assert (try restored.restore_task_tool_context(changed)).is_err()
+        let invalid = saved.clone()
+        invalid.descriptor.output_schema = .Some(.Bool(true))
+        assert (try restored.restore_task_tool_context(invalid)).is_err()
+        assert restored.task_tool_context("resumed").is_some() && restored.pending_count() == 0
+        assert c.task_tool_context("resumed").is_some()
+    }
+}
+
+test "unknown and schema free task origins never acquire later catalog constraints or allow rebinding" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("unknown-origin"))?)?, call)? is .Task(_)
+        c.set_tools([output_tool("bound", .None)])?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("schema-free"))?)?, call)? is .Task(_)
+        c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
+        for id in ["unknown-origin", "schema-free"] {
+            let (get, _request) = c.request("tasks/get", async_get_params(id))?
+            assert c.receive<tasks.Task>(envelope_wire(get, to_value(async_completed(id, .Str("allowed by original context"))?)?)?, get)? is .Complete(_)
+            let (call, _request) = c.call_tool("bound", empty_object())?
+            let rejected = try c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle(id))?)?, call)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+        }
+        assert c.pending_count() == 0
+    }
+}
+
+test "asynchronous tool result schemas support arrays explicit null and execution errors" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        for (id, schema, value) in [("nullable", r#"{"type":"null"}"#, "null"), ("array", r#"{"type":"array","items":{"type":"integer"}}"#, "[1,2]")] {
+            create_bound_async(mut c, id, std.json.Value.parse(schema)?)?
+            let (get, _request) = c.request("tasks/get", async_get_params(id))?
+            let task = async_completed(id, std.json.Value.parse(value)?)?
+            assert c.receive<tasks.Task>(envelope_wire(get, to_value(task)?)?, get)? is .Complete(received) && received.result.is_some()
+        }
+        create_bound_async(mut c, "execution-error", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let task = async_handle("execution-error")
+        task.status = .Completed
+        task.result = .Some(to_value(CallToolResult.error("Tool execution failed"))?)
+        let (get, _request) = c.request("tasks/get", async_get_params(task.task_id))?
+        assert c.receive<tasks.Task>(envelope_wire(get, to_value(task)?)?, get)? is .Complete(_)
+        let failed = async_handle("execution-error")
+        failed.status = .Failed
+        failed.error = .Some(jsonrpc.RpcError.invalid_params("Task failed"))
+        let (get, _request) = c.request("tasks/get", async_get_params(failed.task_id))?
+        assert c.receive<tasks.Task>(envelope_wire(get, to_value(failed)?)?, get)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "task origin count limit refuses new handles without evicting older validation contexts" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
+        for i in 0..1024 {
+            let (call, _request) = c.call_tool("bound", empty_object())?
+            assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("limit-$i"))?)?, call)? is .Task(_)
+        }
+        assert c.routes.task_origins.len() == 1024
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        let rejected = try c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("overflow"))?)?, call)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.routes.task_origins.len() == 1024 && c.pending_count() == 0
+        let (get, _request) = c.request("tasks/get", async_get_params("limit-0"))?
+        let rejected = try c.receive<Empty>(envelope_wire(get, to_value(async_completed("limit-0", .Str("still bound"))?)?)?, get)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.forget_task_origin("limit-0")?
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("replacement"))?)?, call)? is .Task(_)
+        assert c.routes.task_origins.len() == 1024
+    }
+}
+
+test "task origin byte limits preserve prior contexts and exact encoded accounting on release" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let description = "x"
+        for _i in 0..19 { description.push(description.clone()) }
+        let tool = output_tool("bound", .Some(empty_object()))
+        tool.description = description
+        c.set_tools([tool])?
+        for i in 0..16 {
+            let id = if i < 10 { "bytes-0$i" } else { "bytes-$i" }
+            let (call, _request) = c.call_tool("bound", empty_object())?
+            let received = try c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle(id))?)?, call)
+            if i < 15 { assert received is .Ok(.Task(_)) }
+            else { assert received is .Err(error) && error.kind == .InvalidResponse }
+        }
+        assert c.routes.task_origins.len() == 15 && c.pending_count() == 0
+        assert c.routes.task_origin_bytes == to_value(c.routes.task_origins)?.encode().len()
+        assert c.forget_task_origin("bytes-00")?
+        assert c.routes.task_origin_bytes == to_value(c.routes.task_origins)?.encode().len()
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("bytes-16"))?)?, call)? is .Task(_)
+        assert c.routes.task_origins.len() == 15 && c.routes.task_origin_bytes <= 8_388_608
+    }
+}
+
+test "explicit task context release cannot weaken active operations or task subscriptions" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let server = task_delivery_server()?
+        create_bound_async(mut c, "release", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let .Some(saved) = c.task_tool_context("release") else { fail jsonrpc.RpcError.internal_error("Missing context") }
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some(["release"]) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        assert (try c.forget_task_origin("release")).is_err()
+        assert c.cancel(listen, "done")?.is_some()
+        let (get, _request) = c.request("tasks/get", async_get_params("release"))?
+        assert (try c.forget_task_origin("release")).is_err()
+        assert c.cancel(get, "done")?.is_some()
+        let (creating, _request) = c.call_tool("bound", empty_object())?
+        assert (try c.forget_task_origin("release")).is_err()
+        assert c.cancel(creating, "done")?.is_some()
+        let (unrelated, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        assert c.forget_task_origin("release")? && !c.forget_task_origin("release")?
+        assert c.routes.task_origin_bytes == 2 && c.pending_count() == 1
+        c.restore_task_tool_context(saved)?
+        assert c.task_tool_context("release").is_some() && c.pending_count() == 1
+        let frames = server.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.cancel(unrelated, "done")?.is_some()
+    }
+}
+
+test "failed creations and conflicting origins cannot poison the retained task contract" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_bound_async(mut c, "original", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let bytes = c.routes.task_origin_bytes
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        let malformed = async_completed("must-not-retain", .Str("wrong"))?
+        assert (try c.receive<Empty>(envelope_wire(call, tasks.creation_result(malformed)?)?, call)).is_err()
+        assert c.task_tool_context("must-not-retain").is_none() && c.routes.task_origin_bytes == bytes
+        let (call, _request) = c.request("prompts/get", empty_object())?
+        assert (try c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("original"))?)?, call)).is_err()
+        assert c.routes.task_origins.len() == 1 && c.routes.task_origin_bytes == bytes
+        let (call, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("original"))?)?, call)? is .Task(_)
+        assert c.routes.task_origins.len() == 1 && c.routes.task_origin_bytes == bytes
+    }
+}
+
+test "task schema origins stay isolated per client and cannot be replaced by notification metadata" {
+    provide { schema.Native } {
+        let integers = task_get_client()?
+        let strings = task_get_client()?
+        let integer_server = task_delivery_server()?
+        let string_server = task_delivery_server()?
+        create_bound_async(mut integers, "same-id", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        create_bound_async(mut strings, "same-id", std.json.Value.parse(r#"{"type":"string"}"#)?)?
+        let filter = ListenParams { notifications: NotificationFilter { task_ids: .Some(["same-id"]) } }
+        let (integer_sub, request) = integers.request("subscriptions/listen", filter)?
+        integers.receive_notification(integer_server.handle_str(request) ?? "")?
+        let (string_sub, request) = strings.request("subscriptions/listen", filter)?
+        strings.receive_notification(string_server.handle_str(request) ?? "")?
+        let task = to_value(async_completed("same-id", std.json.Value.from_u64(1))?)?
+        assert integers.receive_notification(termination_note("notifications/tasks", integer_sub, task)?)?.is_some()
+        let fields = empty_object()
+        let fields = control_field(fields, "example.test/outputSchema", .Some(empty_object()))
+        let fields = control_field(fields, "io.modelcontextprotocol/subscriptionId", .Some(to_value(string_sub)?))
+        let forged = control_field(task, "_meta", .Some(fields))
+        assert (try strings.receive_notification(control_note("notifications/tasks", forged))).is_err()
+        assert strings.pending_count() == 1 && integers.pending_count() == 1
+        let valid = termination_note("notifications/tasks", string_sub, to_value(async_completed("same-id", .Str("ok"))?)?)?
+        assert strings.receive_notification(valid)?.is_some()
+    }
+}
+
+test "known asynchronous tool results retain complete payload checks in nonterminal and terminal details" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_bound_async(mut c, "wrapped", empty_object())?
+        for raw in [r#"{"resultType":"input_required","requestState":"opaque"}"#, r#"{"resultType":"task"}"#,
+            r#"{"content":[],"isError":null}"#, r#"{"content":[{"type":"resource","resource":{}}]}"#,
+            r#"{"content":[],"structuredContent":{"x":1,"x":2}}"#] {
+            for status in [tasks.Status.Working, tasks.Status.Completed] {
+                let task = async_handle("wrapped")
+                task.status = status
+                task.result = .Some(std.json.Value.parse(raw)?)
+                let (get, _request) = c.request("tasks/get", async_get_params("wrapped"))?
+                let rejected = try c.receive<Empty>(envelope_wire(get, to_value(task)?)?, get)
+                assert rejected is .Err(error) && error.kind == .InvalidResponse
+            }
+        }
+        assert c.pending_count() == 0 && c.task_tool_context("wrapped").is_some()
+    }
+}

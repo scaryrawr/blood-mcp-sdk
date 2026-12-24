@@ -1,0 +1,330 @@
+namespace mcp
+
+priv fn bad_client_declarations() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let values: Vec<std.json.Value> = []
+    for raw in ["null", "[]", r#"{"roots":null}"#, r#"{"sampling":true}"#,
+        r#"{"sampling":{"tools":false}}"#, r#"{"sampling":{"context":[]}}"#,
+        r#"{"elicitation":{"form":null}}"#, r#"{"elicitation":{"url":"yes"}}"#,
+        r#"{"experimental":{"future":1}}"#, r#"{"extensions":[]}"#,
+        r#"{"extensions":{"example.test/future":false}}"#,
+        r#"{"extensions":{"tasks":{}}}"#, r#"{"extensions":{"1bad.test/future":{}}}"#,
+        r#"{"extensions":{"example..test/future":{}}}"#, r#"{"extensions":{"example.test/name/other":{}}}"#,
+        r#"{"extensions":{"io.modelcontextprotocol/tasks":{"unexpected":true}}}"#,
+        r#"{"extensions":{"io.modelcontextprotocol/events":[]}}"#,
+        r#"{"extensions":{"io.modelcontextprotocol/skills":null}}"#,
+        r#"{"sampling":{},"sampling":{}}"#, r#"{"sampling":{"tools":{},"tools":false}}"#] {
+        values.push(std.json.Value.parse(raw)?)
+    }
+    values
+}
+
+priv fn declaration_request(id: jsonrpc.Id, method: str, capabilities: std.json.Value, params: std.json.Value) -> str fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let meta = to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: capabilities.clone() })?
+    jsonrpc.encode_request(jsonrpc.Request.with_params(id.clone(), method.clone(), control_field(params, "_meta", .Some(meta)))?)?
+}
+
+priv fn declaration_discovery(capabilities: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    let base = std.json.Value.parse(r#"{"resultType":"complete","ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28"],"capabilities":{}}"#)?
+    control_field(base, "capabilities", .Some(capabilities.clone()))
+}
+
+priv fn bad_server_declarations() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let values: Vec<std.json.Value> = []
+    for raw in ["null", "[]", r#"{"logging":null}"#, r#"{"completions":false}"#,
+        r#"{"tools":{"listChanged":"true"}}"#, r#"{"prompts":{"listChanged":null}}"#,
+        r#"{"resources":{"subscribe":1}}"#, r#"{"experimental":{"future":[]}}"#,
+        r#"{"extensions":[]}"#, r#"{"extensions":{"bad id":{}}}"#,
+        r#"{"extensions":{"example.test/future":null}}"#,
+        r#"{"extensions":{"io.modelcontextprotocol/tasks":{"poll":true}}}"#,
+        r#"{"extensions":{"io.modelcontextprotocol/events":{"listChanged":"yes"}}}"#,
+        r#"{"resources":{},"extensions":{"io.modelcontextprotocol/skills":{"directoryRead":1}}}"#,
+        r#"{"extensions":{"io.modelcontextprotocol/skills":{}}}"#,
+        r#"{"tools":{},"tools":{}}"#] {
+        values.push(std.json.Value.parse(raw)?)
+    }
+    values
+}
+
+test "client capability setters reject malformed subsettings atomically before allocating any request" {
+    provide { schema.Native } {
+        let c = test_client()
+        let control = test_client()
+        let good = std.json.Value.parse(r#"{"tools":{},"context":{}}"#)?
+        c.set_capability("sampling", good)?
+        control.set_capability("sampling", good)?
+        for raw in [r#"{"tools":null}"#, r#"{"tools":false}"#, r#"{"context":[]}"#, r#"{"tools":{},"tools":{}}"#] {
+            let result = try c.set_capability("sampling", std.json.Value.parse(raw)?)
+            assert result is .Err(error) && error.kind == .InvalidParams
+            assert c.capabilities == control.capabilities && c.pending_count() == 0
+        }
+        for name in ["form", "url"] {
+            let settings = std.json.object()
+            settings.push(name, .Bool(true))
+            assert (try c.set_capability("elicitation", settings.finish())).is_err()
+            assert c.capabilities == control.capabilities
+        }
+        assert (try c.set_capability("experimental", std.json.Value.parse(r#"{"custom":false}"#)?)).is_err()
+        let (actual, actual_raw) = c.list_tools()?
+        let (expected, expected_raw) = control.list_tools()?
+        assert actual == expected && actual_raw == expected_raw
+    }
+}
+
+test "malformed request declarations fail before server callbacks on every dispatch path" {
+    provide { schema.Native } {
+        let s = task_delivery_server()?
+        let calls: u64 = 0
+        for capabilities in bad_client_declarations()? {
+            for method in ["server/discover", "tools/call", "subscriptions/listen", "tasks/get"] {
+                let request = declaration_request(jsonrpc.Id.int(200), method, capabilities, to_value(ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?)?
+                let .Some(raw) = s.handle_with(request) { _h, _context =>
+                    calls += 1
+                    .Ok(OperationResult.Tool(CallToolResult.text("must not run")))
+                } else { fail jsonrpc.RpcError.internal_error("Missing validation error") }
+                let error = jsonrpc.parse_response_bytes(raw)?.error()
+                assert error is .Some(value) && value.code == -32602
+                assert calls == 0 && s.subscription_count() == 0
+            }
+        }
+    }
+}
+
+test "server extension settings reject malformed flags and task fields before storage" {
+    provide { schema.Native } {
+        let s = test_server()
+        for pair in [(events.ID, r#"{"listChanged":null}"#), (events.ID, r#"{"listChanged":"true"}"#),
+            (skills.ID, r#"{"directoryRead":1}"#), (skills.ID, r#"{"directoryRead":null}"#),
+            (tasks.ID, r#"{"unexpected":true}"#), (events.ID, r#"{"listChanged":true,"listChanged":false}"#)] {
+            let (id, raw) = pair
+            let result = try s.enable_extension(id, std.json.Value.parse(raw)?)
+            assert result is .Err(error) && error.code == -32602
+            assert s.extension_settings(id).is_none() && s.extensions.is_empty()
+        }
+        s.enable_extension(events.ID, std.json.Value.parse(r#"{"listChanged":true}"#)?)?
+        s.enable_extension(skills.ID, std.json.Value.parse(r#"{"directoryRead":false}"#)?)?
+        s.enable_extension(tasks.ID, empty_object())?
+        assert s.extensions.len() == 3
+    }
+}
+
+test "malformed discovery capabilities reject even raw decoders without replacing the prior catalog" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let before = c.server_extensions.clone()
+        for capabilities in bad_server_declarations()? {
+            let (id, _request) = c.discover()?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), declaration_discovery(capabilities)?))?
+            let result = try c.receive<std.json.Value>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.server_extensions == before && c.extension_enabled(tasks.ID)
+            assert c.pending_count() == 0 && c.routes.watches.is_empty()
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct RejectDiscovery { priv absent_required_field: str }
+
+test "valid discovery capabilities only commit after the caller decoder succeeds" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let before = c.server_extensions.clone()
+        let replacement = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?
+        let (id, _request) = c.discover()?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), declaration_discovery(replacement)?))?
+        assert (try c.receive<RejectDiscovery>(raw, id)).is_err()
+        assert c.server_extensions == before && c.pending_count() == 0
+        let (id, _request) = c.discover()?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), declaration_discovery(replacement)?))?
+        c.receive<Empty>(raw, id)?
+        c.enable_extension(events.ID)?
+        assert c.server_extensions.get_view(tasks.ID).is_none()
+    }
+}
+
+test "request emission revalidates retained capabilities before allocating IDs or watches" {
+    provide { schema.Native } {
+        let c = test_client()
+        let control = test_client()
+        for capabilities in bad_client_declarations()? {
+            c.capabilities = capabilities.clone()
+            let result = try c.list_tools()
+            assert result is .Err(error) && error.kind == .InvalidParams
+            assert c.pending_count() == 0 && c.routes.watches.is_empty()
+        }
+        c.capabilities = empty_object()
+        let (actual, request) = c.list_tools()?
+        let (expected, original) = control.list_tools()?
+        assert actual == expected && request == original
+    }
+}
+
+test "standalone notification registration rejects malformed declarations without poisoning existing routes" {
+    provide { schema.Native } {
+        let router = NotificationRouter.new()
+        router.register(jsonrpc.Id.int(1), "tools/list", run_failure_params("existing-progress"))?
+        for capabilities in bad_client_declarations()? {
+            let params = control_field(empty_object(), "_meta", .Some(to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: capabilities.clone() })?))
+            let result = try router.register(jsonrpc.Id.int(2), "tools/list", params)
+            assert result is .Err(error) && error.kind == .InvalidParams
+            assert router.watches.len() == 1
+        }
+        assert router.receive(run_failure_progress("existing-progress")?)?.is_some()
+    }
+}
+
+test "invalid declaration and extension updates preserve existing subscriptions and progress" {
+    provide { schema.Native } {
+        let s = task_delivery_server()?
+        let c = test_client()
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(s.handle_str(request) ?? "")?
+        let (ordinary, _request) = c.request("tools/list", run_failure_params("ordinary-progress"))?
+        assert (try c.set_capability("elicitation", std.json.Value.parse(r#"{"form":false}"#)?)).is_err()
+        assert (try s.enable_extension(events.ID, std.json.Value.parse(r#"{"listChanged":0}"#)?)).is_err()
+        let request = declaration_request(jsonrpc.Id.int(999), "subscriptions/listen", std.json.Value.parse(r#"{"sampling":{"tools":null}}"#)?, to_value(ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?)?
+        let error = jsonrpc.parse_response(s.handle_str(request) ?? "")?.error()
+        assert error is .Some(value) && value.code == -32602
+        assert c.pending_count() == 2 && s.subscription_count() == 1
+        let frames = s.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.receive_notification(run_failure_progress("ordinary-progress")?)?.is_some()
+        assert c.cancel(ordinary, "done")?.is_some() && c.cancel(listen, "done")?.is_some()
+        assert c.pending_count() == 0
+    }
+}
+
+test "open core capabilities and extension settings preserve supported future fields" {
+    provide { schema.Native } {
+        let s = test_server()
+        let c = test_client()
+        c.set_capability("sampling", std.json.Value.parse(r#"{"tools":{"future":1},"context":{},"future":true}"#)?)?
+        c.set_capability("elicitation", std.json.Value.parse(r#"{"form":{},"url":{},"future":42}"#)?)?
+        c.set_capability("roots", std.json.Value.parse(r#"{"future":true}"#)?)?
+        c.set_capability("experimental", std.json.Value.parse(r#"{"future":{"flag":true}}"#)?)?
+        let (id, request) = c.discover()?
+        c.receive<DiscoverResult>(s.handle_str(request) ?? "", id)?
+        // Unknown core fields are not a closed registry; scalar values are valid.
+        let request = declaration_request(jsonrpc.Id.int(77), "tools/list", std.json.Value.parse(r#"{"future":true,"extensions":{"Example.test/future_feature.v2":{},"example.test/":{}}}"#)?, empty_object())?
+        assert jsonrpc.parse_response(s.handle_str(request) ?? "")?.is_ok()
+        let settings = std.json.Value.parse(r#"{"listChanged":false,"future":{"flag":1}}"#)?
+        s.enable_extension(events.ID, settings)?
+        assert s.extension_settings(events.ID) == .Some(settings)
+    }
+}
+
+test "discovery emission rejects internally corrupted extension settings instead of publishing them" {
+    provide { schema.Native } {
+        let s = test_server()
+        s.extensions.push(Extension { id: events.ID, settings: std.json.Value.parse(r#"{"listChanged":null}"#)? })
+        let result = test_reply(mut s, "server/discover", "{}")?
+        assert result.error() is .Some(error) && error.code == -32603
+        assert !result.is_ok()
+    }
+}
+
+test "extension opt in refuses invalid advertised settings without mutating enabled declarations" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let before = c.capabilities.clone()
+        c.server_extensions = std.json.Value.parse(r#"{"io.modelcontextprotocol/tasks":{},"io.modelcontextprotocol/events":{"listChanged":null}}"#)?
+        let result = try c.enable_extension(events.ID)
+        assert result is .Err(error) && error.kind == .InvalidParams
+        assert c.capabilities == before && c.pending_count() == 0
+    }
+}
+
+test "extension identifier grammar requires a prefix without imposing reverse DNS or a nonempty name" {
+    for id in ["a/", "example.test/name", "a-b.c9/Future_name.v2", "Example.test/Feature", "io.modelcontextprotocol/tasks"] {
+        assert valid_extension_id(id)
+    }
+    for id in ["", "name", "/name", "9test/name", "test./name", "test..example/name", "-test/name", "test-/name", "test/_name", "test/name_", "test/name/other", "test/name?", "te_st/name", "test/na me", "test/náme"] {
+        assert !valid_extension_id(id)
+    }
+}
+
+test "capability validation bounds depth node count and bytes inclusively before retention" {
+    let nested = std.json.Value.Bool(true)
+    for _i in 0..63 {
+        let items: Vec<std.json.Value> = [nested]
+        nested = .List(items.items)
+    }
+    let exact = control_field(empty_object(), "future", .Some(nested.clone()))
+    validate_client_capabilities(exact)?
+    let items: Vec<std.json.Value> = [nested]
+    let too_deep = control_field(empty_object(), "future", .Some(.List(items.items)))
+    assert (try validate_client_capabilities(too_deep)).is_err()
+    let nodes: Vec<std.json.Value> = []
+    for _i in 0..65_534 { nodes.push(.Null) }
+    validate_client_capabilities(control_field(empty_object(), "future", .Some(.List(nodes.items.clone()))))?
+    nodes.push(.Null)
+    assert (try validate_client_capabilities(control_field(empty_object(), "future", .Some(.List(nodes.items))))).is_err()
+    let text = "x"
+    for _i in 0..20 { text.push(text.clone()) }
+    let overhead = control_field(empty_object(), "future", .Some(.Str(""))).encode().len()
+    let exact_bytes = control_field(empty_object(), "future", .Some(.Str(text[..1_048_576 - overhead].clone())))
+    assert exact_bytes.encode().len() == 1_048_576
+    validate_client_capabilities(exact_bytes)?
+    let too_big = control_field(empty_object(), "future", .Some(.Str(text[..1_048_577 - overhead].clone())))
+    assert (try validate_client_capabilities(too_big)).is_err()
+}
+
+test "unknown discovery extensions remain lossless while failed or wrong ID replies cannot replace state" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let original = c.server_extensions.clone()
+        let capabilities = std.json.Value.parse(r#"{"future":42,"logging":{"future":true},"extensions":{"example.test/future":{"flag":[true,null,1.5]}}}"#)?
+        let (id, _request) = c.discover()?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), declaration_discovery(capabilities)?))?
+        assert (try c.receive<Empty>(raw, jsonrpc.Id.int(9999))).is_err()
+        assert c.server_extensions == original && c.pending_count() == 1
+        c.receive<DiscoverResult>(raw, id)?
+        assert c.server_extensions == capabilities.get("extensions")?
+        c.enable_extension("example.test/future")?
+        assert c.extension_enabled("example.test/future")
+    }
+}
+
+test "repeated invalid discovery releases only the matched route and preserves subscriptions" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let server = task_delivery_server()?
+        let before = c.server_extensions.clone()
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        for _i in 0..256 {
+            let (id, _request) = c.request("server/discover", run_failure_params("invalid-discovery-progress"))?
+            let bad = declaration_discovery(std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/tasks":{"bad":true}}}"#)?)?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), bad))?
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1 && c.routes.watches.len() == 1 && c.server_extensions == before
+        }
+        let frames = server.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        let (id, request) = c.discover()?
+        c.receive<DiscoverResult>(server.handle_str(request) ?? "", id)?
+        assert c.pending_count() == 1
+        assert c.cancel(listen, "done")?.is_some()
+        assert c.pending_count() == 0
+    }
+}
+
+test "duplicate request capability metadata cannot be normalized into an accepted declaration" {
+    provide { schema.Native } {
+        let server = test_server()
+        let router = NotificationRouter.new()
+        let base = to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object() })?
+        let duplicated = duplicate_control_field(base, "io.modelcontextprotocol/clientCapabilities")?
+        let params = control_field(empty_object(), "_meta", .Some(duplicated))
+        let cases = [params, duplicate_control_field(control_field(empty_object(), "_meta", .Some(base)), "_meta")?]
+        for value in cases {
+            let request = jsonrpc.encode_request(jsonrpc.Request.with_params(jsonrpc.Id.int(31), "tools/list", value)?)?
+            let error = jsonrpc.parse_response(server.handle_str(request) ?? "")?.error()
+            assert error is .Some(value) && value.code == -32602
+            let result = try router.register(jsonrpc.Id.int(31), "tools/list", value)
+            assert result is .Err(error) && error.kind == .InvalidParams
+            assert router.watches.is_empty()
+        }
+    }
+}

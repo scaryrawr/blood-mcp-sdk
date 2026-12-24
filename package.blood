@@ -1,0 +1,15 @@
+Package {
+    name: "mcp"
+    version: "0.2.0"
+    src: "src"
+    deps: [Dep { name: "jsonrpc", source: .Blood }, Dep { name: "yaml", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["blood_mcp_schema", "blood_mcp_sha256", "blood_mcp_io_*"]
+        common: Link {
+            c_sources: ["native/schema.cpp", "native/io.cpp", "native/ecma_regex.cpp", "vendor/quickjs-regexp/libregexp.c", "vendor/quickjs-regexp/libunicode.c"]
+            include_dirs: ["vendor/jsoncons/include", "vendor/quickjs-regexp"]
+        }
+        linux: Link { c_flags: ["-D_GNU_SOURCE"], libs: ["stdc++", "crypto", "pthread"] }
+        macos: Link { libs: ["c++", "crypto"] }
+    }
+}

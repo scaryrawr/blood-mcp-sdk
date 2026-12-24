@@ -1,0 +1,283 @@
+namespace mcp
+
+priv const BINARY_RESOURCE_RESULT: str = r#"{"resultType":"complete","ttlMs":0,"cacheScope":"private","contents":[{"uri":"memory://bytes","blob":"AP+ACg==","mimeType":"application/octet-stream","_meta":{"example.test/source":"binary"}}]}"#
+
+priv fn resource_body(contents: Vec<std.json.Value>) -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("resultType", .Str("complete"))
+    fields.push("ttlMs", std.json.Value.from_u64(0))
+    fields.push("cacheScope", .Str("private"))
+    let values = std.buf.new<std.json.Value>()
+    for content in contents { values.push(content.clone()) }
+    fields.push("contents", .List(move values))
+    fields.finish()
+}
+
+priv fn invalid_resource_contents() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let values: Vec<std.json.Value> = []
+    for raw in ["null", "[]", "{}", r#"{"uri":"memory://bad"}"#,
+        r#"{"uri":"memory://bad","blob":null}"#, r#"{"uri":"memory://bad","blob":42}"#,
+        r#"{"uri":"memory://bad","blob":"not base64"}"#, r#"{"uri":"memory://bad","blob":"QQ"}"#,
+        r#"{"uri":"memory://bad","blob":"AB=="}"#, r#"{"uri":"memory://bad","blob":"-_8="}"#,
+        r#"{"uri":"memory://bad","text":null}"#, r#"{"uri":"memory://bad","text":false}"#,
+        r#"{"uri":"memory://bad","text":"ambiguous","blob":"AA=="}"#,
+        r#"{"blob":"AA=="}"#, r#"{"uri":42,"blob":"AA=="}"#,
+        r#"{"uri":"memory://bad","blob":"AA==","mimeType":null}"#,
+        r#"{"uri":"memory://bad","blob":"AA==","_meta":false}"#] {
+        values.push(std.json.Value.parse(raw)?)
+    }
+    values
+}
+
+@derive(Copy)
+priv struct BinaryReadHandler {}
+
+impl Handler for BinaryReadHandler {
+    fn list_tools(_h: Self) -> Vec<Tool> { [] }
+    fn call_tool(mut _h: Self, _name: str, _args: std.json.Value) -> CallToolResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_resources(_h: Self) -> Vec<Resource> { [Resource { uri: "memory://bytes", name: "bytes", mime_type: "application/octet-stream" }] }
+    fn read_resource(mut _h: Self, uri: str) -> ReadResourceResult fails { jsonrpc.RpcError } {
+        if uri == "memory://bytes" {
+            let bytes: Vec<u8> = [0, 255, 128, 10]
+            return ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {},
+                contents: [ResourceContents.from_bytes(uri, bytes, "application/octet-stream")] }
+        }
+        ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {}, contents: [ResourceContents.from_text(uri, "existing text", "")] }
+    }
+    fn list_prompts(_h: Self) -> Vec<Prompt> { [] }
+    fn get_prompt(mut _h: Self, _name: str, _args: std.json.Value) -> GetPromptResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+}
+
+test "typed resource results decode binary blobs without inventing a text field" {
+    let decoded = try std.json.decode<ReadResourceResult>(BINARY_RESOURCE_RESULT)
+    assert decoded.is_ok()
+    if decoded is .Ok(result) {
+        let value = std.json.Value.parse(std.json.encode(result))?
+        let content = value.get("contents")?.at(0)?
+        assert content.get("blob")?.as_str() == .Some("AP+ACg==")
+        assert content.get_view("text").is_none()
+        assert content.get("_meta")?.get("example.test/source")?.as_str() == .Some("binary")
+        assert content.get("mimeType")?.as_str() == .Some("application/octet-stream")
+    }
+}
+
+test "typed mixed text binary and empty resource contents preserve their wire representations" {
+    let contents: Vec<std.json.Value> = [std.json.Value.parse(r#"{"uri":"memory://text","text":"hello ✓"}"#)?,
+        std.json.Value.parse(r#"{"uri":"memory://empty-text","text":""}"#)?,
+        std.json.Value.parse(r#"{"uri":"memory://empty-blob","blob":""}"#)?,
+        std.json.Value.parse(r#"{"uri":"memory://bytes","blob":"AP+ACg=="}"#)?]
+    let raw = resource_body(contents).encode()
+    let result = try std.json.decode<ReadResourceResult>(raw)
+    assert result.is_ok()
+    if result is .Ok(decoded) {
+        let encoded = std.json.Value.parse(std.json.encode(decoded))?
+        assert encoded.get("contents")? == resource_body(contents).get("contents")?
+    }
+}
+
+test "typed resource handlers emit binary results that the client can decode while retaining text reads" {
+    provide { schema.Native } {
+        let server = Server.new(Implementation { name: "binary", version: "1" }, Features { resources: true }, BinaryReadHandler {})
+        let c = test_client()
+        let (id, request) = c.read_resource("memory://bytes")?
+        let raw = server.handle_str(request) ?? ""
+        assert jsonrpc.parse_response(raw)?.is_ok()
+        let received = c.receive<ReadResourceResult>(raw, id)?
+        assert received is .Complete(result) && result.contents.len() == 1
+        let (id, request) = c.read_resource("memory://text")?
+        let raw = server.handle_str(request) ?? ""
+        let .Complete(result) = c.receive<ReadResourceResult>(raw, id)? else { fail jsonrpc.RpcError.internal_error("Expected a resource result") }
+        let content = to_value(result)?.get("contents")?.at(0)?
+        assert content.get("text")?.as_str() == .Some("existing text") && content.get_view("blob").is_none()
+        assert c.pending_count() == 0
+    }
+}
+
+test "malformed resource contents are rejected on client receipt independently of the chosen result decoder" {
+    provide { schema.Native } {
+        let c = test_client()
+        for invalid in invalid_resource_contents()? {
+            let (id, _request) = c.read_resource("memory://bad")?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), resource_body([invalid.clone()])))?
+            let result = try c.receive<std.json.Value>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "generic resource backends cannot emit malformed content as successful resource reads" {
+    provide { schema.Native } {
+        let server = strict_server()
+        for invalid in invalid_resource_contents()? {
+            let request = test_request("resources/read", r#"{"uri":"memory://bad"}"#)?
+            let value = resource_body([invalid.clone()])
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(value.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing resource reply") }
+            let response = jsonrpc.parse_response_bytes(raw)?
+            assert response.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+
+test "existing text contents retain empty unicode NUL and metadata values through typed roundtrips" {
+    for text in ["", "hello", "✓ 世界", "embedded\0text"] {
+        let content = std.json.object()
+        content.push("uri", .Str("memory://text"))
+        content.push("text", .Str(text.clone()))
+        let meta = std.json.object()
+        meta.push("example.test/note", .Str("retained"))
+        content.push("_meta", meta.finish())
+        let result = std.json.decode<ReadResourceResult>(resource_body([content.finish()]).encode())?
+        let value = to_value(result)?.get("contents")?.at(0)?
+        assert value.get("text")?.as_str() == .Some(text.clone())
+        assert value.get("_meta")?.get("example.test/note")?.as_str() == .Some("retained")
+        assert value.get_view("blob").is_none()
+    }
+}
+
+test "typed clients can decode the existing binary skill resource backend" {
+    provide { schema.Native } {
+        let catalog = skills.Catalog.new()
+        let bytes: Vec<u8> = [0, 255, 128, 10]
+        catalog.register("skill://binary", [skills.File.text("SKILL.md", "---\nname: binary\ndescription: Binary fixture\n---\n# Binary\n"),
+            skills.File { path: "data.bin", bytes }])?
+        let value = catalog.read("skill://binary/data.bin")?
+        let server = strict_server()
+        let c = test_client()
+        let (id, request) = c.read_resource("skill://binary/data.bin")?
+        let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(value.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing skill read") }
+        let result = try c.receive<ReadResourceResult>(raw, id)
+        assert result.is_ok()
+        assert c.pending_count() == 0
+    }
+}
+
+test "repeated invalid resource results release pending RPC and progress routes before a valid binary read" {
+    provide { schema.Native } {
+        let c = test_client()
+        let bad = resource_body([std.json.Value.parse(r#"{"uri":"memory://bad","blob":"invalid"}"#)?])
+        for _i in 0..256 {
+            let params = control_field(to_value(ReadResourceParams { uri: "memory://bad" })?, "_meta",
+                .Some(std.json.Value.parse(r#"{"progressToken":"resource-progress"}"#)?))
+            let (id, _request) = c.request("resources/read", params)?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), bad))?
+            let result = try c.receive<std.json.Value>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+        let (id, _request) = c.read_resource("memory://bytes")?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok_raw(id.clone(), BINARY_RESOURCE_RESULT.clone())?)?
+        assert c.receive<ReadResourceResult>(raw, id)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "text and binary resource constructors expose the correct variants and exact decoded bytes" {
+    let bytes: Vec<u8> = [0, 255, 128, 10]
+    let binary = ResourceContents.from_bytes("memory://bytes", bytes, "application/octet-stream")
+    assert binary is .Blob(content) && content.blob == "AP+ACg=="
+    assert binary.uri() == "memory://bytes" && binary.as_text().is_none()
+    assert binary.as_blob() == .Some("AP+ACg==") && binary.bytes()? == bytes
+    let decoded = std.json.decode<ResourceContents>(std.json.encode(binary))?
+    assert decoded == binary && decoded.bytes()? == bytes
+    let text = ResourceContents.from_text("memory://text", "✓\0text", "text/plain")
+    assert text is .Text(content) && content.text == "✓\0text"
+    assert text.as_blob().is_none() && text.as_text() == .Some("✓\0text")
+    assert text.bytes()? == std.bytes.of_str("✓\0text")
+    // Explicit binary construction remains binary even for valid UTF-8 bytes.
+    assert ResourceContents.from_bytes("memory://ascii", "hello", "text/plain") is .Blob(_)
+}
+
+test "typed malformed resource results fail before any partial resource content is serialized" {
+    provide { schema.Native } {
+        let server = strict_server()
+        let invalid = ResourceContents.Blob(BlobResourceContents { uri: "memory://bad", blob: "invalid" })
+        let result = ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {},
+            contents: [ResourceContents.from_text("memory://secret", "must-not-be-published", ""), invalid] }
+        let request = test_request("resources/read", r#"{"uri":"memory://bad"}"#)?
+        let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Resource(result.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing rejection") }
+        assert jsonrpc.parse_response_bytes(raw)?.error() is .Some(error) && error.code == -32603
+        assert !raw.to_str()?.contains("must-not-be-published")
+        let invalid_meta = ResourceContents.Text(TextResourceContents { uri: "memory://text", text: "valid", meta: .Some(.Null) })
+        assert (try invalid_meta.validate()).is_err()
+    }
+}
+
+test "invalid resource reply cleanup preserves unrelated subscriptions pending requests and progress" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = test_client()
+        let (subscription, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { resource_subscriptions: .Some(["memory://bytes"]) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let (ordinary, _request) = c.request("tools/list", run_failure_params("ordinary-progress"))?
+        let params = control_field(to_value(ReadResourceParams { uri: "memory://bad" })?, "_meta",
+            .Some(std.json.Value.parse(r#"{"progressToken":"bad-resource"}"#)?))
+        let (id, _request) = c.request("resources/read", params)?
+        let invalid = resource_body([std.json.Value.parse(r#"{"uri":"memory://bad","blob":"invalid"}"#)?])
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), invalid))?
+        let result = try c.receive<std.json.Value>(raw, id)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 2
+        assert (try c.receive_notification(run_failure_progress("bad-resource")?)).is_err()
+        assert c.receive_notification(run_failure_progress("ordinary-progress")?)?.is_some()
+        let messages = server.publish(Change.Resource("memory://bytes"))?
+        assert messages.len() == 1 && c.receive_notification(messages[0])?.is_some()
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(ordinary.clone(), envelope_tools()?))?
+        assert c.receive<Empty>(raw, ordinary)? is .Complete(_)
+        for frame in server.close_subscriptions() { c.receive<Empty>(frame, subscription)? }
+        assert c.pending_count() == 0
+    }
+}
+
+test "skill typed reads reuse the same text binary and metadata compatible wire model" {
+    provide { schema.Native } {
+        let catalog = skills.Catalog.new()
+        let bytes: Vec<u8> = [0, 255, 128, 10]
+        catalog.register("skill://binary", [skills.File.text("SKILL.md", "---\nname: binary\ndescription: Binary fixture\n---\n# Binary\n"),
+            skills.File { path: "data.bin", bytes: bytes.clone() }])?
+        let binary = catalog.read_typed("skill://binary/data.bin")?
+        assert binary.contents[0] is .Blob(_)
+        assert binary.contents[0].bytes()? == bytes
+        assert std.json.decode<ReadResourceResult>(catalog.read("skill://binary/data.bin")?.encode())?.contents == binary.contents
+        assert catalog.read_typed("skill://binary/SKILL.md")?.contents[0] is .Text(_)
+    }
+}
+
+test "custom resource codec enforces JSON depth for skipped extension fields" {
+    let nested = "null"
+    for _i in 0..std.json.MAX_DEPTH {
+        let next = r#"{"nested":"#
+        next.push(nested)
+        next.push("}")
+        nested = move next
+    }
+    let raw = r#"{"uri":"memory://text","text":"ok","extension":"#
+    raw.push(nested)
+    raw.push("}")
+    assert (try std.json.decode<ResourceContents>(raw)).is_err()
+}
+
+test "configured reply limits support typed binary resources above the JSON RPC default limit" {
+    provide { schema.Native } {
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(12_582_912)
+        for _i in 0..12_582_912 { bytes.push(255) }
+        let content = ResourceContents.from_bytes("memory://large", bytes, "application/octet-stream")
+        let result = ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {}, contents: [content] }
+        let c = Client.with_max_reply_bytes(Implementation { name: "large", version: "1" }, 24_000_000)?
+        let (id, _request) = c.read_resource("memory://large")?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), result))?
+        assert raw.len() > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES
+        let limited = test_client()
+        let (limited_id, _request) = limited.read_resource("memory://large")?
+        assert (try limited.receive<ReadResourceResult>(raw, limited_id)).is_err()
+        assert limited.pending_count() == 1 && limited.routes.method(limited_id) == .Some("resources/read")
+        limited.cancel(limited_id, "oversize")?
+        let .Complete(resource) = c.receive<ReadResourceResult>(raw, id)? else { fail jsonrpc.RpcError.internal_error("Expected a large resource") }
+        let decoded = resource.contents[0].bytes()?
+        assert decoded.len() == bytes.len() && decoded[0] == 255 && decoded[decoded.len() - 1] == 255
+        assert c.pending_count() == 0
+    }
+}

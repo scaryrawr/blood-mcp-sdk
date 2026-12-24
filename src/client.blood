@@ -1,0 +1,430 @@
+namespace mcp
+
+/// Modern-only sans-I/O client. The application owns transport I/O and request deadlines.
+pub struct Client {
+    priv rpc: jsonrpc.Client,
+    priv info: Implementation,
+    priv capabilities: std.json.Value,
+    priv server_extensions: std.json.Value,
+    priv routes: NotificationRouter,
+    priv tool_catalog: Vec<Tool>,
+    priv max_reply_bytes: u64,
+}
+
+/// Creates a client with no optional capabilities, at most 128 pending calls and 1 MiB replies.
+pub fn Client.new(move info: Implementation) -> Client {
+    Client {
+        rpc: jsonrpc.Client.with_config(jsonrpc.Client.Config {
+            max_pending: 128,
+            limits: jsonrpc.Options { max_payload_bytes: 1_048_576, max_batch_len: 1 },
+        }),
+        info,
+        capabilities: empty_object(),
+        server_extensions: empty_object(),
+        routes: NotificationRouter.new(),
+        tool_catalog: [],
+        max_reply_bytes: 1_048_576,
+    }
+}
+
+/// Increase the incoming reply limit for large resource data, including base64/envelope overhead.
+pub fn Client.with_max_reply_bytes(move info: Implementation, limit: u64) -> Client fails { jsonrpc.Error } {
+    if limit == 0 || limit > jsonrpc.MAX_SAFE_PAYLOAD_BYTES { fail jsonrpc.Error { kind: .InvalidParams, message: "Invalid reply size limit" } }
+    let c = Client.new(move info)
+    c.rpc = jsonrpc.Client.with_config(jsonrpc.Client.Config {
+        max_pending: 128, limits: jsonrpc.Options { max_payload_bytes: limit, max_batch_len: 1 },
+    })
+    c.max_reply_bytes = limit
+    c
+}
+
+/// Encodes a request and tracks its ID. Metadata is supplied afresh on EVERY call.
+/// Params must be an object. Optional methods require their advertised server settings.
+pub fn Client.request<P: std.Json>(mut c: Client, method: str, params: P) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    local_client_capabilities(c.capabilities)?
+    if extension_method(method) is .Some(extension) {
+        if !c.extension_enabled(extension) { fail jsonrpc.Error { kind: .InvalidParams, message: "Extension has not been negotiated" } }
+    }
+    if method == "resources/directory/read" {
+        let directory_read = if c.server_extensions.get_view(skills.ID) is .Some(settings) {
+            if settings.get_view("directoryRead") is .Some(enabled) { enabled.as_bool() == .Some(true) }
+            else { false }
+        } else { false }
+        if !directory_read {
+            fail jsonrpc.Error { kind: .InvalidParams, message: "Server did not advertise Skills directoryRead: true" }
+        }
+    }
+    let value = std.json.Value.parse(std.json.encode(params)) catch {
+        std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidParams, message: "Could not encode params" },
+    }
+    if !value.is_object() {
+        fail jsonrpc.Error { kind: .InvalidParams, message: "MCP params must be an object" }
+    }
+    if method == "completion/complete" {
+        validate_completion_params_context(value) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+    }
+    let fields = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "_meta" { fields.push(keys[i], values[i]) }
+        }
+    }
+    let meta = RequestMeta {
+        protocol_version: PROTOCOL_VERSION,
+        client_capabilities: c.capabilities.clone(),
+        client_info: .Some(c.info.clone()),
+    }
+    let meta_value = std.json.Value.parse(std.json.encode(meta)) catch {
+        std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidParams, message: "Could not encode request metadata" },
+    }
+    let metadata = std.json.object()
+    if value.get_view("_meta") is .Some(extra) {
+        if !extra.is_object() { fail jsonrpc.Error { kind: .InvalidParams, message: "_meta must be an object" } }
+        if extra is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i] != "io.modelcontextprotocol/protocolVersion" && keys[i] != "io.modelcontextprotocol/clientCapabilities" && keys[i] != "io.modelcontextprotocol/clientInfo" {
+                    metadata.push(keys[i], values[i])
+                }
+            }
+        }
+    }
+    if meta_value is .Object { keys, values } {
+        for i in 0..keys.len() { metadata.push(keys[i], values[i]) }
+    }
+    fields.push("_meta", metadata.finish())
+    let request_params = fields.finish()
+    validate_request_capability_metadata(request_params) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+    // Unknown descriptors, unsupported modes and bad arguments fail before an
+    // RPC ID or pending slot is allocated. The returned descriptor is pinned.
+    let binding = bind_event_request(c.routes, method, request_params)?
+    let tool_binding = bind_tool_request(c.tool_catalog, method, request_params)
+    let (id, raw) = c.rpc.call(method, request_params)?
+    register_watch(mut c.routes, id, method, request_params, binding, tool_binding) catch {
+        jsonrpc.Error { kind, code, message, data, at } => {
+            c.rpc.cancel(id)
+            fail jsonrpc.Error { kind, code, message, data, at }
+        },
+    }
+    (id, raw)
+}
+
+/// Recommended first call on stdio: produces an actionable failure against a legacy server.
+pub fn Client.discover(mut c: Client) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    c.request("server/discover", Empty {})?
+}
+
+pub fn Client.list_tools(mut c: Client) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    c.request("tools/list", Empty {})?
+}
+
+pub fn Client.call_tool(mut c: Client, name: str, arguments: std.json.Value) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    if !arguments.is_object() {
+        fail jsonrpc.Error { kind: .InvalidParams, message: "Tool arguments must be an object" }
+    }
+    c.request("tools/call", CallToolParams { name: name.clone(), arguments: .Some(arguments.clone()) })?
+}
+
+pub fn Client.list_resources(mut c: Client) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    c.request("resources/list", Empty {})?
+}
+
+pub fn Client.read_resource(mut c: Client, uri: str) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    c.request("resources/read", ReadResourceParams { uri: uri.clone() })?
+}
+
+pub fn Client.list_prompts(mut c: Client) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    c.request("prompts/list", Empty {})?
+}
+
+pub fn Client.get_prompt(mut c: Client, name: str, arguments: std.json.Value) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    if !arguments.is_object() {
+        fail jsonrpc.Error { kind: .InvalidParams, message: "Prompt arguments must be an object" }
+    }
+    if arguments is .Object { values, .. } {
+        for i in 0..values.len() {
+            if !values[i].is_str() {
+                fail jsonrpc.Error { kind: .InvalidParams, message: "Prompt arguments must be strings" }
+            }
+        }
+    }
+    c.request("prompts/get", GetPromptParams { name: name.clone(), arguments: .Some(arguments.clone()) })?
+}
+
+/// Correlates exactly one response and decodes its result. Remote errors have kind RemoteError;
+/// local parsing/correlation/decoding failures have other kinds and are not peer error codes.
+/// A missing resultType is accepted as complete; unknown result types are rejected.
+pub fn Client.receive<R: std.Json>(mut c: Client, payload: [u8], expected_id: jsonrpc.Id) -> Received<R> needs { schema.Native } fails { jsonrpc.Error } {
+    // Reject batches even though the underlying JSON-RPC client supports them.
+    let response = jsonrpc.parse_response_view_with(payload, jsonrpc.Options { max_payload_bytes: c.max_reply_bytes, max_batch_len: 1 })?
+    let method = c.routes.method(expected_id).unwrap_or("")
+    let capabilities = request_capabilities(c.routes, expected_id)
+    let descriptor = if method == "events/poll" { bound_event_descriptor(c.routes, expected_id) } else { Option<events.EventType>.None }
+    let tool_descriptor = bound_tool_descriptor(c.routes, expected_id)
+    let tool_name = requested_tool_name(c.routes, expected_id)
+    let task_id = requested_task_id(c.routes, expected_id)
+    if response.id.eq_id(expected_id) && c.rpc.is_pending(expected_id) { c.routes.finish(expected_id) }
+    let value = c.rpc.receive_one_typed<std.json.Value>(payload, expected_id)?
+    let kind = validate_result_envelope(value, true) catch {
+        jsonrpc.RpcError { message, .. } => fail notification_error(message),
+    }
+    let encoded = value.encode()
+    if kind == "task" {
+        if method != "tools/call" && method != "resources/read" && method != "prompts/get" { fail jsonrpc.Error { kind: .InvalidResponse, message: "Task result is not allowed for this method" } }
+        let .Some(snapshot) = capabilities else { fail notification_error("Missing originating request context") }
+        require_received_task_extension(snapshot)?
+        let task = tasks.decode_creation(value) catch {
+            jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidResponse, message },
+        }
+        validate_received_task_inputs(task, snapshot)?
+        retain_task_origin(mut c.routes, task, method, tool_name, tool_descriptor)?
+        return .Task(task)
+    }
+    if kind == "input_required" {
+        if method != "tools/call" && method != "resources/read" && method != "prompts/get" { fail jsonrpc.Error { kind: .InvalidResponse, message: "input_required is not allowed for this method" } }
+        if value.get_view("inputRequests") is .Some(requests) {
+            if !requests.is_object() {
+                fail jsonrpc.Error { kind: .InvalidResponse, message: "inputRequests must be an object" }
+            }
+        }
+        if value.get_view("requestState") is .Some(state) {
+            if !state.is_str() {
+                fail jsonrpc.Error { kind: .InvalidResponse, message: "requestState must be a string" }
+            }
+        }
+        let input = std.json.decode<InputRequiredResult>(encoded) catch {
+            std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidResponse, message: "Invalid input_required result" },
+        }
+        let .Some(snapshot) = capabilities else { fail notification_error("Missing originating request context") }
+        validate_received_input(input, snapshot)?
+        return .InputRequired(input)
+    }
+    if kind != "complete" {
+        fail jsonrpc.Error { kind: .InvalidResponse, message: "Unsupported resultType: $kind" }
+    }
+    validate_result_durations(method, value) catch {
+        jsonrpc.RpcError { message, .. } => fail notification_error(message),
+    }
+    validate_core_payload(method, value) catch {
+        jsonrpc.RpcError { message, .. } => fail notification_error(message),
+    }
+    validate_remaining_payload(method, value) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+    if method == "events/stream" || method == "subscriptions/listen" {
+        validate_stream_result(value, .Some(expected_id.clone())) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+    }
+    if method == "tools/call" && tool_descriptor is .Some(bound) { validate_bound_tool_result(bound, value)? }
+    let tool_catalog: Option<Vec<Tool>> = if method == "tools/list" {
+        let updates = decode_tool_page(value)?
+        let prepared = merge_tools(c.tool_catalog, updates) catch { jsonrpc.Error { message, .. } => fail notification_error(message) }
+        .Some(prepared)
+    } else { .None }
+    let server_extensions: Option<std.json.Value> = if method == "server/discover" {
+        let .Some(declared) = value.get_view("capabilities") else { fail notification_error("Missing discovery capabilities") }
+        validate_server_capabilities(declared.to_owned()) catch {
+            jsonrpc.RpcError { message, .. } => fail notification_error(message),
+        }
+        // Validate the discovery body even for raw/Empty decoders, but retain the
+        // original open settings rather than a lossy typed round-trip.
+        std.json.decode<DiscoverResult>(encoded) catch { std.json.Bad { .. } => fail notification_error("Invalid discovery result") }
+        .Some(if declared.get_view("extensions") is .Some(settings) { settings.to_owned() } else { empty_object() })
+    } else { .None }
+    // Method-level validation must not depend on the caller choosing tasks.Task:
+    // Empty or raw JSON decoders must not turn malformed detailed tasks into success.
+    // The matching terminal response has already released its RPC and route above.
+    if method == "tasks/get" {
+        let task = tasks.decode_detailed(value) catch {
+            jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidResponse, message },
+        }
+        let .Some(snapshot) = capabilities else { fail notification_error("Missing originating request context") }
+        require_received_task_extension(snapshot)?
+        validate_received_task_inputs(task, snapshot)?
+        if task_id is .Some(expected) && expected != task.task_id { fail notification_error("tasks/get returned a different task ID") }
+        if task_origin(c.routes.task_origins, task.task_id) is .Some(origin) { validate_task_origin_result(origin, task)? }
+    }
+    if method == "skills/list" || method == "skills/get" {
+        skills.validate_result(method, value) catch {
+            jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidResponse, message },
+        }
+    }
+    let event_types: Option<Vec<events.EventType>> = if method == "events/list" {
+        let updates = decode_event_page(value)?
+        let prepared = merge_event_types(c.routes.event_types, updates) catch {
+            jsonrpc.Error { message, .. } => fail notification_error(message),
+        }
+        .Some(prepared)
+    } else { .None }
+    if method == "events/poll" {
+        let .Some(bound) = descriptor else { fail notification_error("Event poll has no bound descriptor") }
+        validate_event_poll(value, bound)?
+    }
+    let result = std.json.decode<R>(encoded) catch {
+        std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidResponse, message: "Invalid typed MCP result" },
+    }
+    // Commit catalog updates only after full page validation and the caller's
+    // decoder succeed. Pages upsert names; a partial listing cannot remove others.
+    if event_types is .Some(prepared) { c.routes.event_types = prepared.clone() }
+    if server_extensions is .Some(prepared) { c.server_extensions = prepared.clone() }
+    if tool_catalog is .Some(prepared) { c.tool_catalog = prepared.clone() }
+    .Complete(result)
+}
+
+pub fn Client.pending_count(c: Client) -> u64 { c.rpc.pending_count() }
+
+pub fn Client.receive_notification(mut c: Client, payload: [u8]) -> Option<jsonrpc.Notification> needs { schema.Native } fails { jsonrpc.Error } {
+    // Validate/extract before the router mutates anything. Cancel only AFTER it
+    // accepts the matching active stream's termination, never on a forged ID.
+    let parsed = jsonrpc.parse_message_bytes(payload)?
+    let terminated: Option<jsonrpc.Id> = if parsed is .Notification(note) && note.method == "notifications/events/terminated" {
+        .Some(event_termination_id(note)?)
+    } else { .None }
+    let received = c.routes.receive(payload)?
+    if terminated is .Some(id) { let _ = c.rpc.cancel(id) }
+    received
+}
+
+pub fn Client.event_cursor(c: Client, id: jsonrpc.Id) -> Option<str> { c.routes.cursor(id) }
+
+/// Explicit opt-in, allowed only after discovery advertised the same extension.
+pub fn Client.enable_extension(mut c: Client, id: str) fails { jsonrpc.Error } {
+    validate_capability_map(c.server_extensions, true, true) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+    if c.server_extensions.get_view(id).is_none() {
+        fail jsonrpc.Error { kind: .InvalidParams, message: "Server did not advertise extension: $id" }
+    }
+    let enabled = std.json.object()
+    if c.capabilities.get_view("extensions") is .Some(extensions) {
+        if extensions is .Object { keys, values } {
+            for i in 0..keys.len() { if keys[i] != id { enabled.push(keys[i], values[i]) } }
+        }
+    }
+    enabled.push(id, empty_object())
+    let capabilities = std.json.object()
+    if c.capabilities is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != "extensions" { capabilities.push(keys[i], values[i]) } }
+    }
+    capabilities.push("extensions", enabled.finish())
+    let prepared = capabilities.finish()
+    local_client_capabilities(prepared)?
+    c.capabilities = prepared
+}
+
+pub fn Client.extension_enabled(c: Client, id: str) -> bool {
+    if c.capabilities.get_view("extensions") is .Some(extensions) { return extensions.get_view(id).is_some() }
+    false
+}
+
+/// Declare only handlers the host actually implements (e.g. elicitation); extensions use enable_extension.
+pub fn Client.set_capability(mut c: Client, name: str, settings: std.json.Value) fails { jsonrpc.Error } {
+    if name == "extensions" || !settings.is_object() {
+        fail jsonrpc.Error { kind: .InvalidParams, message: "Invalid capability; use enable_extension for extensions" }
+    }
+    let capabilities = std.json.object()
+    if c.capabilities is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != name { capabilities.push(keys[i], values[i]) } }
+    }
+    capabilities.push(name, settings)
+    let prepared = capabilities.finish()
+    local_client_capabilities(prepared)?
+    c.capabilities = prepared
+}
+
+pub fn Client.extension_request<P: std.Json>(mut c: Client, method: str, params: P) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    let .Some(id) = extension_method(method) else { fail jsonrpc.Error { kind: .InvalidParams, message: "Not an extension method" } }
+    if !c.extension_enabled(id) { fail jsonrpc.Error { kind: .InvalidParams, message: "Extension has not been negotiated" } }
+    c.request(method, params)?
+}
+
+/// Gather input through explicit host callbacks, then retry with a NEW ID and exact opaque state.
+/// Every fulfilled result is method-validated before any retry request/ID is allocated.
+pub fn Client.retry(mut c: Client, method: str, original: std.json.Value, input: InputRequiredResult,
+    fulfill: (str, std.json.Value) -> std.json.Value fails E,
+) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error, E } {
+    if method != "tools/call" && method != "resources/read" && method != "prompts/get" {
+        fail jsonrpc.Error { kind: .InvalidParams, message: "This method does not support MRTR" }
+    }
+    validate_input_required(input, RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: c.capabilities.clone() }) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidResponse, message },
+    }
+    let responses = std.json.object()
+    if input.input_requests is .Some(requests) {
+        if requests is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let requested_method = string_argument(values[i], "method") catch {
+                    jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidResponse, message },
+                }
+                let cap = match requested_method {
+                    "elicitation/create" => "elicitation",
+                    "sampling/createMessage" => "sampling",
+                    "roots/list" => "roots",
+                    _ => fail jsonrpc.Error { kind: .InvalidResponse, message: "Unsupported input request" },
+                }
+                if c.capabilities.get_view(cap).is_none() {
+                    fail jsonrpc.Error { kind: .InvalidResponse, message: "Input request uses an undeclared capability" }
+                }
+                let params = values[i].get("params") ?? empty_object()
+                let response = fulfill(requested_method, params)?
+                inputs.validate_response(values[i], response) catch {
+                    jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+                }
+                responses.push(keys[i], response)
+            }
+        } else { fail jsonrpc.Error { kind: .InvalidResponse, message: "inputRequests must be an object" } }
+    }
+    let params = std.json.object()
+    if original is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "inputResponses" && keys[i] != "requestState" { params.push(keys[i], values[i]) }
+        }
+    } else { fail jsonrpc.Error { kind: .InvalidParams, message: "Original params must be an object" } }
+    if input.input_requests.is_some() { params.push("inputResponses", responses.finish()) }
+    if input.request_state is .Some(state) { params.push("requestState", .Str(state.clone())) }
+    c.request(method, params.finish())?
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CancelParams {
+    priv request_id: jsonrpc.Id,
+    priv reason: str = "",
+}
+
+/// For application-enforced timeouts: forgets a pending call and encodes stdio cancellation.
+/// A late reply is no longer accepted. Returns None if the ID was not pending.
+pub fn Client.cancel(mut c: Client, id: jsonrpc.Id, reason: str) -> Option<str> fails { jsonrpc.Error } {
+    if !c.rpc.cancel(id) { return .None }
+    c.routes.finish(id)
+    .Some(c.rpc.notify("notifications/cancelled", CancelParams { request_id: id.clone(), reason: reason.clone() })?)
+}
+
+/// Bounded automatic MRTR loop. Only the host's explicit fulfill callback can gather input.
+/// A failed round abandons its pending RPC and notification route without masking the error.
+pub fn Client.run<R: std.Json>(mut c: Client, method: str, params: std.json.Value, max_rounds: u64,
+    exchange: str -> str fails E,
+    fulfill: (str, std.json.Value) -> std.json.Value fails E,
+) -> Received<R> needs { schema.Native } fails { jsonrpc.Error, E } {
+    if max_rounds == 0 || max_rounds > 64 { fail jsonrpc.Error { kind: .InvalidParams, message: "MRTR round limit must be 1..64" } }
+    let (id, request) = c.request(method, params)?
+    for round in 0..max_rounds {
+        // This round owns the current request until receive consumes its response.
+        // Cleanup is infallible: a broken transport must not be called again, and
+        // neither a callback failure nor an invalid response may leak pending slots.
+        errdefer {
+            let _ = c.rpc.cancel(id)
+            c.routes.finish(id)
+        }
+        let raw = exchange(request)?
+        let received = c.receive<R>(raw, id)?
+        match move received {
+            .InputRequired(input) => {
+                if round + 1 == max_rounds { fail jsonrpc.Error { kind: .InvalidResponse, message: "MRTR round limit exceeded" } }
+                let (next_id, next_request) = c.retry(method, params, input, fulfill)?
+                id = next_id
+                request = next_request
+            },
+            other => return other,
+        }
+    }
+    fail jsonrpc.Error { kind: .InvalidResponse, message: "MRTR round limit exceeded" }
+}

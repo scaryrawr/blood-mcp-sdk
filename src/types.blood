@@ -1,0 +1,514 @@
+namespace mcp
+
+/// MCP revision implemented by this package.
+pub const PROTOCOL_VERSION: str = "2026-07-28"
+
+/// Self-reported peer identity, never an authorization credential.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Implementation {
+    pub name: str,
+    pub version: str,
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub icons: Option<Vec<Icon>> = .None,
+    @std.Json(omit_empty)
+    pub description: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub website_url: Option<str> = .None,
+}
+
+/// Empty object, used for capabilities without optional subfeatures.
+@derive(std.Json, Copy)
+pub struct Empty {}
+
+/// Only advertise features the application actually implements.
+@derive(Copy)
+pub struct Features {
+    pub tools: bool = false,
+    pub resources: bool = false,
+    pub prompts: bool = false,
+    pub completions: bool = false,
+    pub subscriptions: bool = false,
+    pub logging: bool = false,
+}
+
+/// Server capability objects; absent capabilities are omitted on the wire.
+@derive(std.Json)
+pub struct Capabilities {
+    @std.Json(omit_empty)
+    pub logging: Option<Empty> = .None,
+    @std.Json(omit_empty)
+    pub tools: Option<ListCapability> = .None,
+    @std.Json(omit_empty)
+    pub resources: Option<ResourceCapability> = .None,
+    @std.Json(omit_empty)
+    pub prompts: Option<ListCapability> = .None,
+    @std.Json(omit_empty)
+    pub completions: Option<Empty> = .None,
+    @std.Json(omit_empty)
+    pub extensions: Option<std.json.Value> = .None,
+}
+
+/// Required protocol metadata on EVERY request, including discovery.
+@derive(std.Json)
+pub struct RequestMeta {
+    @std.Json(rename: "io.modelcontextprotocol/protocolVersion")
+    pub protocol_version: str,
+    @std.Json(rename: "io.modelcontextprotocol/clientCapabilities")
+    pub client_capabilities: std.json.Value,
+    @std.Json(rename: "io.modelcontextprotocol/clientInfo", omit_empty)
+    pub client_info: Option<Implementation> = .None,
+    @std.Json(rename: "progressToken", omit_empty)
+    pub progress_token: Option<jsonrpc.Id> = .None,
+    @std.Json(rename: "io.modelcontextprotocol/logLevel", omit_empty)
+    pub log_level: Option<LoggingLevel> = .None,
+}
+
+/// Metadata accompanying results.
+@derive(std.Json)
+pub struct ResultMeta {
+    @std.Json(rename: "io.modelcontextprotocol/serverInfo", omit_empty)
+    pub server_info: Option<Implementation> = .None,
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum ResultType {
+    Complete,
+    InputRequired,
+}
+
+/// Flattened common result fields. Missing resultType decodes as complete for legacy peers.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResultInfo {
+    pub result_type: ResultType = .Complete,
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<ResultMeta> = .None,
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "lowercase")
+pub enum CacheScope {
+    Public,
+    Private,
+}
+
+/// Conservative caching defaults: immediately stale and private to an authorization context.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CacheInfo {
+    pub ttl_ms: Milliseconds = Milliseconds.from_u64(0),
+    pub cache_scope: CacheScope = .Private,
+}
+
+/// Mandatory server/discover response.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DiscoverResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    @std.Json(flatten)
+    pub cache: CacheInfo,
+    pub supported_versions: Vec<str>,
+    pub capabilities: Capabilities,
+    @std.Json(omit_empty)
+    pub instructions: str = "",
+}
+
+/// Tool metadata. Applications validate arguments against input_schema.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tool {
+    pub name: str,
+    pub description: str = "",
+    pub input_schema: std.json.Value,
+    @std.Json(omit_empty)
+    pub output_schema: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub annotations: Option<ToolAnnotations> = .None,
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub icons: Option<Vec<Icon>> = .None,
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<std.json.Value> = .None,
+}
+
+/// A tool invocation; omitted arguments mean an empty object.
+@derive(std.Json)
+pub struct CallToolParams {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub arguments: Option<std.json.Value> = .None,
+}
+
+/// Content blocks with typed annotations and checked-at-boundary opaque metadata.
+@derive(std.Json)
+@std.Json(tag: "type")
+pub enum Content {
+    @std.Json(rename: "text")
+    Text {
+        text: str,
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None,
+        @std.Json(rename: "_meta", omit_empty) meta: Option<std.json.Value> = .None,
+    },
+    @std.Json(rename: "image")
+    Image {
+        data: str,
+        @std.Json(rename: "mimeType") mime_type: str,
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None,
+        @std.Json(rename: "_meta", omit_empty) meta: Option<std.json.Value> = .None,
+    },
+    @std.Json(rename: "audio")
+    Audio {
+        data: str,
+        @std.Json(rename: "mimeType") mime_type: str,
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None,
+        @std.Json(rename: "_meta", omit_empty) meta: Option<std.json.Value> = .None,
+    },
+    @std.Json(rename: "resource")
+    Resource {
+        resource: std.json.Value,
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None,
+        @std.Json(rename: "_meta", omit_empty) meta: Option<std.json.Value> = .None,
+    },
+    @std.Json(rename: "resource_link")
+    ResourceLink {
+        uri: str,
+        name: str,
+        @std.Json(omit_empty) title: Option<str> = .None,
+        @std.Json(omit_empty) icons: Option<Vec<Icon>> = .None,
+        @std.Json(omit_empty) description: Option<str> = .None,
+        @std.Json(rename: "mimeType", omit_empty) mime_type: Option<str> = .None,
+        @std.Json(omit_empty) size: Option<JsonNumber> = .None,
+        @std.Json(omit_empty) annotations: Option<Annotations> = .None,
+        @std.Json(rename: "_meta", omit_empty) meta: Option<std.json.Value> = .None,
+    },
+}
+
+/// Tool execution failures use isError, not JSON-RPC protocol errors.
+@std.Json(rename_all: "camelCase")
+pub struct CallToolResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    pub content: Vec<Content>,
+    pub is_error: bool = false,
+    /// None means absent; Some(Null) is an explicitly present structured value.
+    @std.Json(omit_empty)
+    pub structured_content: Option<std.json.Value> = .None,
+}
+
+/// Builds a successful text tool result.
+pub fn CallToolResult.text(move text: str) -> CallToolResult {
+    CallToolResult { result: ResultInfo {}, content: [Content.Text { text: move text }] }
+}
+
+/// Builds a tool execution error visible to the model.
+pub fn CallToolResult.error(move text: str) -> CallToolResult {
+    CallToolResult { result: ResultInfo {}, content: [Content.Text { text: move text }], is_error: true }
+}
+
+/// A tool discovery page with an optional opaque continuation cursor.
+@derive(std.Json)
+pub struct ListToolsResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    @std.Json(flatten)
+    pub cache: CacheInfo,
+    pub tools: Vec<Tool>,
+    @std.Json(rename: "nextCursor", omit_empty)
+    pub next_cursor: Option<str> = .None,
+}
+
+/// Readable resource metadata.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Resource {
+    pub uri: str,
+    pub name: str,
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub icons: Option<Vec<Icon>> = .None,
+    @std.Json(omit_empty)
+    pub size: Option<JsonNumber> = .None,
+    @std.Json(omit_empty)
+    pub description: str = "",
+    @std.Json(omit_empty)
+    pub mime_type: str = "",
+    @std.Json(omit_empty)
+    pub annotations: Option<Annotations> = .None,
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+pub struct ListResourcesResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    @std.Json(flatten)
+    pub cache: CacheInfo,
+    pub resources: Vec<Resource>,
+    @std.Json(rename: "nextCursor", omit_empty)
+    pub next_cursor: Option<str> = .None,
+}
+
+/// URI template metadata. Applications resolve concrete reads using the discovered templates.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResourceTemplate {
+    pub uri_template: str,
+    pub name: str,
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub icons: Option<Vec<Icon>> = .None,
+    @std.Json(omit_empty)
+    pub description: str = "",
+    @std.Json(omit_empty)
+    pub mime_type: str = "",
+    @std.Json(omit_empty)
+    pub annotations: Option<Annotations> = .None,
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ListResourceTemplatesResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    @std.Json(flatten)
+    pub cache: CacheInfo,
+    pub resource_templates: Vec<ResourceTemplate> = [],
+    @std.Json(omit_empty)
+    pub next_cursor: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ReadResourceParams {
+    pub uri: str,
+}
+
+@derive(std.Json)
+pub struct ReadResourceResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    @std.Json(flatten)
+    pub cache: CacheInfo,
+    pub contents: Vec<ResourceContents>,
+}
+
+/// An argument accepted by a prompt.
+@derive(std.Json)
+pub struct PromptArgument {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub description: str = "",
+    pub required: bool = false,
+}
+
+/// Prompt discovery metadata.
+@derive(std.Json)
+pub struct Prompt {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub icons: Option<Vec<Icon>> = .None,
+    @std.Json(omit_empty)
+    pub description: str = "",
+    @std.Json(omit_empty)
+    pub arguments: Vec<PromptArgument> = [],
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+pub struct ListPromptsResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    @std.Json(flatten)
+    pub cache: CacheInfo,
+    pub prompts: Vec<Prompt>,
+    @std.Json(rename: "nextCursor", omit_empty)
+    pub next_cursor: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct GetPromptParams {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub arguments: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "lowercase")
+pub enum Role {
+    User,
+    Assistant,
+}
+
+@derive(std.Json)
+pub struct PromptMessage {
+    pub role: Role,
+    pub content: Content,
+}
+
+@derive(std.Json)
+pub struct GetPromptResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    @std.Json(omit_empty)
+    pub description: str = "",
+    pub messages: Vec<PromptMessage>,
+}
+
+/// Creates an empty JSON object without parsing text.
+pub fn empty_object() -> std.json.Value {
+    std.json.object().finish()
+}
+
+pub fn object_schema() -> std.json.Value {
+    let schema = std.json.object()
+    schema.push("type", .Str("object"))
+    schema.finish()
+}
+
+/// Reads a required string argument, returning a protocol parameter error on mismatch.
+pub fn string_argument(arguments: std.json.Value, name: str) -> str fails { jsonrpc.RpcError } {
+    if arguments.get_view(name) is .Some(value) {
+        if value.as_str() is .Some(text) { return text }
+    }
+    fail jsonrpc.RpcError.invalid_params("Expected string argument: $name")
+}
+
+/// A multi-round-trip response. Input requests are exposed as data, never automatically executed.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct InputRequiredResult {
+    pub result_type: ResultType,
+    @std.Json(omit_empty)
+    pub input_requests: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub request_state: Option<str> = .None,
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<ResultMeta> = .None,
+}
+
+/// Forces clients to distinguish a final result from a request for further input.
+pub enum Received<T> {
+    Complete { value: T },
+    InputRequired { value: InputRequiredResult },
+    /// Creation handle: status-specific details may be absent until tasks/get.
+    Task { value: tasks.Task },
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct ListCapability {
+    pub list_changed: bool = false,
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct ResourceCapability {
+    pub list_changed: bool = false,
+    pub subscribe: bool = false,
+}
+
+/// A completed operation or a stateless multi-round-trip continuation.
+pub enum OperationResult {
+    Tool { value: CallToolResult },
+    Resource { value: ReadResourceResult },
+    Prompt { value: GetPromptResult },
+    InputRequired { value: InputRequiredResult },
+    Completion { value: CompleteResult },
+    Extension { value: std.json.Value },
+    /// Creation handle, validated separately from a detailed tasks/get response.
+    Task { value: tasks.Task },
+    Stream { first_notification: str },
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Completion {
+    pub values: Vec<str>,
+    @std.Json(omit_empty)
+    pub total: Option<JsonNumber> = .None,
+    @std.Json(omit_empty)
+    pub has_more: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct CompleteResult {
+    @std.Json(flatten)
+    pub result: ResultInfo,
+    pub completion: Completion,
+}
+
+@derive(std.Json)
+@std.Json(tag: "type")
+pub enum CompletionReference {
+    @std.Json(rename: "ref/prompt")
+    Prompt { name: str },
+    @std.Json(rename: "ref/resource")
+    Resource { uri: str },
+}
+
+@derive(std.Json)
+pub struct CompletionArgument {
+    pub name: str,
+    pub value: str,
+}
+
+/// Previously resolved string bindings. The typed vector preserves order and
+/// avoids unseeded hashing; its JSON codec emits an object, not an array.
+pub struct CompletionContext {
+    pub arguments: Option<Vec<CompletionArgument>> = .None,
+}
+
+pub struct CompleteParams {
+    @std.Json(rename: "ref")
+    pub reference: CompletionReference,
+    pub argument: CompletionArgument,
+    @std.Json(omit_empty)
+    pub context: Option<CompletionContext> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NotificationFilter {
+    @std.Json(omit_empty)
+    pub tools_list_changed: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub prompts_list_changed: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub resources_list_changed: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub resource_subscriptions: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub task_ids: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub events_list_changed: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct ListenParams {
+    pub notifications: NotificationFilter,
+}
+
+/// The application explicitly publishes changes; they are never inferred from connection history.
+pub enum Change {
+    Tools,
+    Prompts,
+    Resources,
+    Resource { uri: str },
+    Events,
+    Task { value: tasks.Task },
+}

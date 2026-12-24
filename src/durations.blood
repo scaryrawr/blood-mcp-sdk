@@ -1,0 +1,113 @@
+namespace mcp
+
+/// Field profile for extension codecs sharing the exact integer-duration adapter.
+/// Real-valued fields use the Milliseconds scalar's JSON codec directly.
+pub struct DurationField {
+    pub name: str,
+    pub maximum: u64 = std.u64.MAX,
+    pub nullable: bool = false,
+    pub required: bool = false,
+}
+
+/// Decode an exact nonnegative JSON integer, not just an unsigned decimal token.
+/// Work is linear in token length, independent of exponent magnitude; no f64,
+/// powers-of-ten allocation, truncation or clock arithmetic is involved.
+pub fn duration_integer(value: std.json.Value, maximum: u64) -> u64 fails { jsonrpc.RpcError } {
+    let .Number(raw) = value else { fail jsonrpc.RpcError.invalid_params("Duration must be a nonnegative integer") }
+    // Number.text is publicly constructible: validate its token even for local
+    // generic backends, rather than assuming it came from the JSON parser.
+    let parsed = std.json.Value.parse(raw.text) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Malformed duration number"),
+    }
+    let .Number(number) = parsed else { fail jsonrpc.RpcError.invalid_params("Duration must be numeric") }
+    let negative = number.text.starts_with("-")
+    let unsigned = if negative { number.text[1..].clone() } else { number.text.clone() }
+    let parts = unsigned.replace("E", "e").split("e")
+    let mantissa = parts[0].split(".")
+    let digits = mantissa[0].clone()
+    let fractional: i64 = 0
+    if mantissa.len() > 1 {
+        digits.push(mantissa[1])
+        fractional = mantissa[1].len().to_i64()
+    }
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
+    if start == digits.len() { return 0 }
+    if negative { fail jsonrpc.RpcError.invalid_params("Duration must be nonnegative") }
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    let required = fractional - (digits.len() - end).to_i64()
+    let exponent: i64 = 0
+    if parts.len() > 1 {
+        let spelling = if parts[1].starts_with("+") { parts[1][1..].clone() } else { parts[1].clone() }
+        exponent = std.num.parse_i64(spelling) catch {
+            std.Malformed | std.Overflow => fail jsonrpc.RpcError.invalid_params("Duration exponent is out of range"),
+        }
+    }
+    // Every u64 has at most twenty decimal digits. Compare before subtracting
+    // potentially extreme exponents, so i64 minimum/maximum cannot overflow.
+    if exponent < required || exponent > required + 20 || end - start > 20 {
+        fail jsonrpc.RpcError.invalid_params("Duration is fractional or out of range")
+    }
+    let result: u64 = 0
+    for i in start..end {
+        let digit = (digits.byte(i) - '0').to_u64()
+        if result > maximum / 10 || (result == maximum / 10 && digit > maximum % 10) {
+            fail jsonrpc.RpcError.invalid_params("Duration exceeds supported range")
+        }
+        result = result * 10 + digit
+    }
+    for _i in 0..(exponent - required).to_u64() {
+        if result > maximum / 10 { fail jsonrpc.RpcError.invalid_params("Duration exceeds supported range") }
+        result *= 10
+    }
+    result
+}
+
+priv fn normalize_duration_fields(value: std.json.Value, fields: Vec<DurationField>) -> std.json.Value fails { jsonrpc.RpcError } {
+    result_object(value, "Duration record")?
+    for field in fields {
+        if field.required && value.get_view(field.name).is_none() { fail jsonrpc.RpcError.invalid_params("Missing duration ${field.name}") }
+    }
+    let normalized = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let replacement = values[i].clone()
+            for field in fields {
+                if keys[i] == field.name && !(field.nullable && values[i].is_null()) {
+                    replacement = std.json.Value.from_u64(duration_integer(values[i], field.maximum)?)
+                }
+            }
+            normalized.push(keys[i], replacement)
+        }
+    }
+    normalized.finish()
+}
+
+/// JSON adapter for typed records; untouched fields retain normal DTO decoding.
+pub fn read_duration_record<T: std.Json>(bytes: [u8], mut at: u64, depth: u64, fields: Vec<DurationField>) -> T from {} fails { std.json.Bad } {
+    let start = at
+    // Preserve the enclosing depth budget before re-decoding normalized fields.
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let value = std.json.Value.parse(raw)?
+    let normalized = normalize_duration_fields(value, fields) catch {
+        jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other },
+    }
+    std.json.decode<T>(normalized.encode())?
+}
+
+priv fn validate_result_durations(method: str, value: std.json.Value) fails { jsonrpc.RpcError } {
+    if method == "server/discover" || method == "tools/list" || method == "resources/list" || method == "resources/templates/list" || method == "resources/read" || method == "prompts/list" || method == "skills/list" || method == "skills/get" || method == "resources/directory/read" {
+        if value.get_view("ttlMs") is .Some(ttl) { let _ = Milliseconds.decode(ttl.to_owned())? }
+    }
+    if method == "events/poll" {
+        if value.get_view("nextPollMs") is .Some(interval) { let _ = Milliseconds.decode(interval.to_owned())? }
+    }
+}
+
+priv fn validate_event_duration_params(params: std.json.Value) fails { jsonrpc.RpcError } {
+    if params.get_view("maxAgeMs") is .Some(value) { let _ = duration_integer(value.to_owned(), std.u64.MAX)? }
+    if params.get_view("heartbeatMs") is .Some(value) {
+        if !Milliseconds.decode(value.to_owned())?.at_least(1) { fail jsonrpc.RpcError.invalid_params("Heartbeat interval must be at least one millisecond") }
+    }
+}

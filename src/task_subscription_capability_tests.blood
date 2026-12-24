@@ -1,0 +1,198 @@
+namespace mcp
+
+@derive(Copy)
+priv struct TaskDeliveryHandler {}
+
+impl Handler for TaskDeliveryHandler {
+    fn list_tools(_h: Self) -> Vec<Tool> { [] }
+    fn call_tool(mut _h: Self, _name: str, _args: std.json.Value) -> CallToolResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_resources(_h: Self) -> Vec<Resource> { [] }
+    fn read_resource(mut _h: Self, _uri: str) -> ReadResourceResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_prompts(_h: Self) -> Vec<Prompt> { [] }
+    fn get_prompt(mut _h: Self, _name: str, _args: std.json.Value) -> GetPromptResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    // Test-only backend: all task IDs in these fixtures belong to this caller.
+    fn authorize_subscription(_h: Self, filter: NotificationFilter) -> NotificationFilter fails { jsonrpc.RpcError } { filter.clone() }
+}
+
+priv fn task_delivery_server() -> Server<TaskDeliveryHandler> fails { jsonrpc.RpcError } {
+    let server = Server.new(Implementation { name: "task-delivery", version: "1" },
+        Features { tools: true, resources: true, subscriptions: true }, TaskDeliveryHandler {})
+    server.enable_extension(tasks.ID, empty_object())?
+    server
+}
+
+priv fn task_delivery_settings(mode: str) -> std.json.Value {
+    let settings = std.json.object()
+    settings.push(mode, empty_object())
+    settings.finish()
+}
+
+priv fn task_delivery_capabilities(settings: Option<std.json.Value>) -> std.json.Value {
+    let capabilities = std.json.object()
+    let extensions = std.json.object()
+    extensions.push(tasks.ID, empty_object())
+    capabilities.push("extensions", extensions.finish())
+    if settings is .Some(value) { capabilities.push("elicitation", value) }
+    capabilities.finish()
+}
+
+priv fn task_delivery_listen(mut server: Server<TaskDeliveryHandler>, id: jsonrpc.Id, filter: NotificationFilter,
+    settings: Option<std.json.Value>,
+) needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let params = std.json.object()
+    params.push("notifications", to_value(filter)?)
+    params.push("_meta", to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: task_delivery_capabilities(settings) })?)
+    let request = jsonrpc.encode_request(jsonrpc.Request.with_params(id.clone(), "subscriptions/listen", params.finish())?)?
+    let .Some(raw) = server.handle_str(request) else { fail jsonrpc.RpcError.internal_error("Missing subscription acknowledgment") }
+    let .Notification(note) = jsonrpc.parse_message(raw)? else { fail jsonrpc.RpcError.internal_error("Expected a subscription acknowledgment") }
+    assert note.method == "notifications/subscriptions/acknowledged"
+}
+
+priv fn task_delivery_id(raw: str) -> jsonrpc.Id fails { jsonrpc.Error, jsonrpc.RpcError } {
+    match jsonrpc.parse_message(raw)? {
+        .Response(response) => response.id.clone(),
+        .Notification(note) => note.decode_params<Changed>()?.meta.subscription_id.clone(),
+        _ => fail jsonrpc.RpcError.internal_error("Server must not send requests"),
+    }
+}
+
+priv fn assert_scoped_task_delivery(task: tasks.Task, unsupported: std.json.Value, supported: std.json.Value, mode: str)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error, jsonrpc.RpcError, std.json.Bad, NotFound } {
+    let server = task_delivery_server()?
+    let rejected_id = jsonrpc.Id.str("incompatible")
+    task_delivery_listen(mut server, rejected_id, NotificationFilter { task_ids: .Some([task.task_id.clone()]) }, .Some(unsupported.clone()))?
+    task_delivery_listen(mut server, jsonrpc.Id.int(2), NotificationFilter { task_ids: .Some([task.task_id.clone()]) }, .Some(supported.clone()))?
+    task_delivery_listen(mut server, jsonrpc.Id.int(3), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
+    task_delivery_listen(mut server, jsonrpc.Id.int(4), NotificationFilter { task_ids: .Some(["unrelated-task"]) }, .None)?
+    assert server.subscription_count() == 4
+    let messages = server.publish(Change.Task(task.clone()))?
+    assert messages.len() == 2
+    let errors: u64 = 0
+    let updates: u64 = 0
+    for raw in messages {
+        match jsonrpc.parse_message(raw)? {
+            .Response(response) => {
+                errors += 1
+                assert response.id == rejected_id
+                let .Some(error) = response.error() else { fail jsonrpc.RpcError.internal_error("Expected a capability error") }
+                assert error.code == -32021
+                let .Some(data) = error.decode_data<MissingCapabilities>()? else { fail jsonrpc.RpcError.internal_error("Missing required capabilities") }
+                assert data.required_capabilities.get("elicitation")?.get(mode)?.is_object()
+                assert !raw.contains(task.task_id)
+                assert !raw.contains("inputRequests")
+            },
+            .Notification(note) => {
+                updates += 1
+                assert note.method == "notifications/tasks"
+                assert note.decode_params<Changed>()?.meta.subscription_id == jsonrpc.Id.int(2)
+                let delivered = note.decode_params<tasks.Task>()?
+                assert delivered.input_requests == task.input_requests
+            },
+            _ => fail jsonrpc.RpcError.internal_error("Unexpected server request"),
+        }
+    }
+    assert errors == 1
+    assert updates == 1
+    assert server.subscription_count() == 3
+    let again = server.publish(Change.Task(task.clone()))?
+    assert again.len() == 1
+    assert task_delivery_id(again[0])? == jsonrpc.Id.int(2)
+    let tools = server.publish(.Tools)?
+    assert tools.len() == 1
+    assert task_delivery_id(tools[0])? == jsonrpc.Id.int(3)
+    let unrelated = task.clone()
+    unrelated.task_id = "unrelated-task"
+    unrelated.status = .Working
+    unrelated.input_requests = .None
+    let other = server.publish(Change.Task(unrelated))?
+    assert other.len() == 1
+    assert task_delivery_id(other[0])? == jsonrpc.Id.int(4)
+}
+
+test "task form notifications reject URL only subscribers without affecting compatible or unrelated streams" {
+    provide { schema.Native } {
+        assert_scoped_task_delivery(input_required_task(elicitation_form_input(true)), task_delivery_settings("url"), task_delivery_settings("form"), "form")?
+        assert_scoped_task_delivery(input_required_task(elicitation_form_input(false)), task_delivery_settings("url"), task_delivery_settings("form"), "form")?
+    }
+}
+
+test "task URL notifications reject form only subscribers without affecting compatible or unrelated streams" {
+    provide { schema.Native } {
+        assert_scoped_task_delivery(input_required_task(elicitation_url_input()), task_delivery_settings("form"), task_delivery_settings("url"), "url")?
+    }
+}
+
+test "task subscription delivery preserves empty legacy form support and rejects malformed mode settings" {
+    provide { schema.Native } {
+        assert_scoped_task_delivery(input_required_task(elicitation_form_input(false)), task_delivery_settings("url"), empty_object(), "form")?
+        assert_scoped_task_delivery(input_required_task(elicitation_url_input()), empty_object(), task_delivery_settings("url"), "url")?
+        let malformed = std.json.object()
+        malformed.push("form", .Null)
+        let server = task_delivery_server()?
+        let params = to_value(ListenParams { notifications: NotificationFilter { task_ids: .Some(["private"]) } })?
+        let request = declaration_request(jsonrpc.Id.int(5), "subscriptions/listen", task_delivery_capabilities(.Some(malformed.finish())), params)?
+        let error = jsonrpc.parse_response(server.handle_str(request) ?? "")?.error()
+        assert error is .Some(value) && value.code == -32602
+        assert server.subscription_count() == 0
+    }
+}
+
+test "malformed task input publication does not partially close subscriptions" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let task = input_required_task(elicitation_form_input(true))
+        task_delivery_listen(mut server, jsonrpc.Id.int(1), NotificationFilter { task_ids: .Some([task.task_id.clone()]) }, .Some(task_delivery_settings("url")))?
+        task_delivery_listen(mut server, jsonrpc.Id.int(2), NotificationFilter { task_ids: .Some([task.task_id.clone()]) }, .Some(task_delivery_settings("form")))?
+        let requests = std.json.object()
+        let first = task.input_requests.clone().unwrap_or(empty_object())
+        requests.push("supported-form", first.get("one")?)
+        requests.push("invalid-method", std.json.Value.parse(r#"{"method":"not-an-input-method"}"#)?)
+        task.input_requests = .Some(requests.finish())
+        let result = try server.publish(Change.Task(task.clone()))
+        assert result is .Err(error) && error.code == -32602
+        assert server.subscription_count() == 2
+        task.status = .Working
+        task.input_requests = .None
+        assert server.publish(Change.Task(task))?.len() == 2
+    }
+}
+
+test "task notification capability errors close only the matching client pending subscription" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = test_client()
+        let (discovery, request) = c.discover()?
+        let raw = server.handle_str(request) ?? ""
+        c.receive<DiscoverResult>(raw, discovery)?
+        c.enable_extension(tasks.ID)?
+        let task = input_required_task(elicitation_form_input(true))
+        c.set_capability("elicitation", task_delivery_settings("url"))?
+        let (unsupported, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some([task.task_id.clone()]) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        c.set_capability("elicitation", task_delivery_settings("form"))?
+        let (supported, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some([task.task_id.clone()]) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        // A later declaration must not retroactively grant the first stream form support.
+        let both = std.json.object()
+        both.push("form", empty_object())
+        both.push("url", empty_object())
+        c.set_capability("elicitation", both.finish())?
+        assert c.pending_count() == 2
+        let messages = server.publish(Change.Task(task))?
+        for raw in messages {
+            if task_delivery_id(raw)? == unsupported {
+                let result = try c.receive<Empty>(raw, unsupported)
+                assert result is .Err(error) && error.kind == .RemoteError && error.code == -32021
+            } else {
+                assert task_delivery_id(raw)? == supported
+                assert c.receive_notification(raw)?.is_some()
+            }
+        }
+        assert c.pending_count() == 1
+        assert server.subscription_count() == 1
+        for raw in server.close_subscriptions() {
+            assert c.receive<Empty>(raw, supported)? is .Complete(_)
+        }
+        assert c.pending_count() == 0
+    }
+}

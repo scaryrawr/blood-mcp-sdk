@@ -1,0 +1,192 @@
+namespace mcp
+
+priv struct RunExchangeFailure {
+    priv message: str,
+    priv attempt: u64,
+}
+
+priv fn run_failure_params(token: str) -> std.json.Value {
+    let meta = std.json.object()
+    meta.push("progressToken", .Str(token.clone()))
+    let params = std.json.object()
+    params.push("name", .Str("tool"))
+    params.push("arguments", empty_object())
+    params.push("_meta", meta.finish())
+    params.finish()
+}
+
+priv fn run_failure_progress(token: str) -> str fails { jsonrpc.Error } {
+    jsonrpc.encode_notification(jsonrpc.Notification.with_params("notifications/progress", Progress {
+        progress_token: jsonrpc.Id.str(token.clone()), progress: 1.0,
+    })?)?
+}
+
+test "Client.run exchange failure clears pending RPC and progress route preserving original error" {
+    provide { schema.Native } {
+        let c = test_client()
+        let exchanges: u64 = 0
+        let fulfills: u64 = 0
+        let failed_id: Option<jsonrpc.Id> = .None
+        let preserved = try {
+            c.run<Empty>("tools/call", run_failure_params("failed"), 3,
+                { raw =>
+                    exchanges += 1
+                    let .Request(request) = jsonrpc.parse_message(raw)? else {
+                        fail jsonrpc.Error { kind: .InvalidRequest, message: "Expected a request" }
+                    }
+                    failed_id = .Some(request.id.clone())
+                    fail RunExchangeFailure { message: "transport disconnected", attempt: 7 }
+                },
+                { _method, _params =>
+                    fulfills += 1
+                    empty_object()
+                },
+            )?
+            false
+        } catch {
+            RunExchangeFailure { message, attempt } => message == "transport disconnected" && attempt == 7,
+            _ => ?,
+        }
+        assert preserved
+        assert exchanges == 1
+        assert fulfills == 0
+        assert c.pending_count() == 0
+        assert (try c.receive_notification(run_failure_progress("failed")?)).is_err()
+        let .Some(id) = failed_id else {
+            fail jsonrpc.Error { kind: .InvalidRequest, message: "Exchange did not receive a request" }
+        }
+        assert c.cancel(id, "already abandoned")?.is_none()
+        let late = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), Empty {}))?
+        assert (try c.receive<Empty>(late, id)).is_err()
+        // The same progress token can be registered again only if its old route was removed.
+        let (next_id, _next) = c.request("tools/call", run_failure_params("failed"))?
+        let response = jsonrpc.encode_response(jsonrpc.Response.ok(next_id.clone(), CallToolResult.text("ok")))?
+        assert c.receive<Empty>(response, next_id)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "Client.run remains reusable after more transport failures than the pending limit" {
+    provide { schema.Native } {
+        let c = test_client()
+        let exchanges: u64 = 0
+        for attempt in 0..256 {
+            let preserved = try {
+                c.run<Empty>("tools/call", run_failure_params("reused-token"), 1,
+                    { _raw =>
+                        exchanges += 1
+                        fail RunExchangeFailure { message: "offline", attempt }
+                    },
+                    { _method, _params => empty_object() },
+                )?
+                false
+            } catch {
+                RunExchangeFailure { message, attempt: failed_attempt } => message == "offline" && failed_attempt == attempt,
+                _ => ?,
+            }
+            assert preserved
+            assert c.pending_count() == 0
+        }
+        assert exchanges == 256
+        let complete = c.run<Empty>("tools/call", run_failure_params("reused-token"), 1,
+            { raw =>
+                let .Request(request) = jsonrpc.parse_message(raw)? else {
+                    fail jsonrpc.Error { kind: .InvalidRequest, message: "Expected a request" }
+                }
+                jsonrpc.encode_response(jsonrpc.Response.ok(request.id.clone(), CallToolResult.text("ok")))?
+            },
+            { _method, _params => empty_object() },
+        )?
+        assert complete is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "Client.run cleans the current MRTR retry id when its second exchange fails" {
+    provide { schema.Native } {
+        let c = test_client()
+        c.set_capability("elicitation", empty_object())?
+        let input = retry_input("elicitation/create", retry_form_params()?)
+        let ids: Vec<jsonrpc.Id> = []
+        let fulfills: u64 = 0
+        let preserved = try {
+            c.run<Empty>("tools/call", run_failure_params("mrtr-token"), 3,
+                { raw =>
+                    let .Request(request) = jsonrpc.parse_message(raw)? else {
+                        fail jsonrpc.Error { kind: .InvalidRequest, message: "Expected a request" }
+                    }
+                    ids.push(request.id.clone())
+                    if ids.len() == 1 {
+                        jsonrpc.encode_response(jsonrpc.Response.ok(request.id.clone(), input))?
+                    } else { fail RunExchangeFailure { message: "retry transport failure", attempt: 2 } }
+                },
+                { _method, _params =>
+                    fulfills += 1
+                    let response = std.json.object()
+                    response.push("action", .Str("accept"))
+                    let content = std.json.object()
+                    content.push("approved", .Bool(true))
+                    response.push("content", content.finish())
+                    response.finish()
+                },
+            )?
+            false
+        } catch {
+            RunExchangeFailure { message, attempt } => message == "retry transport failure" && attempt == 2,
+            _ => ?,
+        }
+        assert preserved
+        assert ids.len() == 2
+        assert ids[0] != ids[1]
+        assert fulfills == 1
+        assert c.pending_count() == 0
+        assert (try c.receive_notification(run_failure_progress("mrtr-token")?)).is_err()
+        let late = jsonrpc.encode_response(jsonrpc.Response.ok(ids[1].clone(), Empty {}))?
+        assert (try c.receive<Empty>(late, ids[1])).is_err()
+        let (next, _request) = c.request("tools/call", run_failure_params("mrtr-token"))?
+        assert c.pending_count() == 1
+        c.cancel(next, "test complete")?
+        assert c.pending_count() == 0
+    }
+}
+
+test "Client.run exchange cleanup does not clear unrelated pending RPCs or notification routes" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (other, _request) = c.request("tools/list", run_failure_params("other-token"))?
+        let preserved = try {
+            c.run<Empty>("tools/call", run_failure_params("own-token"), 1,
+                { _raw => fail RunExchangeFailure { message: "own request failed", attempt: 1 } },
+                { _method, _params => empty_object() },
+            )?
+            false
+        } catch {
+            RunExchangeFailure { message, .. } => message == "own request failed",
+            _ => ?,
+        }
+        assert preserved
+        assert c.pending_count() == 1
+        assert c.receive_notification(run_failure_progress("other-token")?)?.is_some()
+        assert (try c.receive_notification(run_failure_progress("own-token")?)).is_err()
+        let response = jsonrpc.encode_response(jsonrpc.Response.ok(other.clone(), envelope_tools()?))?
+        assert c.receive<Empty>(response, other)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "Client.run also abandons owned requests when exchange returns malformed or uncorrelated data" {
+    provide { schema.Native } {
+        let c = test_client()
+        for raw in ["{", r#"{"jsonrpc":"2.0","id":99999,"result":{"resultType":"complete"}}"#] {
+            assert (try c.run<Empty>("tools/call", run_failure_params("decode-token"), 1,
+                { _request => raw.clone() },
+                { _method, _params => empty_object() },
+            )).is_err()
+            assert c.pending_count() == 0
+            assert (try c.receive_notification(run_failure_progress("decode-token")?)).is_err()
+        }
+        let (id, _request) = c.request("tools/call", run_failure_params("decode-token"))?
+        c.cancel(id, "test complete")?
+        assert c.pending_count() == 0
+    }
+}

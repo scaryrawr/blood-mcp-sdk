@@ -1,0 +1,134 @@
+namespace mcp
+
+// Check ambiguity throughout the selected payload, not just fields a DTO keeps.
+// Work is bounded by the JSON depth profile and a fixed node budget. Large text
+// and binary strings remain governed by the configured transport payload limit.
+priv fn core_payload_tree(value: std.json.Value, depth: u64, mut remaining: u64) fails { jsonrpc.RpcError } {
+    if depth > 64 || remaining == 0 { fail jsonrpc.RpcError.invalid_params("Core result payload exceeds validation limits") }
+    remaining -= 1
+    if value is .Object { values, .. } {
+        result_object(value, "Core payload")?
+        for i in 0..values.len() { core_payload_tree(values[i], depth + 1, mut remaining)? }
+    } else if value is .List(items) {
+        for i in 0..items.len() { core_payload_tree(items[i], depth + 1, mut remaining)? }
+    }
+}
+
+priv fn core_payload_metadata(value: std.json.Value) fails { jsonrpc.RpcError } {
+    if value.get_view("_meta") is .Some(meta) {
+        result_object(meta.to_owned(), "Payload metadata")?
+        if meta is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                if !valid_result_meta_key(keys[i]) { fail jsonrpc.RpcError.invalid_params("Invalid payload metadata key") }
+            }
+        }
+    }
+}
+
+priv fn checked_listed_tool(value: std.json.Value) needs { schema.Native } fails { jsonrpc.RpcError } {
+    core_payload_metadata(value)?
+    if value.get_view("annotations") is .Some(annotations) { validate_annotation_object(annotations.to_owned(), true)? }
+    for name in ["inputSchema", "outputSchema"] {
+        if value.get_view(name) is .Some(field) {
+            schema.check(field.to_owned()) catch { schema.Error { message } => fail jsonrpc.RpcError.invalid_params(message) }
+        }
+    }
+}
+
+priv fn validate_listed_tool(value: std.json.Value) needs { schema.Native } fails { jsonrpc.RpcError } {
+    let remaining: u64 = 32_768
+    core_payload_tree(value, 0, mut remaining)?
+    core_payload_shape("Tool", value)?
+    checked_listed_tool(value)?
+}
+
+priv fn checked_payload_annotations(value: std.json.Value) fails { jsonrpc.RpcError } {
+    if value.get_view("annotations") is .Some(annotations) {
+        validate_annotation_object(annotations.to_owned(), false)?
+    }
+}
+
+priv fn checked_listed_descriptor(name: str, value: std.json.Value) fails { jsonrpc.RpcError } {
+    core_payload_metadata(value)?
+    if name == "Resource" || name == "ResourceTemplate" { checked_payload_annotations(value)? }
+}
+
+priv fn validate_listed_descriptor(name: str, value: std.json.Value) needs { schema.Native } fails { jsonrpc.RpcError } {
+    let remaining: u64 = 32_768
+    core_payload_tree(value, 0, mut remaining)?
+    core_payload_shape(name, value)?
+    checked_listed_descriptor(name, value)?
+}
+
+priv fn checked_result_content(content: std.json.Value) fails { jsonrpc.RpcError } {
+    core_payload_metadata(content)?
+    checked_payload_annotations(content)?
+    let kind = string_argument(content, "type")?
+    if kind == "resource" {
+        let resource = content.get("resource") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing embedded resource") }
+        let _ = decode_resource_content(resource)?
+        core_payload_metadata(resource)?
+    }
+    if kind == "image" || kind == "audio" {
+        let data = string_argument(content, "data")?
+        let _ = std.enc.base64_decode_vec(data, .Standard) catch { std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("Media content must be strict standard base64") }
+    }
+}
+
+priv fn validate_core_payload(method: str, value: std.json.Value) needs { schema.Native } fails { jsonrpc.RpcError } {
+    if method == "resources/read" {
+        // Keep configured large resource replies independent of the native
+        // schema engine's smaller instance-byte cap. These pure checks enforce
+        // the pinned ReadResourceResult structure and existing strict byte codec.
+        let remaining: u64 = 32_768
+        core_payload_tree(value, 0, mut remaining)?
+        validate_read_resource(value)?
+        return
+    }
+    let name = match method {
+        "tools/list" => "ListToolsResult",
+        "tools/call" => "CallToolResult",
+        "resources/list" => "ListResourcesResult",
+        "resources/directory/read" => "ListResourcesResult",
+        "resources/templates/list" => "ListResourceTemplatesResult",
+        "prompts/list" => "ListPromptsResult",
+        "prompts/get" => "GetPromptResult",
+        "completion/complete" => "CompleteResult",
+        _ => return,
+    }
+    let remaining: u64 = 32_768
+    core_payload_tree(value, 0, mut remaining)?
+    core_payload_shape(name, value)?
+    if method == "tools/list" {
+        let .Some(tools) = value.get_view("tools") else { fail jsonrpc.RpcError.invalid_params("Missing tools") }
+        if tools is .List(items) { for i in 0..items.len() { checked_listed_tool(items[i])? } }
+    }
+    let descriptors: Option<(str, str)> = match method {
+        "resources/list" => .Some(("resources", "Resource")),
+        "resources/directory/read" => .Some(("resources", "Resource")),
+        "resources/templates/list" => .Some(("resourceTemplates", "ResourceTemplate")),
+        "prompts/list" => .Some(("prompts", "Prompt")),
+        _ => .None,
+    }
+    if descriptors is .Some(binding) {
+        let (field, kind) = binding
+        let .Some(list) = value.get_view(field) else { fail jsonrpc.RpcError.invalid_params("Missing $field") }
+        if list is .List(items) { for i in 0..items.len() { checked_listed_descriptor(kind, items[i])? } }
+    }
+    if method == "prompts/get" {
+        let .Some(messages) = value.get_view("messages") else { fail jsonrpc.RpcError.invalid_params("Missing messages") }
+        if messages is .List(items) {
+            for i in 0..items.len() {
+                let content = items[i].get("content") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing prompt content") }
+                checked_result_content(content)?
+            }
+        }
+    }
+    if method == "tools/call" {
+        let .Some(contents) = value.get_view("content") else { fail jsonrpc.RpcError.invalid_params("Missing tool content") }
+        if contents is .List(items) { for i in 0..items.len() { checked_result_content(items[i])? } }
+        // structuredContent is any JSON value, not another content block or an
+        // object-only DTO. The whole-payload duplicate/depth/node checks above
+        // apply to it without interpreting arbitrary application-owned keys.
+    }
+}

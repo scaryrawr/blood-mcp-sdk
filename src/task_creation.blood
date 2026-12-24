@@ -1,0 +1,37 @@
+namespace mcp.tasks
+
+/// A creation handle contains the base task fields only. Missing result/error/input
+/// details are legal in every status; supplied details still must be well-formed.
+/// Do not use this validator for tasks/get, snapshots, or status notifications.
+pub fn validate_creation(task: Task) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    validate_base(task)?
+    if task.result is .Some(result) {
+        if !result.is_object() { fail jsonrpc.RpcError.invalid_params("Supplied task result must be an object") }
+    }
+    if task.error is .Some(error) && error.data is .Some(raw) {
+        std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid task error data"),
+        }
+    }
+    if task.input_requests is .Some(requests) {
+        // Preserve the existing empty-map compatibility for non-input-required
+        // statuses; an included input-required map must still be nonempty.
+        if task.status == .InputRequired || !requests.is_object() || requests.len() > 0 {
+            mcp.inputs.validate_requests(requests)?
+        }
+    }
+}
+
+/// Decodes CreateTaskResult's task fields without demanding a DetailedTask. The
+/// client/server envelope dispatcher separately checks resultType and eligibility.
+pub fn decode_creation(value: std.json.Value) -> Task needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    // Omitted optional details are different from explicitly malformed/null ones.
+    for name in ["result", "error"] {
+        if value.get_view(name) is .Some(field) {
+            if !field.is_object() { fail jsonrpc.RpcError.invalid_params("Supplied task $name must be an object") }
+        }
+    }
+    let task = decode_task_fields(value)?
+    validate_creation(task)?
+    task
+}

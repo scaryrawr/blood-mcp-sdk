@@ -1,0 +1,64 @@
+namespace mcp.events
+
+/// Constructor defaults are convenient for code, not proof that persisted state
+/// or a descriptor's required wire delivery field survived intact.
+priv fn validate_snapshot_fields(snapshot: str) fails { jsonrpc.RpcError } {
+    let document = std.json.Doc.parse(snapshot) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid event journal") }
+    let root = document.root()
+    if !root.is_object() { fail jsonrpc.RpcError.invalid_params("Invalid event journal object") }
+    for name in ["types", "entries", "next_sequence", "capacity"] {
+        if root.get(name).is_none() { fail jsonrpc.RpcError.invalid_params("Event journal must contain $name") }
+    }
+    let .Some(types) = root.get("types") else { fail jsonrpc.RpcError.invalid_params("Missing event types") }
+    if !types.is_array() { fail jsonrpc.RpcError.invalid_params("Event journal types must be an array") }
+    let elements = types.elems()
+    loop {
+        let .Some(descriptor) = elements.next(types) else { break }
+        if !descriptor.is_object() || descriptor.get("delivery").is_none() {
+            fail jsonrpc.RpcError.invalid_params("Event descriptor must contain delivery")
+        }
+        if descriptor.get("title") is .Some(title) && !title.is_str() { fail jsonrpc.RpcError.invalid_params("Event descriptor title must be a string") }
+        if descriptor.get("_meta") is .Some(meta) { mcp.validate_metadata_object(meta.to_value())? }
+    }
+}
+
+priv fn validate_snapshot(journal: Journal) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if journal.capacity == 0 || journal.capacity > 100_000 || journal.entries.len() > journal.capacity || journal.types.len() > 1024 || journal.next_sequence == 0 {
+        fail jsonrpc.RpcError.invalid_params("Invalid event journal limits")
+    }
+    let count = journal.entries.len()
+    if count == 0 {
+        if journal.next_sequence != 1 { fail jsonrpc.RpcError.invalid_params("Empty event journal has inconsistent next_sequence") }
+    } else {
+        // A retained journal is a contiguous positive suffix ending at next - 1.
+        // Subtract only after checking the bound; never increment an untrusted
+        // sequence or next_sequence, including at the exhausted u64 boundary.
+        if journal.next_sequence <= count { fail jsonrpc.RpcError.invalid_params("Invalid event journal sequence range") }
+        let first = journal.next_sequence - count
+        for i in 0..count {
+            if journal.entries[i].sequence != first + i { fail jsonrpc.RpcError.invalid_params("Invalid event journal sequence order or next_sequence") }
+        }
+    }
+    let names: Vec<str> = []
+    for descriptor in journal.types { names.push(descriptor.name.clone()) }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { fail jsonrpc.RpcError.invalid_params("Duplicate event descriptor name") }
+    }
+    // Sort only private identity copies: preserve replay order and avoid quadratic
+    // duplicate searches or unseeded hash tables for attacker-controlled IDs.
+    let identities: Vec<str> = []
+    for entry in journal.entries {
+        let identity: Vec<str> = [entry.event.name.clone(), entry.event.event_id.clone()]
+        identities.push(std.json.encode(identity))
+    }
+    identities.sort()
+    for i in 1..identities.len() {
+        if identities[i - 1] == identities[i] { fail jsonrpc.RpcError.invalid_params("Duplicate retained event identity") }
+    }
+    for descriptor in journal.types { validate_descriptor(descriptor)? }
+    for entry in journal.entries {
+        let definition = event_type(journal, entry.event.name)?
+        validate_occurrence(definition, entry.event)?
+    }
+}

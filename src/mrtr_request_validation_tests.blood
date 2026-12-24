@@ -1,0 +1,133 @@
+namespace mcp
+
+priv fn mrtr_validation_client() -> Client fails { jsonrpc.Error } {
+    let c = test_client()
+    c.set_capability("roots", empty_object())?
+    c.set_capability("sampling", empty_object())?
+    let elicitation = std.json.object()
+    elicitation.push("form", empty_object())
+    elicitation.push("url", empty_object())
+    c.set_capability("elicitation", elicitation.finish())?
+    c
+}
+
+priv fn mrtr_validation_request(method: str) -> str fails { jsonrpc.Error, std.json.Bad } {
+    let request = task_capability_request(method, .None)?
+    request.replace(r#""extensions":{"io.modelcontextprotocol/tasks":{}}"#,
+        r#""roots":{},"sampling":{},"elicitation":{"form":{},"url":{}}"#)
+}
+
+test "server refuses malformed MRTR requests instead of publishing an input required result" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            let request = mrtr_validation_request(method)?
+            for requests in malformed_pending_requests()? {
+                // Empty maps are legal core MRTR (unlike input-required tasks).
+                if requests.is_object() && requests.len() == 0 { continue }
+                let input = InputRequiredResult { result_type: .InputRequired,
+                    input_requests: .Some(requests.clone()), request_state: .Some("private-continuation") }
+                let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.InputRequired(input.clone())) }
+                    else { fail jsonrpc.RpcError.internal_error("Missing test response") }
+                let response = jsonrpc.parse_response_bytes(raw)?
+                assert response.error() is .Some(error) && error.code == -32603
+                let encoded = raw.to_str()?
+                assert !encoded.contains("private-continuation")
+                assert !encoded.contains(r#""resultType":"input_required""#)
+            }
+        }
+    }
+}
+
+test "client rejects malformed MRTR request shapes at receipt and preserves unrelated pending requests" {
+    provide { schema.Native } {
+        let c = mrtr_validation_client()?
+        let (unrelated, _request) = c.list_tools()?
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            for requests in malformed_pending_requests()? {
+                if requests.is_object() && requests.len() == 0 { continue }
+                let (id, _request) = c.request(method, Empty {})?
+                let input = InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests.clone()) }
+                let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+                let received = try c.receive<Empty>(raw, id)
+                assert received is .Err(error) && error.kind == .InvalidResponse
+                assert c.pending_count() == 1
+                assert (try c.receive<Empty>(raw, id)).is_err()
+            }
+        }
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(unrelated.clone(), envelope_tools()?))?
+        assert c.receive<Empty>(raw, unrelated)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "MRTR retry preflights every request shape before any host callback or retry ID allocation" {
+    provide { schema.Native } {
+        let c = mrtr_validation_client()?
+        let control = mrtr_validation_client()?
+        let requests = std.json.Value.parse(r#"{
+            "valid-first":{"method":"roots/list"},
+            "malformed-later":{"method":"sampling/createMessage","params":{"messages":[{}],"maxTokens":16}}
+        }"#)?
+        let input = InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests), request_state: .Some("opaque") }
+        let calls: u64 = 0
+        let result = try c.retry("tools/call", retry_original(), input) { _method, _params =>
+            calls += 1
+            let response = std.json.object()
+            response.push("roots", .List(std.buf.new<std.json.Value>()))
+            response.finish()
+        }
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert calls == 0
+        assert c.pending_count() == 0
+        let (actual, actual_raw) = c.list_tools()?
+        let (expected, expected_raw) = control.list_tools()?
+        assert actual == expected
+        assert actual_raw == expected_raw
+    }
+}
+
+test "repeated malformed MRTR results do not exhaust client request or notification route limits" {
+    provide { schema.Native } {
+        let c = mrtr_validation_client()?
+        for _i in 0..256 {
+            let (id, _request) = c.request("tools/call", Empty {})?
+            let input = InputRequiredResult { result_type: .InputRequired, input_requests: .Some(.Bool(false)) }
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+        let (id, _request) = c.request("tools/call", Empty {})?
+        let input = InputRequiredResult { result_type: .InputRequired, input_requests: .Some(valid_pending_requests()?) }
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+        assert c.receive<Empty>(raw, id)? is .InputRequired(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "MRTR preserves state only and empty maps while accepting all supported request shapes" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        let c = mrtr_validation_client()?
+        for input in [
+            InputRequiredResult { result_type: .InputRequired, request_state: .Some("opaque-state") },
+            InputRequiredResult { result_type: .InputRequired, input_requests: .Some(empty_object()) },
+            InputRequiredResult { result_type: .InputRequired, input_requests: .Some(valid_pending_requests()?) }
+        ] {
+            let (id, request) = c.request("tools/call", std.json.Value.parse(r#"{"name":"strict","arguments":{"text":"ok"}}"#)?)?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.InputRequired(input.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing test response") }
+            assert c.receive<Empty>(raw, id)? is .InputRequired(received) && received.input_requests == input.input_requests && received.request_state == input.request_state
+            if input.input_requests.is_none() || input.input_requests == .Some(empty_object()) {
+                let calls: u64 = 0
+                let (next, _request) = c.retry("tools/call", retry_original(), input) { _method, _params =>
+                    calls += 1
+                    empty_object()
+                }?
+                assert calls == 0
+                c.cancel(next, "test cleanup")?
+            }
+        }
+    }
+}

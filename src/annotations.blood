@@ -1,0 +1,169 @@
+namespace mcp
+
+/// Advisory audience, exact priority in [0,1], and opaque modification timestamp.
+/// These peer-provided hints never grant authority or imply host approval.
+@derive(Eq)
+pub struct Annotations {
+    pub audience: Option<Vec<Role>> = .None,
+    pub priority: Option<JsonNumber> = .None,
+    pub last_modified: Option<str> = .None,
+    priv extensions: std.json.Value = empty_object(),
+}
+
+/// Untrusted advisory tool hints. Omission is retained, not replaced by defaults.
+@derive(Eq)
+pub struct ToolAnnotations {
+    pub title: Option<str> = .None,
+    pub read_only_hint: Option<bool> = .None,
+    pub destructive_hint: Option<bool> = .None,
+    pub idempotent_hint: Option<bool> = .None,
+    pub open_world_hint: Option<bool> = .None,
+    priv extensions: std.json.Value = empty_object(),
+}
+
+pub fn Annotations.new() -> Annotations { Annotations {} }
+pub fn ToolAnnotations.new() -> ToolAnnotations { ToolAnnotations {} }
+
+priv fn known_annotation_field(name: str, tool: bool) -> bool {
+    if tool { name == "title" || name == "readOnlyHint" || name == "destructiveHint" || name == "idempotentHint" || name == "openWorldHint" }
+    else { name == "audience" || name == "priority" || name == "lastModified" }
+}
+
+priv fn validate_annotation_object(value: std.json.Value, tool: bool) fails { jsonrpc.RpcError } {
+    result_object(value, "Annotations")?
+    let remaining: u64 = 32_768
+    core_payload_tree(value, 0, mut remaining)?
+    let encoded = value.encode()
+    if encoded.len() > 1_048_576 { fail jsonrpc.RpcError.invalid_params("Annotations exceed byte limit") }
+    let _ = std.json.Value.parse(encoded) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid annotation JSON") }
+    if tool {
+        if value.get_view("title") is .Some(title) && !title.is_str() { fail jsonrpc.RpcError.invalid_params("Tool annotation title must be a string") }
+        for field in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            if value.get_view(field) is .Some(hint) && hint.as_bool().is_none() { fail jsonrpc.RpcError.invalid_params("Tool annotation hint must be boolean") }
+        }
+    } else {
+        if value.get_view("audience") is .Some(audience) {
+            let .List(roles) = audience else { fail jsonrpc.RpcError.invalid_params("Annotation audience must be an array") }
+            for i in 0..roles.len() {
+                if roles[i].as_str() != .Some("user") && roles[i].as_str() != .Some("assistant") { fail jsonrpc.RpcError.invalid_params("Invalid annotation audience role") }
+            }
+        }
+        if value.get_view("priority") is .Some(priority) {
+            if !Milliseconds.decode(priority.to_owned())?.at_most(1) { fail jsonrpc.RpcError.invalid_params("Annotation priority exceeds one") }
+        }
+        if value.get_view("lastModified") is .Some(modified) && !modified.is_str() { fail jsonrpc.RpcError.invalid_params("Annotation lastModified must be a string") }
+    }
+}
+
+priv fn append_annotation_extensions(value: std.json.Value, mut fields: std.json.ObjectBuilder) {
+    if value is .Object { keys, values } { for i in 0..keys.len() { fields.push(keys[i], values[i]) } }
+}
+
+priv fn annotations_value(value: Annotations) -> std.json.Value {
+    let fields = std.json.object()
+    if value.audience is .Some(roles) {
+        let items = std.buf.new<std.json.Value>()
+        for role in roles { items.push(.Str(match role { .User => "user", .Assistant => "assistant" })) }
+        fields.push("audience", .List(items))
+    }
+    if value.priority is .Some(priority) { fields.push("priority", .Number(std.json.Number { text: priority.text() })) }
+    if value.last_modified is .Some(modified) { fields.push("lastModified", .Str(modified.clone())) }
+    append_annotation_extensions(value.extensions, mut fields)
+    fields.finish()
+}
+
+priv fn tool_annotations_value(value: ToolAnnotations) -> std.json.Value {
+    let fields = std.json.object()
+    if value.title is .Some(title) { fields.push("title", .Str(title.clone())) }
+    if value.read_only_hint is .Some(hint) { fields.push("readOnlyHint", .Bool(hint)) }
+    if value.destructive_hint is .Some(hint) { fields.push("destructiveHint", .Bool(hint)) }
+    if value.idempotent_hint is .Some(hint) { fields.push("idempotentHint", .Bool(hint)) }
+    if value.open_world_hint is .Some(hint) { fields.push("openWorldHint", .Bool(hint)) }
+    append_annotation_extensions(value.extensions, mut fields)
+    fields.finish()
+}
+
+priv fn annotation_extensions(value: std.json.Value, tool: bool) -> std.json.Value {
+    let fields = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if !known_annotation_field(keys[i], tool) { fields.push(keys[i], values[i]) } }
+    }
+    fields.finish()
+}
+
+priv fn read_annotations(bytes: [u8], mut at: u64, depth: u64) -> Annotations from {} fails { std.json.Bad } {
+    let start = at
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let value = std.json.Value.parse(raw)?
+    validate_annotation_object(value, false) catch { jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other } }
+    let result = Annotations.new()
+    if value.get_view("audience") is .Some(roles) { result.audience = .Some(std.json.decode<Vec<Role>>(roles.encode())?) }
+    if value.get_view("priority") is .Some(priority) { result.priority = .Some(JsonNumber.parse(priority.encode())?) }
+    if value.get_view("lastModified") is .Some(modified) { result.last_modified = modified.as_str() }
+    result.extensions = annotation_extensions(value, false)
+    result
+}
+
+priv fn read_tool_annotations(bytes: [u8], mut at: u64, depth: u64) -> ToolAnnotations from {} fails { std.json.Bad } {
+    let start = at
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let value = std.json.Value.parse(raw)?
+    validate_annotation_object(value, true) catch { jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other } }
+    let result = ToolAnnotations.new()
+    if value.get_view("title") is .Some(field) { result.title = field.as_str() }
+    if value.get_view("readOnlyHint") is .Some(field) { result.read_only_hint = field.as_bool() }
+    if value.get_view("destructiveHint") is .Some(field) { result.destructive_hint = field.as_bool() }
+    if value.get_view("idempotentHint") is .Some(field) { result.idempotent_hint = field.as_bool() }
+    if value.get_view("openWorldHint") is .Some(field) { result.open_world_hint = field.as_bool() }
+    result.extensions = annotation_extensions(value, true)
+    result
+}
+
+impl std.Json for Annotations {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) { std.Json.to_json(annotations_value(value), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_annotations(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_annotations(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "Annotations", found: .Missing } }
+}
+impl std.Json for ToolAnnotations {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) { std.Json.to_json(tool_annotations_value(value), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_tool_annotations(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_tool_annotations(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "ToolAnnotations", found: .Missing } }
+}
+
+pub fn Annotations.decode(value: std.json.Value) -> Annotations fails { jsonrpc.RpcError } {
+    std.json.decode<Annotations>(value.encode()) catch { std.json.Bad { expected, .. } => fail jsonrpc.RpcError.invalid_params(expected) }
+}
+pub fn ToolAnnotations.decode(value: std.json.Value) -> ToolAnnotations fails { jsonrpc.RpcError } {
+    std.json.decode<ToolAnnotations>(value.encode()) catch { std.json.Bad { expected, .. } => fail jsonrpc.RpcError.invalid_params(expected) }
+}
+pub fn Annotations.validate(value: Annotations) fails { jsonrpc.RpcError } { validate_annotation_object(annotations_value(value), false)? }
+pub fn ToolAnnotations.validate(value: ToolAnnotations) fails { jsonrpc.RpcError } { validate_annotation_object(tool_annotations_value(value), true)? }
+pub fn Annotations.extra(value: Annotations, name: str) -> Option<std.json.Value> {
+    if value.extensions.get_view(name) is .Some(field) { .Some(field.to_owned()) } else { .None }
+}
+pub fn ToolAnnotations.extra(value: ToolAnnotations, name: str) -> Option<std.json.Value> {
+    if value.extensions.get_view(name) is .Some(field) { .Some(field.to_owned()) } else { .None }
+}
+
+priv fn replace_annotation_extra(current: std.json.Value, name: str, field: std.json.Value) -> std.json.Value {
+    let fields = std.json.object()
+    if current is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != name { fields.push(keys[i], values[i]) } } }
+    fields.push(name, field)
+    fields.finish()
+}
+pub fn Annotations.set_extra(mut value: Annotations, name: str, field: std.json.Value) fails { jsonrpc.RpcError } {
+    if known_annotation_field(name, false) { fail jsonrpc.RpcError.invalid_params("Use the typed annotation field") }
+    let candidate = value.clone()
+    candidate.extensions = replace_annotation_extra(value.extensions, name, field)
+    candidate.validate()?
+    value.extensions = candidate.extensions.clone()
+}
+pub fn ToolAnnotations.set_extra(mut value: ToolAnnotations, name: str, field: std.json.Value) fails { jsonrpc.RpcError } {
+    if known_annotation_field(name, true) { fail jsonrpc.RpcError.invalid_params("Use the typed tool annotation field") }
+    let candidate = value.clone()
+    candidate.extensions = replace_annotation_extra(value.extensions, name, field)
+    candidate.validate()?
+    value.extensions = candidate.extensions.clone()
+}

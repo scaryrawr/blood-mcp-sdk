@@ -1,0 +1,74 @@
+namespace mcp
+
+test "tasks have owner isolation terminal invariants input updates and TTL" {
+    provide { schema.Native } {
+    let store = tasks.Store.new()
+    let task = store.create("alice", 100, "2026-12-23T00:00:00Z", .Some(1000))?
+    assert (try store.get("bob", task.task_id, 100)).is_err()
+    store.request_input("alice", task.task_id, 101, "2026-12-23T00:00:01Z",
+        std.json.Value.parse(r#"{"one":{"method":"elicitation/create","params":{"message":"First","requestedSchema":{"type":"object","properties":{}}}},"two":{"method":"elicitation/create","params":{"message":"Second","requestedSchema":{"type":"object","properties":{}}}}}"#)?)?
+    store.update("alice", task.task_id, 102, "2026-12-23T00:00:02Z", std.json.Value.parse(r#"{"one":{"action":"accept","content":{}},"unknown":{}}"#)?)?
+    assert store.get("alice", task.task_id, 102)?.status == .InputRequired
+    store.update("alice", task.task_id, 103, "2026-12-23T00:00:03Z", std.json.Value.parse(r#"{"two":{"action":"decline"}}"#)?)?
+    assert store.get("alice", task.task_id, 103)?.status == .Working
+    store.complete("alice", task.task_id, 104, "2026-12-23T00:00:04Z", to_value(CallToolResult.text("done"))?)?
+    assert store.get("alice", task.task_id, 104)?.status == .Completed
+    assert (try store.complete("alice", task.task_id, 105, "later", empty_object())).is_err()
+    store.cancel("alice", task.task_id, 106, "later")?
+    assert store.get("alice", task.task_id, 106)?.status == .Completed
+    assert (try store.get("alice", task.task_id, 1100)).is_err()
+    }
+}
+
+test "task transactions persist before publishing handles and survive reload" {
+    provide { std.sys.MemFs, schema.Native } {
+        let store = tasks.Store.new()
+        let task = store.transact("/tasks.json") { next =>
+            next.create("alice", 0, "2026-12-23T00:00:00Z", .None)?
+        }?
+        let restored = tasks.Store.load("/tasks.json")?
+        assert restored.get("alice", task.task_id, 0)?.status == .Working
+    }
+}
+
+test "event poll starts at now supports replay bounds filters and stable IDs" {
+    provide { schema.Native } {
+        let journal = events.Journal.new(2)?
+        journal.register(events.EventType { name: "changed", description: "changes", input_schema: object_schema(), payload_schema: empty_object() })?
+        let first = journal.poll(events.PollParams { name: "changed" }, 0) { _args, _event => true }?
+        assert first.events.is_empty()
+        for i in 0..3 {
+            journal.append(events.Occurrence { event_id: "id-$i", name: "changed", timestamp: "2026-12-23T00:00:00Z", data: empty_object() }, i)?
+        }
+        let replay = journal.poll(events.PollParams { name: "changed", cursor: first.cursor.clone(), max_events: 1 }, 3) { _args, _event => true }?
+        assert replay.truncated
+        assert replay.events.len() == 1
+        assert replay.has_more
+        let next = journal.poll(events.PollParams { name: "changed", cursor: replay.cursor.clone() }, 3) { _args, _event => true }?
+        assert next.events.len() == 1
+        assert !next.has_more
+        let restored = events.Journal.restore(journal.snapshot())?
+        assert restored.list().len() == 1
+        let filtered = journal.poll(events.PollParams { name: "changed", cursor: first.cursor.clone() }, 3) { _args, event => event.event_id == "id-2" }?
+        assert filtered.events.len() == 1
+    }
+}
+
+test "extensions require explicit opt in on every request" {
+    provide { schema.Native } {
+        let s = strict_server()
+        s.enable_extension(tasks.ID, empty_object())?
+        let request = test_request("tasks/get", r#"{"taskId":"task-1"}"#)?
+        let raw = s.handle_str(request) ?? ""
+        let error = jsonrpc.parse_response(raw)?.error()
+        assert error is .Some(e) && e.code == -32021
+        let c = test_client()
+        assert (try c.enable_extension(tasks.ID)).is_err()
+        let (id, request) = c.discover()?
+        let raw = s.handle_str(request) ?? ""
+        c.receive<DiscoverResult>(raw, id)?
+        c.enable_extension(tasks.ID)?
+        let (_id, request) = c.extension_request("tasks/get", std.json.Value.parse(r#"{"taskId":"task-1"}"#)?)?
+        assert request.contains(tasks.ID)
+    }
+}

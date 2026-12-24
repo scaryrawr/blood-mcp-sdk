@@ -1,0 +1,64 @@
+namespace mcp.stdio
+
+test "subprocess client exchanges newline messages and reaps child on close" {
+    provide { std.sys.Host, mcp.schema.Native } {
+        let command = std.sys.command("python3")
+        command.args = ["-u", "-c", "import sys,json\nfor line in sys.stdin:\n r=json.loads(line); print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':{'resultType':'complete'}}),flush=True)"]
+        let connection = ProcessConnection.open(command, 4096)?
+        let client = mcp.Client.new(mcp.Implementation { name: "test", version: "1" })
+        let result = try {
+            let (id, request) = client.request("test", mcp.Empty {})?
+            let raw = connection.exchange(mut client, id, request, 2_000_000_000) { _note => }?
+            assert client.receive<mcp.Empty>(raw, id)? is .Complete(_)
+            true
+        } catch {
+            jsonrpc.Error { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                false
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Subprocess I/O failed: $path")
+                false
+            },
+            TransportError { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                false
+            },
+            FramingError.InvalidLimit | FramingError.MessageTooLarge | FramingError.UnterminatedMessage => false,
+        }
+        ProcessConnection.close(move connection, 1_000_000_000)?
+        assert result
+    }
+}
+
+test "subprocess request deadlines cancel pending ids without accepting late replies" {
+    provide { std.sys.Host, mcp.schema.Native } {
+        let command = std.sys.command("python3")
+        command.args = ["-u", "-c", "import sys,time\nfor line in sys.stdin: time.sleep(1)"]
+        let client = mcp.Client.new(mcp.Implementation { name: "test", version: "1" })
+        let (id, request) = client.request("test", mcp.Empty {})?
+        let connection = ProcessConnection.open(command, 4096)?
+        let timed_out = try {
+            connection.exchange(mut client, id, request, 20_000_000) { _note => }?
+            false
+        } catch {
+            TransportError { kind: .Deadline, .. } => true,
+            TransportError { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                false
+            },
+            jsonrpc.Error { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                false
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Subprocess I/O failed: $path")
+                false
+            },
+            FramingError.InvalidLimit | FramingError.MessageTooLarge | FramingError.UnterminatedMessage => false,
+        }
+        ProcessConnection.abort(move connection)
+        assert timed_out
+        assert client.pending_count() == 0
+    }
+}

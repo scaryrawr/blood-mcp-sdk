@@ -1,0 +1,249 @@
+namespace mcp
+
+priv fn bare_creation_task(status: tasks.Status) -> tasks.Task {
+    tasks.Task { task_id: "creation-handle", status,
+        created_at: "2026-12-24T00:00:00Z", last_updated_at: "2026-12-24T00:00:01Z",
+        ttl_ms: .None, poll_interval_ms: .None }
+}
+
+priv fn creation_wire(value: std.json.Value) -> std.json.Value {
+    task_get_field(value, "resultType", .Some(.Str("task")))
+}
+
+priv fn malformed_creation_values() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let values: Vec<std.json.Value> = []
+    for value in malformed_task_get_results()? {
+        if !value.is_object() { continue }
+        // These are legal creation handles, but not DetailedTask responses.
+        if value == task_get_fixture("completed") || value == task_get_fixture("failed") || value == task_get_fixture("input_required") { continue }
+        values.push(creation_wire(value))
+    }
+    for status in ["working", "completed", "failed", "input_required", "cancelled"] {
+        for raw in ["null", "[]", "false", "42", r#""not-an-object""#] {
+            values.push(creation_wire(task_get_field(task_get_fixture(status), "result", .Some(std.json.Value.parse(raw)?))))
+        }
+        values.push(creation_wire(task_get_field(task_get_fixture(status), "error", .Some(.Null))))
+    }
+    values
+}
+
+test "server emits base creation handles in every status without requiring status specific details" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        for status in [tasks.Status.Working, .InputRequired, .Completed, .Failed, .Cancelled] {
+            let task = bare_creation_task(status)
+            for method in ["tools/call", "resources/read", "prompts/get"] {
+                let request = task_capability_request(method, .None)?
+                let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Task(task.clone())) }
+                    else { fail jsonrpc.RpcError.internal_error("Missing creation reply") }
+                let response = jsonrpc.parse_response_bytes(raw)?
+                assert response.is_ok()
+                let result = response.decode_result<std.json.Value>()?
+                assert result.get("resultType")?.as_str() == .Some("task")
+                assert result.get_view("result").is_none()
+                assert result.get_view("error").is_none()
+                assert result.get_view("inputRequests").is_none()
+                assert result.get("ttlMs")?.is_null()
+                assert result.get_view("pollIntervalMs").is_none()
+            }
+        }
+    }
+}
+
+test "client accepts base creation handles on every eligible method independently of detailed task invariants" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        for status in [tasks.Status.Working, .InputRequired, .Completed, .Failed, .Cancelled] {
+            for method in ["tools/call", "resources/read", "prompts/get"] {
+                let (id, _request) = c.request(method, Empty {})?
+                let task = bare_creation_task(status)
+                task.task_id = "creation-$method"
+                let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), creation_wire(to_value(task)?)))?
+                let .Task(received) = c.receive<Empty>(raw, id)? else { fail jsonrpc.RpcError.internal_error("Expected a creation handle") }
+                assert received.status == status
+                assert received.task_id == task.task_id
+                assert received.result.is_none() && received.error.is_none() && received.input_requests.is_none()
+                assert c.pending_count() == 0
+            }
+        }
+    }
+}
+
+test "bare creation handles never relax server client or publication detailed task checks" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = task_get_client()?
+        task_delivery_listen(mut server, jsonrpc.Id.str("unrelated"), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
+        for status in [tasks.Status.InputRequired, .Completed, .Failed] {
+            let task = bare_creation_task(status)
+            assert (try tasks.validate(task)).is_err()
+            assert (try server.publish(Change.Task(task.clone()))).is_err()
+            assert server.subscription_count() == 1
+            let (id, request) = c.extension_request("tasks/get", task_get_params())?
+            let value = to_value(task)?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(value.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing detailed task rejection") }
+            assert jsonrpc.parse_response_bytes(raw)?.error() is .Some(error) && error.code == -32603
+            assert (try c.receive<Empty>(raw, id)).is_err()
+            let (id, _request) = c.extension_request("tasks/get", task_get_params())?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), task))?
+            let result = try c.receive<std.json.Value>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+        assert server.publish(.Tools)?.len() == 1
+    }
+}
+
+test "client rejects malformed creation base fields and supplied details without disturbing other requests" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let (unrelated, _request) = c.list_tools()?
+        for value in malformed_creation_values()? {
+            let params = task_get_field(empty_object(), "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"creation-progress"}"#)?))
+            let (id, _request) = c.request("tools/call", params)?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), value))?
+            let result = try c.receive<std.json.Value>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1
+            assert (try c.receive_notification(run_failure_progress("creation-progress")?)).is_err()
+        }
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(unrelated.clone(), envelope_tools()?))?
+        assert c.receive<Empty>(raw, unrelated)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "creation serializer rejects malformed typed base fields and supplied result or input details" {
+    provide { schema.Native } {
+        let base = bare_creation_task(.Working)
+        let malformed: Vec<tasks.Task> = []
+        let task = base.clone()
+        task.task_id = ""
+        malformed.push(task.clone())
+        task = base.clone()
+        task.created_at = "not-a-date"
+        malformed.push(task.clone())
+        task = base.clone()
+        task.ttl_ms = .Some(9007199254740992)
+        malformed.push(task.clone())
+        task = base.clone()
+        task.poll_interval_ms = .Some(9007199254740992)
+        malformed.push(task.clone())
+        for raw in ["null", "[]", "42", r#""invalid""#] {
+            task = base.clone()
+            task.result = .Some(std.json.Value.parse(raw)?)
+            malformed.push(task.clone())
+        }
+        task = base.clone()
+        task.input_requests = .Some(std.json.Value.parse(r#"{"one":{"method":"unknown"}}"#)?)
+        malformed.push(task.clone())
+        for value in malformed {
+            assert (try tasks.creation_result(value)).is_err()
+        }
+    }
+}
+
+test "creation handles preserve well formed optional details and their existing capability checks" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        let c = task_get_client()?
+        for value in valid_task_get_results()? {
+            let task = std.json.decode<tasks.Task>(value.encode())?
+            let params = std.json.Value.parse(r#"{"name":"strict","arguments":{"text":"ok"}}"#)?
+            let (id, request) = c.request("tools/call", params)?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Task(task.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing creation reply") }
+            let .Task(received) = c.receive<Empty>(raw, id)? else { fail jsonrpc.RpcError.internal_error("Expected a creation handle") }
+            assert received.result == task.result
+            assert received.error == task.error
+            assert received.input_requests == task.input_requests
+            assert received.status == task.status
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "creation result method and extension restrictions remain enforced" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let value = creation_wire(to_value(bare_creation_task(.Working))?)
+        for method in ["tools/list", "server/discover", "tasks/get"] {
+            let (id, _request) = c.request(method, task_get_params())?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), value))?
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+        let unnegotiated = test_client()
+        let (id, _request) = unnegotiated.request("tools/call", Empty {})?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), value))?
+        let result = try unnegotiated.receive<Empty>(raw, id)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert unnegotiated.pending_count() == 0
+    }
+}
+
+test "repeated invalid creation replies release pending and progress slots before a valid bare handle" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let invalid = creation_wire(task_get_field(task_get_fixture("working"), "ttlMs", .None))
+        for _i in 0..256 {
+            let params = task_get_field(empty_object(), "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"creation-progress"}"#)?))
+            let (id, _request) = c.request("tools/call", params)?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), invalid))?
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+        let (id, _request) = c.request("tools/call", Empty {})?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), creation_wire(to_value(bare_creation_task(.Completed))?)))?
+        assert c.receive<Empty>(raw, id)? is .Task(task) && task.result.is_none()
+        assert c.pending_count() == 0
+    }
+}
+
+test "server creation validation rejects supplied malformed details without closing subscriptions" {
+    provide { schema.Native } {
+        let server = strict_server()
+        server.enable_extension(tasks.ID, empty_object())?
+        let c = task_get_client()?
+        let (subscription, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let malformed: Vec<tasks.Task> = []
+        let task = bare_creation_task(.Working)
+        task.result = .Some(.Null)
+        malformed.push(task.clone())
+        task = bare_creation_task(.Completed)
+        task.result = .Some(std.json.Value.parse("[]")?)
+        malformed.push(task.clone())
+        task = bare_creation_task(.InputRequired)
+        task.input_requests = .Some(std.json.Value.parse(r#"{"one":{"method":"unknown"}}"#)?)
+        malformed.push(task.clone())
+        task = bare_creation_task(.Failed)
+        task.error = .Some(jsonrpc.RpcError { code: -32603, message: "failure", data: .Some("not-json") })
+        malformed.push(task.clone())
+        for value in malformed {
+            let (id, request) = c.request("tools/call", std.json.Value.parse(r#"{"name":"strict","arguments":{"text":"ok"}}"#)?)?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Task(value.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing invalid creation rejection") }
+            assert jsonrpc.parse_response_bytes(raw)?.error() is .Some(error) && error.code == -32603
+            assert !raw.to_str()?.contains(value.task_id)
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .RemoteError && error.code == -32603
+            assert c.pending_count() == 1
+            assert server.subscription_count() == 1
+        }
+        let notifications = server.publish(.Tools)?
+        assert notifications.len() == 1
+        assert c.receive_notification(notifications[0])?.is_some()
+        // Even a valid bare handle still requires task negotiation on this request.
+        let request = test_request("tools/call", r#"{"name":"strict","arguments":{"text":"ok"}}"#)?
+        let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Task(bare_creation_task(.Completed))) }
+            else { fail jsonrpc.RpcError.internal_error("Missing capability rejection") }
+        assert jsonrpc.parse_response_bytes(raw)?.error() is .Some(error) && error.code == -32021
+        assert !raw.to_str()?.contains("creation-handle")
+        for frame in server.close_subscriptions() { c.receive<Empty>(frame, subscription)? }
+        assert c.pending_count() == 0
+    }
+}

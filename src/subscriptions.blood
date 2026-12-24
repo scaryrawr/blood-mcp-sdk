@@ -1,0 +1,153 @@
+namespace mcp
+
+priv struct Subscription {
+    priv id: jsonrpc.Id,
+    priv filter: NotificationFilter,
+    // Explicit context of this long-lived request, not connection-wide state.
+    priv client_capabilities: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct SubscriptionMeta {
+    @std.Json(rename: "io.modelcontextprotocol/subscriptionId")
+    priv subscription_id: jsonrpc.Id,
+}
+
+@derive(std.Json)
+priv struct Acknowledged {
+    @std.Json(rename: "_meta")
+    priv meta: SubscriptionMeta,
+    priv notifications: NotificationFilter,
+}
+
+@derive(std.Json)
+priv struct Changed {
+    @std.Json(rename: "_meta")
+    priv meta: SubscriptionMeta,
+    @std.Json(omit_empty)
+    priv uri: Option<str> = .None,
+}
+
+priv fn listen<H: Handler>(mut s: Server<H>, id: jsonrpc.Id, filter: NotificationFilter,
+    client_capabilities: std.json.Value, mut out: std.bytes.Bytes,
+) fails { jsonrpc.RpcError } {
+    if s.subscriptions.len() >= 128 { fail jsonrpc.RpcError.invalid_request_msg("Subscription limit reached") }
+    for sub in s.subscriptions {
+        if sub.id == id { fail jsonrpc.RpcError.invalid_request_msg("Duplicate active request ID") }
+    }
+    let accepted = NotificationFilter {
+        tools_list_changed: if s.features.tools && filter.tools_list_changed == .Some(true) { .Some(true) } else { .None },
+        prompts_list_changed: if s.features.prompts && filter.prompts_list_changed == .Some(true) { .Some(true) } else { .None },
+        resources_list_changed: if s.features.resources && filter.resources_list_changed == .Some(true) { .Some(true) } else { .None },
+        resource_subscriptions: if s.features.resources { filter.resource_subscriptions.clone() } else { .None },
+        task_ids: filter.task_ids.clone(),
+        events_list_changed: if filter.events_list_changed == .Some(true) {
+            if s.extension_settings(events.ID) is .Some(settings) {
+                if settings.get_view("listChanged") is .Some(value) && value.as_bool() == .Some(true) { .Some(true) } else { .None }
+            } else { .None }
+        } else { .None },
+    }
+    if accepted.resource_subscriptions is .Some(uris) {
+        if uris.len() > 512 { fail jsonrpc.RpcError.invalid_params("Too many resource subscriptions") }
+    }
+    jsonrpc.encode_notification_typed_into("notifications/subscriptions/acknowledged", Acknowledged {
+        meta: SubscriptionMeta { subscription_id: id.clone() }, notifications: accepted.clone(),
+    }, mut out) catch { jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.internal_error(message) }
+    s.subscriptions.push(Subscription { id: id.clone(), filter: accepted, client_capabilities: client_capabilities.clone() })
+}
+
+pub fn Server.subscription_count<H: Handler>(s: Server<H>) -> u64 { s.subscriptions.len() }
+
+/// Client cancellation is silent: do not send a terminal response after receiving it.
+pub fn Server.cancel_subscription<H: Handler>(mut s: Server<H>, id: jsonrpc.Id) {
+    s.subscriptions.retain { sub => sub.id != id }
+}
+
+/// Fans an explicit change out only to matching, previously acknowledged subscriptions.
+/// A subscriber missing a required capability receives a terminal RPC error for
+/// its listen request; compatible/unrelated subscribers continue independently.
+pub fn Server.publish<H: Handler>(mut s: Server<H>, change: Change) -> Vec<str> needs { schema.Native } fails { jsonrpc.RpcError } {
+    if change is .Task(task) { tasks.validate(task)? }
+    let messages: Vec<str> = []
+    let rejected: Vec<jsonrpc.Id> = []
+    for sub in s.subscriptions {
+        let matches = match change {
+            .Tools => sub.filter.tools_list_changed == .Some(true),
+            .Prompts => sub.filter.prompts_list_changed == .Some(true),
+            .Resources => sub.filter.resources_list_changed == .Some(true),
+            .Resource(uri) => if sub.filter.resource_subscriptions is .Some(uris) { uris.contains(uri) } else { false },
+            .Events => sub.filter.events_list_changed == .Some(true),
+            .Task(task) => if sub.filter.task_ids is .Some(ids) { ids.contains(task.task_id) } else { false },
+        }
+        if matches {
+            let capability_error: Option<jsonrpc.RpcError> = if change is .Task(task) {
+                if task.input_requests is .Some(requests) {
+                    try {
+                        validate_input_required(InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests.clone()) },
+                            RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: sub.client_capabilities.clone() })?
+                        .None
+                    } catch {
+                        jsonrpc.RpcError { code, message, data } if code == -32021 => .Some(jsonrpc.RpcError { code, message, data }),
+                        _ => ?,
+                    }
+                } else { .None }
+            } else { .None }
+            if capability_error is .Some(error) {
+                let terminal = jsonrpc.encode_response(jsonrpc.Response.err(sub.id.clone(), error)) catch {
+                    jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+                }
+                messages.push(terminal)
+                rejected.push(sub.id.clone())
+                continue
+            }
+            let method = match change {
+                .Tools => "notifications/tools/list_changed",
+                .Prompts => "notifications/prompts/list_changed",
+                .Resources => "notifications/resources/list_changed",
+                .Resource(_) => "notifications/resources/updated",
+                .Events => "notifications/events/list_changed",
+                .Task(_) => "notifications/tasks",
+            }
+            let params = Changed {
+                meta: SubscriptionMeta { subscription_id: sub.id.clone() },
+                uri: if change is .Resource(uri) { .Some(uri.clone()) } else { .None },
+            }
+            let params = if change is .Task(task) {
+                let fields = std.json.object()
+                let value = to_value(task)?
+                if value is .Object { keys, values } {
+                    for i in 0..keys.len() { fields.push(keys[i], values[i]) }
+                }
+                fields.push("_meta", to_value(SubscriptionMeta { subscription_id: sub.id.clone() })?)
+                fields.finish()
+            } else { to_value(params)? }
+            let note = jsonrpc.Notification.with_params(method, params) catch {
+                jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+            }
+            messages.push(jsonrpc.encode_notification(note) catch {
+                jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+            })
+        }
+    }
+    // Commit closures only after the entire fan-out was validated/encoded. A
+    // malformed server-side task must not partially close otherwise valid streams.
+    s.subscriptions.retain { sub => !rejected.contains(sub.id) }
+    messages
+}
+
+/// Gracefully ends all subscriptions, unlike client cancellation.
+pub fn Server.close_subscriptions<H: Handler>(mut s: Server<H>) -> Vec<str> {
+    let messages: Vec<str> = []
+    for sub in s.subscriptions {
+        let fields = std.json.object()
+        fields.push("resultType", .Str("complete"))
+        let meta = std.json.object()
+        meta.push("io.modelcontextprotocol/subscriptionId", std.json.Value.parse(std.json.encode(sub.id)) ?? std.json.Value.Null)
+        fields.push("_meta", meta.finish())
+        let out = std.bytes.Bytes.new()
+        jsonrpc.encode_result_into(sub.id, fields.finish(), mut out)
+        messages.push(out.to_str() ?? "")
+    }
+    s.subscriptions.clear()
+    messages
+}

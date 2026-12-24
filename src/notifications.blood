@@ -1,0 +1,260 @@
+namespace mcp
+
+priv struct Watch {
+    priv id: jsonrpc.Id,
+    priv method: str,
+    priv filter: Option<NotificationFilter> = .None,
+    priv accepted: Option<NotificationFilter> = .None,
+    priv progress_token: Option<jsonrpc.Id> = .None,
+    priv last_progress: Option<f64> = .None,
+    priv acknowledged: bool = false,
+    priv cursor: Option<str> = .None,
+    priv seen_events: Vec<str> = [],
+    priv seen_offset: u64 = 0,
+    priv event_name: Option<str> = .None,
+    priv event_descriptor: Option<events.EventType> = .None,
+    priv tool_descriptor: Option<Tool> = .None,
+    priv tool_name: Option<str> = .None,
+    priv task_id: Option<str> = .None,
+    priv log_level: Option<LoggingLevel> = .None,
+    // Exact per-request declaration, never a reference to mutable Client settings.
+    priv client_capabilities: std.json.Value,
+}
+
+/// Correlates notifications with active requests, including multiplexed subscriptions.
+pub struct NotificationRouter {
+    priv watches: Vec<Watch> = [],
+    priv event_types: Vec<events.EventType> = [],
+    priv task_origins: Vec<TaskOrigin> = [],
+    priv task_origin_bytes: u64 = 2,
+}
+
+pub fn NotificationRouter.new() -> NotificationRouter { NotificationRouter {} }
+
+pub fn NotificationRouter.register(mut router: NotificationRouter, id: jsonrpc.Id, method: str, params: std.json.Value) needs { schema.Native } fails { jsonrpc.Error } {
+    let binding = bind_event_request(router, method, params)?
+    register_watch(mut router, id, method, params, binding, .None)?
+}
+
+priv fn register_watch(mut router: NotificationRouter, id: jsonrpc.Id, method: str, params: std.json.Value, binding: Option<events.EventType>, tool_binding: Option<Tool>) fails { jsonrpc.Error } {
+    validate_request_capability_metadata(params) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+    if router.watches.len() >= 128 { fail jsonrpc.Error { kind: .PendingLimitExceeded, message: "Notification route limit reached" } }
+    if id.is_null() { fail jsonrpc.Error { kind: .InvalidParams, message: "Notification route ID cannot be null" } }
+    for watch in router.watches {
+        if watch.id == id { fail jsonrpc.Error { kind: .InvalidParams, message: "Duplicate active notification route ID" } }
+    }
+    let token: Option<jsonrpc.Id> = .None
+    let capabilities = empty_object()
+    if params.get_view("_meta") is .Some(meta) {
+        if !meta.is_object() { fail jsonrpc.Error { kind: .InvalidParams, message: "Request metadata must be an object" } }
+        if meta.get_view("io.modelcontextprotocol/clientCapabilities") is .Some(declared) {
+            capabilities = declared.to_owned()
+        }
+        if meta.get_view("progressToken") is .Some(value) {
+            let parsed = jsonrpc.parse_id(value.encode())?
+            if parsed.is_null() { fail jsonrpc.Error { kind: .InvalidParams, message: "progressToken cannot be null" } }
+            for watch in router.watches {
+                if watch.progress_token == .Some(parsed.clone()) { fail jsonrpc.Error { kind: .InvalidParams, message: "Progress token is already active" } }
+            }
+            token = .Some(parsed)
+        }
+    }
+    let filter: Option<NotificationFilter> = if method == "subscriptions/listen" {
+        validate_subscription_filter(params) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+        let value = std.json.decode<ListenParams>(params.encode()) catch { std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidParams, message: "Invalid subscription filter" } }
+        .Some(value.notifications)
+    } else { .None }
+    let event_name: Option<str> = if binding is .Some(descriptor) { .Some(descriptor.name.clone()) } else { .None }
+    let tool_name: Option<str> = if method == "tools/call" && params.get_view("name") is .Some(value) { value.as_str() } else { .None }
+    let task_id: Option<str> = if method.starts_with("tasks/") && params.get_view("taskId") is .Some(value) { value.as_str() } else { .None }
+    let log_level: Option<LoggingLevel> = if params.get_view("_meta") is .Some(meta) && meta.get_view("io.modelcontextprotocol/logLevel") is .Some(value) {
+        .Some(decode_logging_level(value.to_owned()) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } })
+    } else { .None }
+    router.watches.push(Watch { id: id.clone(), method: method.clone(), progress_token: token, filter,
+        event_name, event_descriptor: binding.clone(), tool_descriptor: tool_binding.clone(), tool_name, task_id, log_level, client_capabilities: capabilities })
+}
+
+pub fn NotificationRouter.finish(mut router: NotificationRouter, id: jsonrpc.Id) {
+    router.watches.retain { watch => watch.id != id }
+}
+
+pub fn NotificationRouter.method(router: NotificationRouter, id: jsonrpc.Id) -> Option<str> {
+    for watch in router.watches { if watch.id == id { return .Some(watch.method.clone()) } }
+    .None
+}
+
+pub fn NotificationRouter.cursor(router: NotificationRouter, id: jsonrpc.Id) -> Option<str> {
+    for watch in router.watches { if watch.id == id { return watch.cursor.clone() } }
+    .None
+}
+
+priv fn notification_error(message: str) -> jsonrpc.Error {
+    jsonrpc.Error { kind: .InvalidResponse, message: message.clone() }
+}
+
+/// Parse a termination completely before any route/RPC mutation. Shared by the
+/// standalone router and client so malformed control frames cannot close requests.
+priv fn event_termination_id(note: jsonrpc.Notification) -> jsonrpc.Id fails { jsonrpc.Error } {
+    let .Some(raw) = note.params else { fail notification_error("Missing event termination params") }
+    let params = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail notification_error("Invalid event termination params") }
+    let id = event_stream_id(params)?
+    validate_event_control_error(params)?
+    id
+}
+
+priv fn subset(accepted: NotificationFilter, requested: NotificationFilter) -> bool {
+    if accepted.tools_list_changed == .Some(true) && requested.tools_list_changed != .Some(true) { return false }
+    if accepted.prompts_list_changed == .Some(true) && requested.prompts_list_changed != .Some(true) { return false }
+    if accepted.resources_list_changed == .Some(true) && requested.resources_list_changed != .Some(true) { return false }
+    if accepted.events_list_changed == .Some(true) && requested.events_list_changed != .Some(true) { return false }
+    if accepted.resource_subscriptions is .Some(uris) {
+        let .Some(wanted) = requested.resource_subscriptions else { return uris.is_empty() }
+        for uri in uris { if !wanted.contains(uri) { return false } }
+    }
+    if accepted.task_ids is .Some(ids) {
+        let .Some(wanted) = requested.task_ids else { return ids.is_empty() }
+        for id in ids { if !wanted.contains(id) { return false } }
+    }
+    true
+}
+
+/// Returns None for an event duplicate, otherwise the validated notification for host dispatch.
+/// No payload or skill instruction is ever executed by the router.
+pub fn NotificationRouter.receive(mut router: NotificationRouter, payload: [u8]) -> Option<jsonrpc.Notification> needs { schema.Native } fails { jsonrpc.Error } {
+    let parsed = jsonrpc.parse_message_bytes(payload)?
+    let .Notification(note) = parsed else { fail notification_error("Expected a notification, not a server request or response") }
+    let params = if note.params is .Some(raw) {
+        std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail notification_error("Invalid notification params") }
+    } else { empty_object() }
+    validate_notification_payload(note.method, params) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+    if note.method == "notifications/message" {
+        validate_received_log(router, params, .None)?
+        return .Some(note)
+    }
+    if note.method == "notifications/progress" {
+        let progress = std.json.decode<Progress>(params.encode()) catch { std.json.Bad { .. } => fail notification_error("Invalid progress notification") }
+        let stream: Option<jsonrpc.Id> = if params.get_view("_meta") is .Some(meta) && meta.get_view("io.modelcontextprotocol/subscriptionId") is .Some(id) {
+            .Some(boundary_id(id.to_owned()) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) })
+        } else { .None }
+        for watch in mut router.watches {
+            if watch.progress_token == .Some(progress.progress_token.clone()) {
+                if stream is .Some(id) && id != watch.id { fail notification_error("Progress stream does not match its originating request") }
+                if !progress.progress.is_finite() { fail notification_error("Progress must be finite") }
+                if watch.last_progress is .Some(last) {
+                    if progress.progress <= last { fail notification_error("Progress must increase") }
+                }
+                watch.last_progress = .Some(progress.progress)
+                return .Some(note)
+            }
+        }
+        fail notification_error("Progress token does not belong to an active request")
+    }
+    // Validate the complete control frame before touching any watch. In particular,
+    // a malformed active must never acknowledge a stream, and a bad/missing cursor
+    // must not erase the last persisted position on an otherwise live stream.
+    let control: Option<EventControl> = if note.method == "notifications/events/active" || note.method == "notifications/events/heartbeat" || note.method == "notifications/events/error" {
+        .Some(decode_event_control(note.method, params)?)
+    } else { .None }
+    // Occurrences must also be checked before looking up or suppressing an ID:
+    // an invalid timestamp/cursor must never reserve or evict a deduplication key.
+    let occurrence: Option<IncomingOccurrence> = if note.method == "notifications/events/event" {
+        .Some(decode_event_occurrence(params)?)
+    } else { .None }
+    let subscription: Option<jsonrpc.Id> = if control is .Some(frame) { .Some(frame.id.clone()) }
+        else if occurrence is .Some(frame) { .Some(frame.id.clone()) } else { .None }
+    if control.is_none() && occurrence.is_none() {
+        if params.get_view("_meta") is .Some(meta) {
+            if meta.get_view("io.modelcontextprotocol/subscriptionId") is .Some(id) { subscription = .Some(jsonrpc.parse_id(id.encode())?) }
+        }
+    }
+    let .Some(id) = subscription else {
+        if note.method.starts_with("notifications/events/") || note.method.starts_with("notifications/subscriptions/") || note.method == "notifications/tasks" || note.method.ends_with("/list_changed") || note.method == "notifications/resources/updated" {
+            fail notification_error("Missing subscription ID")
+        }
+        return .Some(note)
+    }
+    if note.method == "notifications/events/terminated" {
+        let terminated = event_termination_id(note)?
+        let active = router.watches.any { watch => watch.id == terminated && watch.method == "events/stream" && watch.acknowledged }
+        if !active { fail notification_error("Termination does not belong to an active event stream") }
+        router.finish(terminated)
+        return .Some(note)
+    }
+    let task_binding: Option<TaskOrigin> = if note.method == "notifications/tasks" && params.get_view("taskId") is .Some(value) && value.as_str() is .Some(task_id) {
+        task_origin(router.task_origins, task_id)
+    } else { .None }
+    for watch in mut router.watches {
+        if watch.id != id { continue }
+        if watch.method == "subscriptions/listen" {
+            if note.method == "notifications/subscriptions/acknowledged" {
+                if watch.acknowledged { fail notification_error("Duplicate subscription acknowledgment") }
+                let accepted = std.json.decode<ListenParams>(params.encode()) catch { std.json.Bad { .. } => fail notification_error("Invalid acknowledgment") }
+                let requested = watch.filter.clone()
+                let .Some(requested) = requested else { fail notification_error("Missing requested filter") }
+                if !subset(accepted.notifications, requested) { fail notification_error("Server acknowledged unrequested notification types") }
+                watch.accepted = .Some(accepted.notifications)
+                watch.acknowledged = true
+                return .Some(note)
+            }
+            if !watch.acknowledged { fail notification_error("Subscription event arrived before acknowledgment") }
+            let accepted = watch.accepted.clone()
+            let .Some(filter) = accepted else { fail notification_error("Missing accepted filter") }
+            let allowed = match note.method {
+                "notifications/tools/list_changed" => filter.tools_list_changed == .Some(true),
+                "notifications/prompts/list_changed" => filter.prompts_list_changed == .Some(true),
+                "notifications/resources/list_changed" => filter.resources_list_changed == .Some(true),
+                "notifications/events/list_changed" => filter.events_list_changed == .Some(true),
+                "notifications/resources/updated" => if filter.resource_subscriptions is .Some(uris) {
+                    if (try string_argument(params, "uri")).ok() is .Some(uri) { uris.contains(uri) } else { false }
+                } else { false },
+                "notifications/tasks" => if filter.task_ids is .Some(ids) {
+                    if (try string_argument(params, "taskId")).ok() is .Some(task) { ids.contains(task) } else { false }
+                } else { false },
+                _ => false,
+            }
+            if !allowed { fail notification_error("Unrequested subscription notification") }
+            if note.method == "notifications/tasks" {
+                require_received_task_extension(watch.client_capabilities)?
+                let task = tasks.decode_detailed(params) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+                validate_received_task_inputs(task, watch.client_capabilities)?
+                if task_binding is .Some(origin) { validate_task_origin_result(origin, task)? }
+            }
+            return .Some(note)
+        }
+        if watch.method == "events/stream" {
+            if control is .Some(frame) {
+                if !frame.active && !watch.acknowledged { fail notification_error("Event arrived before active notification") }
+                // Commit only this already-routed, fully validated update. There
+                // are no fallible checks after the first mutation in this block.
+                if frame.active { watch.acknowledged = true }
+                if frame.updates_cursor { watch.cursor = frame.cursor.clone() }
+                return .Some(note)
+            }
+            if !watch.acknowledged { fail notification_error("Event arrived before active notification") }
+            if occurrence is .Some(frame) {
+                let event = frame.event
+                if watch.event_name is .Some(name) {
+                    if name != event.name { fail notification_error("Occurrence belongs to another event type") }
+                }
+                let .Some(descriptor) = watch.event_descriptor else { fail notification_error("Event stream has no bound descriptor") }
+                validate_bound_event(descriptor, event)?
+                // Shape, timestamp, cursor, routing and stream-name checks all
+                // precede even duplicate suppression. No fallible checks remain
+                // once the deduplication ring or cursor begins to change.
+                if watch.seen_events.contains(event.event_id) { return .None }
+                if watch.seen_events.len() >= 1024 {
+                    watch.seen_events[watch.seen_offset] = event.event_id.clone()
+                    watch.seen_offset = (watch.seen_offset + 1) % 1024
+                } else { watch.seen_events.push(event.event_id.clone()) }
+                watch.cursor = event.cursor.clone()
+            } else {
+                fail notification_error("Unexpected event stream notification")
+            }
+            return .Some(note)
+        }
+        fail notification_error("Subscription ID belongs to an ordinary request")
+    }
+    fail notification_error("Unknown or cancelled subscription ID")
+}

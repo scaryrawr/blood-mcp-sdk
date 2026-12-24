@@ -1,0 +1,98 @@
+namespace mcp
+
+/// Exact, nonnegative JSON milliseconds in 0..u64.MAX. The fractional component
+/// stays in decimal form; integer-clock scheduling compares elapsed ticks exactly.
+pub struct Milliseconds {
+    priv text: str,
+    priv whole: u64,
+    priv fractional: bool,
+}
+
+pub fn Milliseconds.from_u64(value: u64) -> Milliseconds {
+    Milliseconds { text: std.json.encode(value), whole: value, fractional: false }
+}
+
+pub fn Milliseconds.parse(text: str) -> Milliseconds fails { jsonrpc.RpcError } {
+    let value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Malformed milliseconds number"),
+    }
+    let .Number(number) = value else { fail jsonrpc.RpcError.invalid_params("Milliseconds must be numeric") }
+    let negative = number.text.starts_with("-")
+    let unsigned = if negative { number.text[1..].clone() } else { number.text.clone() }
+    let parts = unsigned.replace("E", "e").split("e")
+    let coefficient = parts[0].split(".")
+    let digits = coefficient[0].clone()
+    let fractional_digits: i64 = 0
+    if coefficient.len() > 1 {
+        digits.push(coefficient[1])
+        fractional_digits = coefficient[1].len().to_i64()
+    }
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
+    if start == digits.len() { return Milliseconds.from_u64(0) }
+    if negative { fail jsonrpc.RpcError.invalid_params("Milliseconds must be nonnegative") }
+    // At this exponent the first significant digit is immediately after the
+    // decimal point. Compare exponents before subtracting extreme i64 values.
+    let split = fractional_digits - (digits.len() - start).to_i64()
+    let exponent: i64 = 0
+    if parts.len() > 1 {
+        let spelling = if parts[1].starts_with("+") { parts[1][1..].clone() } else { parts[1].clone() }
+        exponent = std.num.parse_i64(spelling) catch {
+            std.Malformed | std.Overflow => {
+                if spelling.starts_with("-") { return Milliseconds { text: number.text.clone(), whole: 0, fractional: true } }
+                fail jsonrpc.RpcError.invalid_params("Milliseconds exceed supported range")
+            },
+        }
+    }
+    if exponent <= split { return Milliseconds { text: number.text.clone(), whole: 0, fractional: true } }
+    if exponent > split + 20 { fail jsonrpc.RpcError.invalid_params("Milliseconds exceed supported range") }
+    let count = (exponent - split).to_u64()
+    let whole: u64 = 0
+    for i in 0..count {
+        let digit = if start + i < digits.len() { (digits.byte(start + i) - '0').to_u64() } else { 0 }
+        if whole > std.u64.MAX / 10 || (whole == std.u64.MAX / 10 && digit > std.u64.MAX % 10) {
+            fail jsonrpc.RpcError.invalid_params("Milliseconds exceed supported range")
+        }
+        whole = whole * 10 + digit
+    }
+    let fractional = false
+    for i in start + count..digits.len() { if digits.byte(i) != '0' { fractional = true } }
+    if !fractional { return Milliseconds.from_u64(whole) }
+    if whole == std.u64.MAX { fail jsonrpc.RpcError.invalid_params("Milliseconds exceed supported range") }
+    Milliseconds { text: number.text.clone(), whole, fractional }
+}
+
+pub fn Milliseconds.decode(value: std.json.Value) -> Milliseconds fails { jsonrpc.RpcError } {
+    let .Number(number) = value else { fail jsonrpc.RpcError.invalid_params("Milliseconds must be numeric") }
+    // Number.text may have been constructed by a backend, not a JSON parser.
+    Milliseconds.parse(number.text)?
+}
+
+pub fn Milliseconds.as_integer(value: Milliseconds) -> Option<u64> {
+    if value.fractional { .None } else { .Some(value.whole) }
+}
+pub fn Milliseconds.is_zero(value: Milliseconds) -> bool { value.whole == 0 && !value.fractional }
+pub fn Milliseconds.at_least(value: Milliseconds, minimum: u64) -> bool { value.whole >= minimum }
+pub fn Milliseconds.at_most(value: Milliseconds, maximum: u64) -> bool { value.whole < maximum || (value.whole == maximum && !value.fractional) }
+/// Is an exact duration reached at the supplied integer elapsed clock reading?
+/// No absolute timestamp conversion, deadline addition or rounded duration occurs.
+pub fn Milliseconds.elapsed(value: Milliseconds, elapsed_ms: u64) -> bool {
+    elapsed_ms > value.whole || (elapsed_ms == value.whole && !value.fractional)
+}
+
+priv fn read_milliseconds(bytes: [u8], mut at: u64, depth: u64) -> Milliseconds from {} fails { std.json.Bad } {
+    let start = at
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    Milliseconds.parse(raw) catch {
+        jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other },
+    }
+}
+
+impl std.Json for Milliseconds {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(std.json.Value.Number(std.json.Number { text: value.text.clone() }), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_milliseconds(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_milliseconds(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "Milliseconds", found: .Missing } }
+}

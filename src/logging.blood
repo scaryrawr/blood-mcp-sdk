@@ -1,0 +1,137 @@
+namespace mcp
+
+/// Pinned optional/deprecated logging severities, least to most severe.
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "lowercase")
+pub enum LoggingLevel { Debug, Info, Notice, Warning, Error, Critical, Alert, Emergency }
+
+pub fn LoggingLevel.severity(level: LoggingLevel) -> u8 {
+    match level { .Debug => 0, .Info => 1, .Notice => 2, .Warning => 3, .Error => 4, .Critical => 5, .Alert => 6, .Emergency => 7 }
+}
+
+/// Params for notifications/message. Data is opaque JSON, including explicit null.
+pub struct LoggingMessage {
+    pub level: LoggingLevel,
+    pub data: std.json.Value,
+    pub logger: Option<str> = .None,
+    pub meta: Option<std.json.Value> = .None,
+}
+
+priv fn decode_logging_level(value: std.json.Value) -> LoggingLevel fails { jsonrpc.RpcError } {
+    std.json.decode<LoggingLevel>(value.encode()) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid logging level") }
+}
+
+priv fn logging_subscription(params: std.json.Value) -> Option<jsonrpc.Id> fails { jsonrpc.RpcError } {
+    if params.get_view("_meta") is .Some(meta) && meta.get_view("io.modelcontextprotocol/subscriptionId") is .Some(value) {
+        let id = jsonrpc.parse_id(value.encode()) catch { jsonrpc.Error { .. } => fail jsonrpc.RpcError.invalid_params("Invalid logging subscription ID") }
+        if id.is_null() { fail jsonrpc.RpcError.invalid_params("Logging subscription ID cannot be null") }
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn validate_logging_message(value: std.json.Value) fails { jsonrpc.RpcError } {
+    result_object(value, "Logging message")?
+    let remaining: u64 = 32_768
+    core_payload_tree(value, 0, mut remaining)?
+    if value.encode().len() > 1_048_576 { fail jsonrpc.RpcError.invalid_params("Logging message exceeds byte limit") }
+    let .Some(level) = value.get_view("level") else { fail jsonrpc.RpcError.invalid_params("Missing log level") }
+    let _ = decode_logging_level(level.to_owned())?
+    if value.get_view("data").is_none() { fail jsonrpc.RpcError.invalid_params("Missing log data") }
+    if value.get_view("logger") is .Some(logger) && !logger.is_str() { fail jsonrpc.RpcError.invalid_params("Logger must be a string") }
+    if value.get_view("_meta") is .Some(meta) { validate_metadata_object(meta.to_owned())? }
+    let _ = logging_subscription(value)?
+}
+
+@derive(std.Json)
+priv struct LoggingFields {
+    priv level: LoggingLevel,
+    priv data: std.json.Value,
+    @std.Json(omit_empty)
+    priv logger: Option<str> = .None,
+    @std.Json(rename: "_meta", omit_empty)
+    priv meta: Option<std.json.Value> = .None,
+}
+
+priv fn read_logging_message(bytes: [u8], mut at: u64, depth: u64) -> LoggingMessage from {} fails { std.json.Bad } {
+    let start = at
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let value = std.json.Value.parse(raw)?
+    validate_logging_message(value) catch { jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other } }
+    let fields = std.json.decode<LoggingFields>(raw)?
+    LoggingMessage { level: fields.level, data: fields.data.clone(), logger: fields.logger.clone(), meta: fields.meta.clone() }
+}
+
+impl std.Json for LoggingMessage {
+    fn to_json(message: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(LoggingFields { level: message.level, data: message.data.clone(), logger: message.logger.clone(), meta: message.meta.clone() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_logging_message(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_logging_message(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "LoggingMessage", found: .Missing } }
+}
+
+pub fn LoggingMessage.validate(message: LoggingMessage) fails { jsonrpc.RpcError } { validate_logging_message(to_value(message)?)? }
+
+priv fn encode_request_log(level: Option<LoggingLevel>, message: LoggingMessage) -> Option<str> fails { jsonrpc.RpcError } {
+    let .Some(minimum) = level else { return .None }
+    if message.level.severity() < minimum.severity() { return .None }
+    message.validate() catch { jsonrpc.RpcError { message: detail, .. } => fail jsonrpc.RpcError.internal_error(detail) }
+    let note = jsonrpc.Notification.with_params("notifications/message", message) catch { jsonrpc.Error { message: detail, .. } => fail jsonrpc.RpcError.internal_error(detail) }
+    .Some(jsonrpc.encode_notification(note) catch { jsonrpc.Error { message: detail, .. } => fail jsonrpc.RpcError.internal_error(detail) })
+}
+
+/// Sans-I/O emission; only enabled for the feature and this request's explicit level.
+pub fn RequestContext.log(context: RequestContext, message: LoggingMessage) -> Option<str> fails { jsonrpc.RpcError } {
+    if !context.logging_enabled { return .None }
+    encode_request_log(context.logging_level, message)?
+}
+pub fn Server.log<H: Handler>(server: Server<H>, meta: RequestMeta, message: LoggingMessage) -> Option<str> fails { jsonrpc.RpcError } {
+    if !server.features.logging { return .None }
+    encode_request_log(meta.log_level, message)?
+}
+pub fn RequestContext.send_log(context: RequestContext, message: LoggingMessage) needs { stdio.Native } fails { jsonrpc.RpcError, stdio.Error } {
+    if context.is_cancelled() { return }
+    if context.log(message)? is .Some(note) { stdio.send(context.runtime_handle, context.id, note)? }
+}
+
+/// Explicit per-call opt-in/disable; no connection-global level or legacy RPC.
+pub fn Client.request_with_log_level<P: std.Json>(mut c: Client, method: str, params: P, level: Option<LoggingLevel>) -> (jsonrpc.Id, str) needs { schema.Native } fails { jsonrpc.Error } {
+    let value = std.json.Value.parse(std.json.encode(params)) catch { std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidParams, message: "Could not encode params" } }
+    if !value.is_object() { fail jsonrpc.Error { kind: .InvalidParams, message: "MCP params must be an object" } }
+    let metadata = std.json.object()
+    if value.get_view("_meta") is .Some(meta) {
+        if !meta.is_object() { fail jsonrpc.Error { kind: .InvalidParams, message: "_meta must be an object" } }
+        if meta is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "io.modelcontextprotocol/logLevel" { metadata.push(keys[i], values[i]) } } }
+    }
+    if level is .Some(selected) { metadata.push("io.modelcontextprotocol/logLevel", to_value(selected) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }) }
+    let fields = std.json.object()
+    if value is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "_meta" { fields.push(keys[i], values[i]) } } }
+    fields.push("_meta", metadata.finish())
+    c.request(method, fields.finish())?
+}
+
+priv fn validate_received_log(router: NotificationRouter, params: std.json.Value, expected: Option<jsonrpc.Id>) fails { jsonrpc.Error } {
+    validate_logging_message(params) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+    let message = std.json.decode<LoggingMessage>(params.encode()) catch { std.json.Bad { .. } => fail notification_error("Invalid logging notification") }
+    let stream = logging_subscription(params) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+    if expected is .Some(id) && stream is .Some(stream_id) && id != stream_id { fail notification_error("Log stream does not match expected request") }
+    let target = if expected.is_some() { expected.clone() } else { stream.clone() }
+    for watch in router.watches {
+        if target is .Some(id) && watch.id != id { continue }
+        if stream.is_some() && (!(watch.method == "subscriptions/listen" || watch.method == "events/stream") || !watch.acknowledged) { continue }
+        if stream.is_none() && watch.method == "subscriptions/listen" { continue }
+        if watch.log_level is .Some(minimum) && message.level.severity() >= minimum.severity() { return }
+    }
+    fail notification_error("Log does not match an active request's logging opt-in/level")
+}
+
+/// Use when the transport associates a notification with an originating request.
+/// Generic stdio receipt cannot infer that association from an unscoped log frame.
+pub fn Client.receive_log(c: Client, payload: [u8], originating_request: jsonrpc.Id) -> LoggingMessage fails { jsonrpc.Error } {
+    let .Notification(note) = jsonrpc.parse_message_bytes(payload)? else { fail notification_error("Expected a logging notification") }
+    if note.method != "notifications/message" { fail notification_error("Expected notifications/message") }
+    let params = note.decode_params<std.json.Value>() catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+    validate_received_log(c.routes, params, .Some(originating_request.clone()))?
+    std.json.decode<LoggingMessage>(params.encode()) catch { std.json.Bad { .. } => fail notification_error("Invalid logging message") }
+}

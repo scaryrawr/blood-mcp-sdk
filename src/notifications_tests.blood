@@ -1,0 +1,75 @@
+namespace mcp
+
+test "notification router enforces acknowledgment filters and cancellation" {
+    provide { schema.Native } {
+    let router = NotificationRouter.new()
+    router.register(jsonrpc.Id.int(1), "subscriptions/listen", std.json.Value.parse(r#"{"notifications":{"toolsListChanged":true}}"#)?)?
+    let changed = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}"#
+    assert (try router.receive(changed)).is_err()
+    router.receive(r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1},"notifications":{"toolsListChanged":true}}}"#)?
+    assert router.receive(changed)?.is_some()
+    assert (try router.receive(r#"{"jsonrpc":"2.0","method":"notifications/prompts/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}"#)).is_err()
+    router.finish(jsonrpc.Id.int(1))
+    assert (try router.receive(changed)).is_err()
+    }
+}
+
+test "notification router deduplicates events and retains cursor per stream" {
+    provide { schema.Native } {
+    let router = event_test_router()?
+    router.register(jsonrpc.Id.str("stream"), "events/stream", termination_params("stream-progress"))?
+    router.receive(r#"{"jsonrpc":"2.0","method":"notifications/events/active","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"stream"},"cursor":"start","truncated":false,"heartbeatMs":1000}}"#)?
+    let event = r#"{"jsonrpc":"2.0","method":"notifications/events/event","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"stream"},"eventId":"one","name":"changed","timestamp":"2026-12-23T00:00:00Z","data":{},"cursor":"next"}}"#
+    assert router.receive(event)?.is_some()
+    assert router.receive(event)?.is_none()
+    assert router.cursor(jsonrpc.Id.str("stream")) == .Some("next")
+    }
+}
+
+test "client preserves progress metadata and rejects notifications after completion" {
+    provide { schema.Native } {
+    let c = test_client()
+    let (id, raw) = c.request("tools/call", std.json.Value.parse(r#"{"name":"echo","_meta":{"progressToken":"token"}}"#)?)?
+    assert raw.contains("progressToken")
+    let progress = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"token","progress":1}}"#
+    assert c.receive_notification(progress)?.is_some()
+    assert (try c.receive_notification(progress)).is_err()
+    let response = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), CallToolResult.text("ok")))?
+    c.receive<Empty>(response, id)?
+    assert (try c.receive_notification(progress)).is_err()
+    }
+}
+
+test "client automatically retries MRTR with new ids exact state and bounded rounds" {
+    provide { schema.Native } {
+    let client = test_client()
+    client.set_capability("elicitation", empty_object())?
+    let count: u64 = 0
+    let original = std.json.Value.parse(r#"{"name":"echo"}"#)?
+    let result = client.run<Empty>("tools/call", original, 3,
+        { raw =>
+            let request = jsonrpc.parse_message(raw)?
+            let .Request(request) = request else { fail jsonrpc.Error { kind: .InvalidRequest, message: "Expected request" } }
+            count += 1
+            if count == 1 {
+                jsonrpc.encode_response(jsonrpc.Response.ok_raw(request.id.clone(), r#"{"resultType":"input_required","requestState":"opaque:do-not-interpret","inputRequests":{"one":{"method":"elicitation/create","params":{"mode":"form","message":"Confirm","requestedSchema":{"type":"object","properties":{}}}}}}"#)?)?
+            } else {
+                assert raw.contains("opaque:do-not-interpret")
+                assert raw.contains("inputResponses")
+                assert request.id != jsonrpc.Id.int(1)
+                jsonrpc.encode_response(jsonrpc.Response.ok(request.id.clone(), CallToolResult.text("ok")))?
+            }
+        },
+        { method, _params =>
+            assert method == "elicitation/create"
+            let response = std.json.object()
+            response.push("action", .Str("accept"))
+            response.push("content", empty_object())
+            response.finish()
+        },
+    )?
+    assert result is .Complete(_)
+    assert count == 2
+    assert client.pending_count() == 0
+    }
+}

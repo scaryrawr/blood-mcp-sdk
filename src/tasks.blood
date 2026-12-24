@@ -1,0 +1,257 @@
+namespace mcp.tasks
+
+pub const ID: str = "io.modelcontextprotocol/tasks"
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+pub enum Status { Working, InputRequired, Completed, Failed, Cancelled }
+
+/// Shared task fields. A creation handle may omit status-specific details;
+/// tasks/get, persisted tasks, and status notifications require a DetailedTask.
+@std.Json(rename_all: "camelCase")
+pub struct Task {
+    pub task_id: str,
+    pub status: Status,
+    pub created_at: str,
+    pub last_updated_at: str,
+    pub ttl_ms: Option<u64>,
+    @std.Json(omit_empty)
+    pub poll_interval_ms: Option<u64> = .Some(1000),
+    @std.Json(omit_empty)
+    pub status_message: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub input_requests: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub result: Option<std.json.Value> = .None,
+    @std.Json(omit_empty)
+    pub error: Option<jsonrpc.RpcError> = .None,
+}
+
+pub fn Status.terminal(status: Status) -> bool {
+    status == .Completed || status == .Failed || status == .Cancelled
+}
+
+/// Shared identity, timestamp, and duration invariants for handles and detailed tasks.
+priv fn validate_base(task: Task) fails { jsonrpc.RpcError } {
+    if task.task_id.is_empty() { fail jsonrpc.RpcError.invalid_params("Task ID must not be empty") }
+    if task.ttl_ms is .Some(ttl) && ttl > MAX_WIRE_DURATION { fail jsonrpc.RpcError.invalid_params("Task ttlMs exceeds the safe integer range") }
+    if task.poll_interval_ms is .Some(interval) && interval > MAX_WIRE_DURATION { fail jsonrpc.RpcError.invalid_params("Task pollIntervalMs exceeds the safe integer range") }
+    let _ = std.time.parse_rfc3339(task.created_at) catch { std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("Invalid task creation timestamp") }
+    let _ = std.time.parse_rfc3339(task.last_updated_at) catch { std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("Invalid task update timestamp") }
+}
+
+/// Detailed-task invariants for tasks/get, persistence, and status notifications.
+/// Creation handles use validate_creation and need not include status-specific details.
+pub fn validate(task: Task) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    validate_base(task)?
+    if task.status == .Completed {
+        let .Some(result) = task.result else { fail jsonrpc.RpcError.invalid_params("Completed task must contain a result") }
+        if !result.is_object() { fail jsonrpc.RpcError.invalid_params("Completed task result must be an object") }
+    }
+    if task.status == .Failed && task.error.is_none() { fail jsonrpc.RpcError.invalid_params("Failed task must contain an error") }
+    if task.status == .InputRequired {
+        let .Some(requests) = task.input_requests else { fail jsonrpc.RpcError.invalid_params("Input-required task must contain inputRequests") }
+        mcp.inputs.validate_requests(requests)?
+    }
+}
+
+@derive(std.Json)
+priv struct Record {
+    priv owner: str,
+    priv created_ms: u64,
+    priv task: Task,
+    priv inputs: std.json.Value,
+    // Required on disk: absent history cannot safely be reconstructed after prior replies/withdrawals.
+    priv input_history: std.json.Value,
+}
+
+/// Single-writer task repository. Owners are trusted application principals, NOT clientInfo.
+@derive(std.Json)
+pub struct Store {
+    priv records: Vec<Record> = [],
+    priv next_id: u64 = 1,
+}
+
+pub fn Store.new() -> Store { Store {} }
+
+priv fn Store.index(store: Store, owner: str, id: str, now_ms: u64) -> u64 fails { jsonrpc.RpcError } {
+    for i in 0..store.records.len() {
+        let record = store.records[i]
+        if record.task.task_id == id && record.owner == owner {
+            if record.task.ttl_ms is .Some(ttl) {
+                if now_ms >= record.created_ms && now_ms - record.created_ms >= ttl {
+                    fail jsonrpc.RpcError.invalid_params("Unknown or expired task")
+                }
+            }
+            return i
+        }
+    }
+    fail jsonrpc.RpcError.invalid_params("Unknown or expired task")
+}
+
+pub fn Store.create(mut store: Store, owner: str, now_ms: u64, timestamp: str, ttl_ms: Option<u64>) -> Task fails { jsonrpc.RpcError } {
+    if owner.is_empty() || store.records.len() >= 4096 || store.next_id == std.u64.MAX {
+        fail jsonrpc.RpcError.invalid_params("Task repository limit reached or missing principal")
+    }
+    if ttl_ms is .Some(ttl) && ttl > MAX_WIRE_DURATION { fail jsonrpc.RpcError.invalid_params("Task ttlMs exceeds the safe integer range") }
+    let task = Task { task_id: "task-${store.next_id}", status: .Working,
+        created_at: timestamp.clone(), last_updated_at: timestamp.clone(), ttl_ms }
+    store.next_id += 1
+    store.records.push(Record { owner: owner.clone(), created_ms: now_ms, task: task.clone(),
+        inputs: mcp.empty_object(), input_history: mcp.empty_object() })
+    task
+}
+
+pub fn Store.get(store: Store, owner: str, id: str, now_ms: u64) -> Task fails { jsonrpc.RpcError } {
+    store.records[store.index(owner, id, now_ms)?].task.clone()
+}
+
+priv fn Store.writable(store: Store, owner: str, id: str, now_ms: u64) -> u64 fails { jsonrpc.RpcError } {
+    let index = store.index(owner, id, now_ms)?
+    if store.records[index].task.status.terminal() { fail jsonrpc.RpcError.invalid_params("Task is already terminal") }
+    index
+}
+
+pub fn Store.complete(mut store: Store, owner: str, id: str, now_ms: u64, timestamp: str, result: std.json.Value) fails { jsonrpc.RpcError } {
+    let index = store.writable(owner, id, now_ms)?
+    if !result.is_object() { fail jsonrpc.RpcError.invalid_params("Task result must be an object") }
+    store.records[index].task.status = .Completed
+    store.records[index].task.result = .Some(result.clone())
+    store.records[index].task.input_requests = .None
+    store.records[index].task.last_updated_at = timestamp.clone()
+}
+
+pub fn Store.fail_task(mut store: Store, owner: str, id: str, now_ms: u64, timestamp: str, error: jsonrpc.RpcError) fails { jsonrpc.RpcError } {
+    let index = store.writable(owner, id, now_ms)?
+    store.records[index].task.status = .Failed
+    store.records[index].task.error = .Some(error.clone())
+    store.records[index].task.input_requests = .None
+    store.records[index].task.last_updated_at = timestamp.clone()
+}
+
+pub fn Store.request_input(mut store: Store, owner: str, id: str, now_ms: u64, timestamp: str, requests: std.json.Value) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let index = store.writable(owner, id, now_ms)?
+    mcp.inputs.validate_requests(requests)?
+    let history = extend_input_history(store.records[index], requests)?
+    // All shape, lifetime binding, and limit checks completed before any live mutation.
+    store.records[index].input_history = move history
+    store.records[index].task.status = .InputRequired
+    store.records[index].task.input_requests = .Some(requests.clone())
+    store.records[index].task.last_updated_at = timestamp.clone()
+}
+
+pub fn Store.update(mut store: Store, owner: str, id: str, now_ms: u64, timestamp: str, responses: std.json.Value) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let index = store.index(owner, id, now_ms)?
+    if !responses.is_object() { fail jsonrpc.RpcError.invalid_params("inputResponses must be an object") }
+    if store.records[index].task.status != .InputRequired { return }
+    let outstanding = store.records[index].task.input_requests.clone().unwrap_or(mcp.empty_object())
+    mcp.inputs.validate_responses(outstanding, responses)?
+    let remaining = std.json.object()
+    let accepted = std.json.object()
+    let answered: u64 = 0
+    if store.records[index].inputs is .Object { keys, values } {
+        for i in 0..keys.len() { accepted.push(keys[i], values[i]) }
+    }
+    if outstanding is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if responses.get_view(keys[i]) is .Some(response) {
+                accepted.push(keys[i], response.to_owned())
+                answered += 1
+            }
+            else { remaining.push(keys[i], values[i]) }
+        }
+    }
+    if answered == 0 { return }
+    let remaining = remaining.finish()
+    store.records[index].inputs = accepted.finish()
+    store.records[index].task.input_requests = if remaining.len() == 0 { .None } else { .Some(remaining.clone()) }
+    if remaining.len() == 0 { store.records[index].task.status = .Working }
+    store.records[index].task.last_updated_at = timestamp.clone()
+}
+
+pub fn Store.inputs(store: Store, owner: str, id: str, now_ms: u64) -> std.json.Value fails { jsonrpc.RpcError } {
+    store.records[store.index(owner, id, now_ms)?].inputs.clone()
+}
+
+pub fn Store.cancel(mut store: Store, owner: str, id: str, now_ms: u64, timestamp: str) fails { jsonrpc.RpcError } {
+    let index = store.index(owner, id, now_ms)?
+    if !store.records[index].task.status.terminal() {
+        store.records[index].task.status = .Cancelled
+        store.records[index].task.input_requests = .None
+        store.records[index].task.last_updated_at = timestamp.clone()
+    }
+}
+
+pub fn Store.prune(mut store: Store, now_ms: u64) {
+    store.records.retain { record =>
+        if record.task.ttl_ms is .Some(ttl) { now_ms < record.created_ms || now_ms - record.created_ms < ttl }
+        else { true }
+    }
+}
+
+/// Transactional in-memory publication: persist a private copy before committing it to the caller.
+/// Use this for task creation BEFORE returning its handle, and for every later mutation.
+pub fn Store.transact<T>(mut store: Store, path: str, edit: (mut Store) -> T fails E) -> T needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let next = store.clone()
+    let result = edit(mut next)?
+    next.save(path)?
+    store = move next
+    result
+}
+
+pub fn Store.save(store: Store, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    try { file.write_all(std.json.encode(store))? } catch {
+        std.sys.IoError { kind, path: failed_path } => {
+            std.sys.AtomicFile.abort(move file)
+            fail std.sys.IoError { kind, path: failed_path }
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}
+
+pub fn Store.load(path: str) -> Store needs { std.sys.Fs, mcp.schema.Native } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.internal_error("Invalid task store UTF-8"),
+        _ => ?,
+    }
+    let store = std.json.decode<Store>(text) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("Invalid or legacy task store; each record requires input_history"),
+    }
+    if store.records.len() > 4096 || store.next_id == 0 { fail jsonrpc.RpcError.internal_error("Invalid task store limits") }
+    for record in store.records {
+        validate(record.task)?
+        validate_input_history(record)?
+    }
+    store
+}
+
+/// Validates a creation handle before serializing it, including any optional details.
+pub fn creation_result(task: Task) -> std.json.Value needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    validate_creation(task)?
+    let value = mcp.to_value(task)?
+    let fields = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push(keys[i], values[i]) }
+    }
+    fields.push("resultType", .Str("task"))
+    fields.finish()
+}
+
+/// Wire routing. Authorization is checked on EVERY operation using a trusted principal.
+pub fn Store.handle(mut store: Store, context: mcp.RequestContext, owner: str, now_ms: u64, timestamp: str) -> std.json.Value needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let id = mcp.string_argument(context.params, "taskId")?
+    match context.method {
+        "tasks/get" => mcp.to_value(store.get(owner, id, now_ms)?)?,
+        "tasks/cancel" => {
+            store.cancel(owner, id, now_ms, timestamp)?
+            mcp.empty_object()
+        },
+        "tasks/update" => {
+            let responses = context.params.get("inputResponses") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Missing inputResponses") }
+            store.update(owner, id, now_ms, timestamp, responses)?
+            mcp.empty_object()
+        },
+        _ => fail jsonrpc.RpcError.method_not_found(),
+    }
+}

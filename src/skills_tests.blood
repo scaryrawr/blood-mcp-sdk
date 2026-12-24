@@ -1,0 +1,45 @@
+namespace mcp.skills
+
+priv fn sample() -> str {
+    "---\nname: review\ndescription: Review a change\nmetadata:\n  owner: team\nallowed-tools: [read, search]\n---\n# Review\nRead references/checklist.md.\n"
+}
+
+test "skills publish complete manifests preserve frontmatter and verify origin bound content" {
+    provide { mcp.schema.Native } {
+        let catalog = Catalog.new()
+        let entry = catalog.register("skill://review", [File.text("SKILL.md", sample()), File.text("references/checklist.md", "Check tests.\n")])?
+        assert entry.frontmatter.get_view("metadata").is_some()
+        assert entry.frontmatter.get_view("allowed-tools").is_some()
+        let files = std.json.decode<Vec<ManifestFile>>(entry.resources.encode())?
+        assert files.len() == 2
+        assert files[0].digest.starts_with("sha256:")
+        assert files[0].size == sample().len()
+        assert catalog.get("skill://review/SKILL.md")?.uri == entry.uri
+        let approval = Approval.new("trusted-host-label", entry)?
+        approval.verify("trusted-host-label", "skill://review/SKILL.md", sample())?
+        assert (try approval.verify("other-server", "skill://review/SKILL.md", sample())).is_err()
+        assert (try approval.verify("trusted-host-label", "skill://review/SKILL.md", "tampered")).is_err()
+        assert (try approval.resolve("../outside")).is_err()
+        assert approval.resolve("references/checklist.md")? == "skill://review/references/checklist.md"
+        let children = catalog.directory("skill://review")?
+        assert children.len() == 2
+        assert catalog.directory("skill://review/references")?.len() == 1
+        assert catalog.read("skill://review/SKILL.md")?.is_object()
+    }
+}
+
+test "skills reject traversal missing frontmatter duplicates and mismatched parent names" {
+    provide { mcp.schema.Native } {
+        let catalog = Catalog.new()
+        assert (try catalog.register("skill://wrong", [File.text("SKILL.md", sample())])).is_err()
+        assert (try catalog.register("skill://review", [File.text("SKILL.md", "# no frontmatter")])).is_err()
+        assert (try catalog.register("skill://review", [File.text("SKILL.md", sample()), File.text("../outside", "bad")])).is_err()
+        assert (try frontmatter("---\nname: one\nname: two\ndescription: test\n---\n")).is_err()
+    }
+}
+
+test "skill SHA256 is interoperable with standard digest vectors" {
+    provide { mcp.schema.Native } {
+        assert mcp.schema.sha256("abc")? == "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}

@@ -1,0 +1,288 @@
+namespace mcp
+
+priv fn logging_params(level: std.json.Value) -> std.json.Value {
+    let meta = control_field(empty_object(), "io.modelcontextprotocol/logLevel", .Some(level.clone()))
+    control_field(empty_object(), "_meta", .Some(meta))
+}
+priv fn logging_note(params: std.json.Value) -> str fails { jsonrpc.Error } {
+    jsonrpc.encode_notification(jsonrpc.Notification.with_params("notifications/message", params)?)?
+}
+priv fn logging_body(level: str, data: std.json.Value) -> std.json.Value {
+    let params = control_field(empty_object(), "level", .Some(.Str(level.clone())))
+    control_field(params, "data", .Some(data.clone()))
+}
+
+test "invalid per request log levels are rejected before client IDs pending state or routes" {
+    provide { schema.Native } {
+        let c = test_client()
+        let control = test_client()
+        for raw in ["null", "false", "42", "[]", "{}", r#""verbose""#, r#""WARN""#] {
+            let result = try c.request("tools/list", logging_params(std.json.Value.parse(raw)?))
+            assert result is .Err(error) && error.kind == .InvalidParams
+            assert c.pending_count() == 0 && c.routes.watches.is_empty()
+        }
+        let (actual, raw) = c.list_tools()?
+        let (expected, control_raw) = control.list_tools()?
+        assert actual == expected && raw == control_raw
+    }
+}
+test "invalid log level metadata fails server dispatch before operation callbacks even without logging support" {
+    provide { schema.Native } {
+        let server = test_server()
+        let calls: u64 = 0
+        for raw in ["null", "false", "42", r#""verbose""#] {
+            let meta = to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object() })?
+            let meta = control_field(meta, "io.modelcontextprotocol/logLevel", .Some(std.json.Value.parse(raw)?))
+            let params = control_field(std.json.Value.parse(r#"{"name":"echo","arguments":{"text":"ok"}}"#)?, "_meta", .Some(meta))
+            let request = jsonrpc.encode_request(jsonrpc.Request.with_params(jsonrpc.Id.int(31), "tools/call", params)?)?
+            let .Some(reply) = server.handle_with(request) { _h, _context =>
+                calls += 1
+                .Ok(OperationResult.Tool(CallToolResult.text("must not run")))
+            } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32602
+            assert calls == 0
+        }
+    }
+}
+test "malformed logging notifications are rejected before host dispatch" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (_id, _request) = c.request("tools/list", logging_params(.Str("debug")))?
+        for raw in ["{}", r#"{"level":"info"}"#, r#"{"data":null}"#, r#"{"level":"verbose","data":"x"}"#,
+            r#"{"level":null,"data":"x"}"#, r#"{"level":"info","logger":null,"data":"x"}"#,
+            r#"{"level":"info","logger":1,"data":"x"}"#, r#"{"level":"info","data":{},"_meta":null}"#,
+            r#"{"level":"info","data":{},"_meta":{"bad key":true}}"#,
+            r#"{"level":"info","data":{"x":1,"x":2}}"#] {
+            let rejected = try c.receive_notification(logging_note(std.json.Value.parse(raw)?)?)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1
+        }
+    }
+}
+test "log notifications require an active per request opt in rather than connection history" {
+    provide { schema.Native } {
+        let c = test_client()
+        let note = logging_note(logging_body("warning", .Str("no opt in")))?
+        assert (try c.receive_notification(note)).is_err()
+        let (plain, _request) = c.list_tools()?
+        assert (try c.receive_notification(note)).is_err()
+        let (opted, _request) = c.request("tools/list", logging_params(.Str("debug")))?
+        assert c.receive_notification(note)?.is_some()
+        c.receive<Empty>(envelope_wire(opted, envelope_tools()?)?, opted)?
+        assert (try c.receive_notification(note)).is_err()
+        assert c.pending_count() == 1 && c.cancel(plain, "done")?.is_some()
+    }
+}
+test "typed discovery capabilities retain the optional logging declaration" {
+    let body = declaration_discovery(std.json.Value.parse(r#"{"logging":{}}"#)?)?
+    let result = std.json.decode<DiscoverResult>(body.encode())?
+    assert to_value(result)?.get("capabilities")?.get_view("logging").is_some()
+}
+test "log severity filtering uses immutable levels sent with active requests" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (warning, _request) = c.request("tools/list", logging_params(.Str("warning")))?
+        assert (try c.receive_notification(logging_note(logging_body("info", .Null))?)).is_err()
+        assert c.receive_notification(logging_note(logging_body("warning", .Null))?)?.is_some()
+        let (debug, _request) = c.request("tools/list", logging_params(.Str("debug")))?
+        assert c.receive_notification(logging_note(logging_body("debug", .Null))?)?.is_some()
+        c.receive<Empty>(envelope_wire(debug, envelope_tools()?)?, debug)?
+        assert (try c.receive_notification(logging_note(logging_body("info", .Null))?)).is_err()
+        assert c.pending_count() == 1 && c.cancel(warning, "done")?.is_some()
+    }
+}
+test "invalid logs preserve unrelated subscriptions progress and pending RPC cleanup" {
+    provide { schema.Native } {
+        let c = test_client()
+        let server = strict_server()
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let params = control_field(run_failure_params("logging-other-progress"), "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"logging-other-progress","io.modelcontextprotocol/logLevel":"warning"}"#)?))
+        let (other, _request) = c.request("tools/list", params)?
+        for _i in 0..256 {
+            let invalid = std.json.Value.parse(r#"{"level":"warning","data":{"x":1,"x":2}}"#)?
+            assert (try c.receive_notification(logging_note(invalid)?)).is_err()
+            assert c.pending_count() == 2 && server.subscription_count() == 1
+        }
+        assert c.receive_notification(run_failure_progress("logging-other-progress")?)?.is_some()
+        let frames = server.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)?
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+test "valid opted in log data remains opaque JSON and preserves optional fields" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (_id, _request) = c.request("tools/list", logging_params(.Str("debug")))?
+        for raw in ["null", "false", "0.5", r#""text""#, "[]", r#"{"type":"anything","_meta":false}"#] {
+            let params = logging_body("info", std.json.Value.parse(raw)?)
+            let params = control_field(params, "logger", .Some(.Str("")))
+            let note = logging_note(params)?
+            let .Some(received) = c.receive_notification(note)? else { fail jsonrpc.RpcError.internal_error("Missing log") }
+            assert received.decode_params<std.json.Value>()? == params
+        }
+    }
+}
+
+test "typed logging levels and message codecs preserve all severities null data and empty logger names" {
+    let levels: Vec<LoggingLevel> = [.Debug, .Info, .Notice, .Warning, .Error, .Critical, .Alert, .Emergency]
+    let names = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+    for i in 0..levels.len() {
+        assert std.json.encode(levels[i]) == std.json.encode(names[i]) && levels[i].severity().to_u64() == i
+        let value = LoggingMessage { level: levels[i], data: .Null, logger: .Some(""), meta: .Some(std.json.Value.parse(r#"{"example.test/log":[null,0.5]}"#)?) }
+        value.validate()?
+        let decoded = std.json.decode<LoggingMessage>(std.json.encode(value))?
+        assert decoded.level == levels[i] && decoded.data.is_null() && decoded.logger == .Some("")
+        assert decoded.meta == value.meta
+    }
+    for raw in [r#"{"level":"info"}"#, r#"{"level":"info","data":null,"logger":null}"#, r#"{"level":"info","data":null,"_meta":null}"#] {
+        assert (try std.json.decode<LoggingMessage>(raw)).is_err()
+    }
+}
+
+test "logging capability advertisement is explicit and legacy log level RPC remains absent" {
+    provide { schema.Native } {
+        for enabled in [false, true] {
+            let server = Server.new(Implementation { name: "logging-feature", version: "1" }, Features { logging: enabled }, TestHandler {})
+            let reply = jsonrpc.parse_response(server.handle_str(test_request("server/discover", "{}")?) ?? "")?.decode_result<DiscoverResult>()?
+            assert reply.capabilities.logging.is_some() == enabled
+            let legacy = jsonrpc.parse_response(server.handle_str(test_request("logging/setLevel", r#"{"level":"debug"}"#)?) ?? "")?.error()
+            assert legacy is .Some(error) && error.code == -32601
+        }
+    }
+}
+
+test "server logging emission requires feature and per request opt in with every severity threshold" {
+    let levels: Vec<LoggingLevel> = [.Debug, .Info, .Notice, .Warning, .Error, .Critical, .Alert, .Emergency]
+    let disabled = test_server()
+    let enabled = Server.new(Implementation { name: "logging", version: "1" }, Features { logging: true }, TestHandler {})
+    let absent = RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object() }
+    assert enabled.log(absent, LoggingMessage { level: .Emergency, data: .Str("no opt in") })?.is_none()
+    for minimum in levels {
+        let meta = RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object(), log_level: .Some(minimum) }
+        for severity in levels {
+            let message = LoggingMessage { level: severity, data: .Null }
+            assert disabled.log(meta, message)?.is_none()
+            let emitted = enabled.log(meta, message)?
+            assert emitted.is_some() == (severity.severity() >= minimum.severity())
+            if emitted is .Some(wire) {
+                let .Notification(note) = jsonrpc.parse_message(wire)? else { fail jsonrpc.RpcError.internal_error("Missing log notification") }
+                assert note.method == "notifications/message" && note.decode_params<LoggingMessage>()?.data.is_null()
+            }
+        }
+    }
+}
+
+test "request context logging is gated by server feature and captures typed request metadata" {
+    provide { schema.Native } {
+        for enabled in [false, true] {
+            let server = Server.new(Implementation { name: "context-log", version: "1" }, Features { tools: true, logging: enabled }, TestHandler {})
+            let c = test_client()
+            let (id, request) = c.request_with_log_level("tools/call", CallToolParams { name: "echo", arguments: .Some(std.json.Value.parse(r#"{"text":"ok"}"#)?) }, .Some(.Warning))?
+            let emitted: Vec<str> = []
+            let .Some(reply) = server.handle_with(request) { _h, context => try {
+                assert context.meta.log_level == .Some(LoggingLevel.Warning)
+                assert context.log(LoggingMessage { level: .Info, data: .Str("filtered") })?.is_none()
+                if context.log(LoggingMessage { level: .Warning, data: .Str("sent"), logger: .Some("unit") })? is .Some(note) { emitted.push(note) }
+                OperationResult.Tool(CallToolResult.text("ok"))
+            } } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert emitted.len() == if enabled { 1 } else { 0 }
+            if enabled { assert c.receive_log(emitted[0], id)?.logger == .Some("unit") }
+            assert c.receive<CallToolResult>(reply, id)? is .Complete(_)
+            if enabled { assert (try c.receive_log(emitted[0], id)).is_err() }
+        }
+    }
+}
+
+test "typed log request helper can override or remove one call opt in without sticky settings" {
+    provide { schema.Native } {
+        let c = test_client()
+        let original = logging_params(.Str("debug"))
+        let (disabled, wire) = c.request_with_log_level("tools/list", original, .None)?
+        let .Request(request) = jsonrpc.parse_message(wire)? else { fail jsonrpc.RpcError.internal_error("Missing request") }
+        assert request.decode_params<std.json.Value>()?.get("_meta")?.get_view("io.modelcontextprotocol/logLevel").is_none()
+        let (warning, wire) = c.request_with_log_level("tools/list", original, .Some(.Warning))?
+        let .Request(request) = jsonrpc.parse_message(wire)? else { fail jsonrpc.RpcError.internal_error("Missing request") }
+        assert request.decode_params<std.json.Value>()?.get("_meta")?.get("io.modelcontextprotocol/logLevel")?.as_str() == .Some("warning")
+        let (debug, _wire) = c.request_with_log_level("tools/list", empty_object(), .Some(.Debug))?
+        let note = logging_note(logging_body("info", .Null))?
+        assert c.receive_notification(note)?.is_some()
+        assert (try c.receive_log(note, warning)).is_err()
+        assert (try c.receive_log(note, disabled)).is_err()
+        assert c.receive_log(note, debug)?.level == .Info
+        assert c.cancel(disabled, "done")?.is_some() && c.cancel(warning, "done")?.is_some() && c.cancel(debug, "done")?.is_some()
+    }
+}
+
+test "logging subscription metadata requires an acknowledged opted in matching stream" {
+    provide { schema.Native } {
+        let c = test_client()
+        let server = strict_server()
+        let (listen, request) = c.request_with_log_level("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } }, .Some(.Warning))?
+        let metadata = control_field(empty_object(), "io.modelcontextprotocol/subscriptionId", .Some(to_value(listen)?))
+        let params = control_field(logging_body("warning", .Null), "_meta", .Some(metadata))
+        let note = logging_note(params)?
+        assert (try c.receive_notification(note)).is_err()
+        c.receive_notification(server.handle_str(request) ?? "")?
+        assert c.receive_notification(note)?.is_some() && c.receive_log(note, listen)?.data.is_null()
+        assert (try c.receive_notification(logging_note(logging_body("warning", .Null))?)).is_err()
+        let (ordinary, _request) = c.request_with_log_level("tools/list", empty_object(), .Some(.Debug))?
+        assert (try c.receive_log(note, ordinary)).is_err()
+        let forged_meta = control_field(empty_object(), "io.modelcontextprotocol/subscriptionId", .Some(to_value(ordinary)?))
+        assert (try c.receive_notification(logging_note(control_field(params, "_meta", .Some(forged_meta)))?)).is_err()
+        assert c.pending_count() == 2 && server.subscription_count() == 1
+        assert c.cancel(ordinary, "done")?.is_some() && c.cancel(listen, "done")?.is_some()
+    }
+}
+
+test "invalid typed log metadata and opaque data ambiguity fail before emission" {
+    let server = Server.new(Implementation { name: "invalid-log", version: "1" }, Features { logging: true }, TestHandler {})
+    let meta = RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object(), log_level: .Some(.Debug) }
+    let invalid: Vec<LoggingMessage> = [LoggingMessage { level: .Info, data: .Null, meta: .Some(.Null) },
+        LoggingMessage { level: .Info, data: .Null, meta: .Some(std.json.Value.parse(r#"{"bad key":true}"#)?) },
+        LoggingMessage { level: .Info, data: std.json.Value.parse(r#"{"x":1,"x":2}"#)? }]
+    for message in invalid {
+        assert (try message.validate()).is_err()
+        assert (try server.log(meta, message)).is_err()
+    }
+}
+
+test "logging payload and metadata enforce bounded validation without interpreting data keys" {
+    let nodes: Vec<std.json.Value> = []
+    for _i in 0..32_765 { nodes.push(.Null) }
+    LoggingMessage { level: .Info, data: .List(nodes.items.clone()) }.validate()?
+    nodes.push(.Null)
+    assert (try LoggingMessage { level: .Info, data: .List(nodes.items) }.validate()).is_err()
+    let text = "x"
+    for _i in 0..20 { text.push(text.clone()) }
+    let overhead = std.json.encode(LoggingMessage { level: .Info, data: .Str("") }).len()
+    LoggingMessage { level: .Info, data: .Str(text[..1_048_576 - overhead].clone()) }.validate()?
+    assert (try LoggingMessage { level: .Info, data: .Str(text[..1_048_577 - overhead].clone()) }.validate()).is_err()
+    let at: u64 = 0
+    assert (try std.Json.from_json_at<LoggingMessage>(std.bytes.of_str(r#"{"level":"info","data":{}}"#), mut at, 127)).is_err()
+}
+
+test "callback metadata edits cannot enable logging or lower the captured request threshold" {
+    provide { schema.Native } {
+        let server = Server.new(Implementation { name: "logging-snapshot", version: "1" }, Features { tools: true, logging: true }, TestHandler {})
+        let c = test_client()
+        let params = CallToolParams { name: "echo", arguments: .Some(std.json.Value.parse(r#"{"text":"ok"}"#)?) }
+        let (plain, request) = c.request_with_log_level("tools/call", params, .None)?
+        let .Some(reply) = server.handle_with(request) { _h, context => try {
+            context.meta.log_level = .Some(.Debug)
+            assert context.log(LoggingMessage { level: .Emergency, data: .Null })?.is_none()
+            OperationResult.Tool(CallToolResult.text("ok"))
+        } } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        c.receive<CallToolResult>(reply, plain)?
+        let (warning, request) = c.request_with_log_level("tools/call", params, .Some(.Warning))?
+        let .Some(reply) = server.handle_with(request) { _h, context => try {
+            context.meta.log_level = .Some(.Debug)
+            assert context.log(LoggingMessage { level: .Info, data: .Null })?.is_none()
+            assert context.log(LoggingMessage { level: .Warning, data: .Null })?.is_some()
+            OperationResult.Tool(CallToolResult.text("ok"))
+        } } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        c.receive<CallToolResult>(reply, warning)?
+        assert c.pending_count() == 0
+    }
+}

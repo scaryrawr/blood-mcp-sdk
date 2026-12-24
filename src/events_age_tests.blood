@@ -1,0 +1,176 @@
+namespace mcp.events
+
+priv fn age_journal(capacity: u64) -> Journal needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let journal = Journal.new(capacity)?
+    journal.register(EventType { name: "changed", description: "changes", input_schema: mcp.object_schema(), payload_schema: mcp.empty_object() })?
+    journal
+}
+
+priv fn age_event(id: str, timestamp: str) -> Occurrence {
+    Occurrence { event_id: id.clone(), name: "changed", timestamp: timestamp.clone(), data: mcp.empty_object() }
+}
+
+priv fn age_note_params(message: str) -> std.json.Value fails { std.json.Bad, NotFound } {
+    std.json.Value.parse(message)?.get("params")?
+}
+
+test "poll replay ages delayed ingestion by occurrence timestamp not arrival time" {
+    provide { mcp.schema.Native } {
+        let journal = age_journal(10)?
+        let start = journal.poll(PollParams { name: "changed" }, 10_000) { _args, _event => true }?.cursor
+        // All four arrive now; occurrence order is deliberately not timestamp order.
+        journal.append(age_event("old-delayed", "1970-01-01T00:00:01Z"), 10_000)?
+        journal.append(age_event("recent", "1970-01-01T00:00:09.250Z"), 10_000)?
+        journal.append(age_event("old-out-of-order", "1970-01-01T00:00:03Z"), 10_000)?
+        journal.append(age_event("boundary", "1970-01-01T00:00:09Z"), 10_000)?
+        let result = journal.poll(PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(1000) }, 10_000) { _args, _event => true }?
+        assert result.truncated
+        assert result.events.len() == 2
+        assert result.events[0].event_id == "recent"
+        assert result.events[1].event_id == "boundary"
+        assert !result.has_more
+        let next = journal.poll(PollParams { name: "changed", cursor: result.cursor.clone(), max_age_ms: .Some(1000) }, 10_000) { _args, _event => true }?
+        assert next.events.is_empty()
+        assert !next.truncated
+        let unlimited = journal.poll(PollParams { name: "changed", cursor: start.clone() }, 10_000) { _args, _event => true }?
+        assert unlimited.events.len() == 4
+        // Rehydration must not change freshness or reinterpret the audit arrival field.
+        let restored = Journal.restore(journal.snapshot())?
+        let replay = restored.poll(PollParams { name: "changed", cursor: start, max_age_ms: .Some(1000) }, 10_000) { _args, _event => true }?
+        assert replay.events.len() == 2
+        assert replay.truncated
+    }
+}
+
+test "poll replay timestamp cutoff honors offsets fractions and exact age boundaries" {
+    provide { mcp.schema.Native } {
+        let journal = age_journal(10)?
+        let start = journal.poll(PollParams { name: "changed" }, 10_000) { _args, _event => true }?.cursor
+        journal.append(age_event("offset-boundary", "1970-01-01T01:00:09+01:00"), 10_000)?
+        journal.append(age_event("just-too-old", "1970-01-01T00:00:08.999999999Z"), 10_000)?
+        journal.append(age_event("newer", "1970-01-01T00:00:09.000000001Z"), 10_000)?
+        journal.append(age_event("future", "1970-01-01T00:00:10.001Z"), 10_000)?
+        let result = journal.poll(PollParams { name: "changed", cursor: start, max_age_ms: .Some(1000) }, 10_000) { _args, _event => true }?
+        assert result.events.len() == 3
+        assert result.events[0].event_id == "offset-boundary"
+        assert result.events[1].event_id == "newer"
+        assert result.events[2].event_id == "future"
+        assert result.truncated
+    }
+}
+
+test "poll replay handles pre epoch timestamps zero age and unsigned clock limits" {
+    provide { mcp.schema.Native } {
+        let journal = age_journal(10)?
+        let start = journal.poll(PollParams { name: "changed" }, 0) { _args, _event => true }?.cursor
+        journal.append(age_event("before", "1969-12-31T23:59:59.998999999Z"), 0)?
+        journal.append(age_event("boundary", "1969-12-31T23:59:59.999Z"), 0)?
+        journal.append(age_event("submillisecond", "1969-12-31T23:59:59.999999999Z"), 0)?
+        journal.append(age_event("epoch", "1970-01-01T00:00:00Z"), 0)?
+        let bounded = journal.poll(PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(1) }, 0) { _args, _event => true }?
+        assert bounded.events.len() == 3
+        assert bounded.events[0].event_id == "boundary"
+        let zero = journal.poll(PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(0) }, 0) { _args, _event => true }?
+        assert zero.events.len() == 1
+        assert zero.events[0].event_id == "epoch"
+        let all = journal.poll(PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(std.u64.MAX) }, 0) { _args, _event => true }?
+        assert all.events.len() == 4
+        let expired = journal.poll(PollParams { name: "changed", cursor: start, max_age_ms: .Some(0) }, std.u64.MAX) { _args, _event => true }?
+        assert expired.events.is_empty()
+        assert expired.truncated
+    }
+}
+
+test "push replay excludes delayed old occurrences and fixes age floor when opened" {
+    provide { mcp.schema.Native } {
+        let journal = age_journal(10)?
+        let start = journal.poll(PollParams { name: "changed" }, 10_000) { _args, _event => true }?.cursor
+        journal.append(age_event("old-delayed", "1970-01-01T00:00:01Z"), 10_000)?
+        journal.append(age_event("fresh-at-open", "1970-01-01T00:00:09.250Z"), 10_000)?
+        let streams = Streams.new()
+        let active = streams.open(journal, jsonrpc.Id.int(1), PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(1000) }, 10_000, 1000)?
+        let params = age_note_params(active)?
+        assert params.get("truncated")?.as_bool() == .Some(true)
+        assert params.get("cursor")?.as_str() != start
+        // Pump later: replay freshness is measured at open, not at delivery/ingestion.
+        let messages = streams.pump(journal, 20_000) { _args, _event => true }?
+        assert messages.len() == 1
+        assert age_note_params(messages[0])?.get("eventId")?.as_str() == .Some("fresh-at-open")
+        assert !messages[0].contains("old-delayed")
+        // The replay ceiling must not become an age filter on subsequent live arrivals.
+        journal.append(age_event("live-delayed", "1970-01-01T00:00:01Z"), 20_001)?
+        let live = streams.pump(journal, 20_001) { _args, _event => true }?
+        assert live.len() == 1
+        assert age_note_params(live[0])?.get("eventId")?.as_str() == .Some("live-delayed")
+    }
+}
+
+test "push replay advances past an entirely expired backlog without repeated gaps" {
+    provide { mcp.schema.Native } {
+        let journal = age_journal(10)?
+        let start = journal.poll(PollParams { name: "changed" }, 10_000) { _args, _event => true }?.cursor
+        journal.append(age_event("old", "1970-01-01T00:00:01Z"), 10_000)?
+        let streams = Streams.new()
+        let active = streams.open(journal, jsonrpc.Id.int(1), PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(1000) }, 10_000, 1000)?
+        assert age_note_params(active)?.get("truncated")?.as_bool() == .Some(true)
+        assert age_note_params(active)?.get("cursor")?.as_str() != start
+        assert streams.pump(journal, 10_001) { _args, _event => true }?.is_empty()
+        let heartbeat = streams.pump(journal, 11_000) { _args, _event => true }?
+        assert heartbeat.len() == 1
+        assert heartbeat[0].contains("notifications/events/heartbeat")
+        assert !heartbeat[0].contains("notifications/events/active")
+    }
+}
+
+test "null cursor push ignores max age for subsequent live delayed occurrences" {
+    provide { mcp.schema.Native } {
+        let journal = age_journal(10)?
+        journal.append(age_event("before-subscription", "1970-01-01T00:00:01Z"), 10_000)?
+        let streams = Streams.new()
+        let active = streams.open(journal, jsonrpc.Id.int(1), PollParams { name: "changed", max_age_ms: .Some(0) }, 10_000, 1000)?
+        assert age_note_params(active)?.get("truncated")?.as_bool() == .Some(false)
+        journal.append(age_event("live", "1970-01-01T00:00:01Z"), 10_001)?
+        let messages = streams.pump(journal, 10_001) { _args, _event => true }?
+        assert messages.len() == 1
+        assert age_note_params(messages[0])?.get("eventId")?.as_str() == .Some("live")
+    }
+}
+
+test "malformed occurrence timestamps cannot evict data advance cursors or enter poll and push replay" {
+    provide { mcp.schema.Native } {
+        let journal = age_journal(1)?
+        let start = journal.poll(PollParams { name: "changed" }, 5000) { _args, _event => true }?.cursor
+        journal.append(age_event("valid", "1970-01-01T00:00:04Z"), 5000)?
+        let streams = Streams.new()
+        streams.open(journal, jsonrpc.Id.int(1), PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(1000) }, 5000, 1000)?
+        assert streams.pump(journal, 5000) { _args, _event => true }?.len() == 1
+        let before = journal.snapshot()
+        for timestamp in ["", "not-a-date", "2026-02-30T00:00:00Z", "2026-12-23T00:00:00", "2026-12-23T00:00:00+25:00", "2026-12-23T00:00:00Ztrailing"] {
+            let result = try journal.append(age_event("invalid", timestamp), 5001)
+            assert result is .Err(error) && error.code == -32602
+            assert journal.snapshot() == before
+            let poll = journal.poll(PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(1000) }, 5000) { _args, _event => true }?
+            assert poll.events.len() == 1
+            assert poll.events[0].event_id == "valid"
+            assert streams.pump(journal, 5001) { _args, _event => true }?.is_empty()
+        }
+    }
+}
+
+test "malformed timestamps in snapshots and replay state fail closed for poll and push" {
+    provide { mcp.schema.Native } {
+        let journal = age_journal(10)?
+        let start = journal.poll(PollParams { name: "changed" }, 5000) { _args, _event => true }?.cursor
+        journal.append(age_event("valid", "1970-01-01T00:00:04Z"), 5000)?
+        let corrupt = journal.snapshot().replace("1970-01-01T00:00:04Z", "malformed")
+        assert (try Journal.restore(corrupt)).is_err()
+        // Exercise defensive read-side validation even for an internally corrupted journal.
+        journal.entries[0].event.timestamp = "malformed"
+        let polled = try journal.poll(PollParams { name: "changed", cursor: start.clone(), max_age_ms: .Some(1000) }, 5000) { _args, _event => true }
+        assert polled is .Err(error) && error.code == -32602
+        let streams = Streams.new()
+        let opened = try streams.open(journal, jsonrpc.Id.int(1), PollParams { name: "changed", cursor: start, max_age_ms: .Some(1000) }, 5000, 1000)
+        assert opened is .Err(error) && error.code == -32602
+        assert streams.streams.is_empty()
+    }
+}

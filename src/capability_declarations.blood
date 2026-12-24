@@ -1,0 +1,138 @@
+namespace mcp
+
+priv fn capability_object(value: std.json.Value) fails { jsonrpc.RpcError } {
+    let .Object { keys, .. } = value else { fail jsonrpc.RpcError.invalid_params("Capability declaration/settings must be an object") }
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(keys[i].clone()) }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { fail jsonrpc.RpcError.invalid_params("Duplicate capability declaration/settings field") }
+    }
+}
+
+// Bound local configuration as well as remote JSON; do not retain ambiguous data
+// even in future fields which this protocol revision otherwise leaves opaque.
+priv fn capability_tree(value: std.json.Value, depth: u64, mut remaining: u64) fails { jsonrpc.RpcError } {
+    if depth > 64 || remaining == 0 { fail jsonrpc.RpcError.invalid_params("Capability declaration exceeds validation limits") }
+    remaining -= 1
+    if value is .Object { values, .. } {
+        capability_object(value)?
+        for i in 0..values.len() { capability_tree(values[i], depth + 1, mut remaining)? }
+    } else if value is .List(items) {
+        for i in 0..items.len() { capability_tree(items[i], depth + 1, mut remaining)? }
+    }
+}
+
+priv fn capability_document(value: std.json.Value) fails { jsonrpc.RpcError } {
+    capability_object(value)?
+    let remaining: u64 = 65_536
+    capability_tree(value, 0, mut remaining)?
+    if value.encode().len() > 1_048_576 { fail jsonrpc.RpcError.invalid_params("Capability declaration exceeds byte limit") }
+}
+
+priv fn capability_object_field(value: std.json.Value, field: str) fails { jsonrpc.RpcError } {
+    if value.get_view(field) is .Some(settings) { capability_object(settings.to_owned())? }
+}
+
+priv fn capability_bool_field(value: std.json.Value, field: str) fails { jsonrpc.RpcError } {
+    if value.get_view(field) is .Some(flag) && flag.as_bool().is_none() {
+        fail jsonrpc.RpcError.invalid_params("Capability $field must be a boolean")
+    }
+}
+
+priv fn capability_alpha(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+}
+
+priv fn capability_alnum(byte: u8) -> bool { capability_alpha(byte) || (byte >= '0' && byte <= '9') }
+
+// Core MetaObject grammar with the prefix mandatory for extension identifiers.
+// Reverse DNS is a SHOULD, not a requirement; an empty name is explicitly valid.
+priv fn valid_extension_id(id: str) -> bool {
+    let slash = id.find("/") catch { NotFound => return false }
+    if slash == 0 { return false }
+    let prefix = id[..slash].clone()
+    for label in prefix.split(".") {
+        if label.is_empty() || !capability_alpha(label.byte(0)) || !capability_alnum(label.byte(label.len() - 1)) { return false }
+        for byte in std.bytes.of_str(label) { if !capability_alnum(byte) && byte != '-' { return false } }
+    }
+    let name = id[slash + 1..].clone()
+    if !name.is_empty() && (!capability_alnum(name.byte(0)) || !capability_alnum(name.byte(name.len() - 1))) { return false }
+    for byte in std.bytes.of_str(name) { if !capability_alnum(byte) && byte != '-' && byte != '_' && byte != '.' { return false } }
+    true
+}
+
+priv fn validate_extension_settings(id: str, settings: std.json.Value, server: bool) fails { jsonrpc.RpcError } {
+    capability_object(settings)?
+    if !valid_extension_id(id) { fail jsonrpc.RpcError.invalid_params("Invalid extension identifier") }
+    // Unlike the open Events/Skills settings, TasksExtensionCapability explicitly
+    // forbids additional properties in the pinned schema, on either side.
+    if id == tasks.ID && settings.len() != 0 { fail jsonrpc.RpcError.invalid_params("Tasks extension settings must be empty") }
+    if server {
+        if id == events.ID { capability_bool_field(settings, "listChanged")? }
+        if id == skills.ID { capability_bool_field(settings, "directoryRead")? }
+    }
+}
+
+priv fn validate_capability_map(value: std.json.Value, extensions: bool, server: bool) fails { jsonrpc.RpcError } {
+    capability_object(value)?
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if extensions { validate_extension_settings(keys[i], values[i], server)? }
+            else { capability_object(values[i])? }
+        }
+    }
+}
+
+priv fn validate_client_capabilities(value: std.json.Value) fails { jsonrpc.RpcError } {
+    capability_document(value)?
+    for field in ["roots", "sampling", "elicitation"] { capability_object_field(value, field)? }
+    if value.get_view("sampling") is .Some(settings) {
+        let owned = settings.to_owned()
+        for field in ["context", "tools"] { capability_object_field(owned, field)? }
+    }
+    if value.get_view("elicitation") is .Some(settings) {
+        let owned = settings.to_owned()
+        for field in ["form", "url"] { capability_object_field(owned, field)? }
+    }
+    if value.get_view("experimental") is .Some(settings) { validate_capability_map(settings.to_owned(), false, false)? }
+    if value.get_view("extensions") is .Some(settings) { validate_capability_map(settings.to_owned(), true, false)? }
+}
+
+priv fn validate_server_capabilities(value: std.json.Value) fails { jsonrpc.RpcError } {
+    capability_document(value)?
+    for field in ["logging", "completions", "tools", "resources", "prompts"] { capability_object_field(value, field)? }
+    for field in ["tools", "resources", "prompts"] {
+        if value.get_view(field) is .Some(settings) { capability_bool_field(settings.to_owned(), "listChanged")? }
+    }
+    if value.get_view("resources") is .Some(settings) { capability_bool_field(settings.to_owned(), "subscribe")? }
+    if value.get_view("experimental") is .Some(settings) { validate_capability_map(settings.to_owned(), false, true)? }
+    if value.get_view("extensions") is .Some(settings) {
+        validate_capability_map(settings.to_owned(), true, true)?
+        if settings.get_view(skills.ID).is_some() && value.get_view("resources").is_none() {
+            fail jsonrpc.RpcError.invalid_params("Skills require resources support")
+        }
+    }
+}
+
+priv fn local_client_capabilities(value: std.json.Value) fails { jsonrpc.Error } {
+    validate_client_capabilities(value) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+}
+
+priv fn validate_request_capability_metadata(params: std.json.Value) fails { jsonrpc.RpcError } {
+    // Check raw metadata before DTO decoding can discard duplicate _meta or
+    // clientCapabilities members. Standalone routers may omit metadata entirely.
+    capability_object(params)?
+    let remaining: u64 = 32_768
+    core_payload_tree(params, 0, mut remaining)?
+    if params.get_view("_meta") is .Some(meta) {
+        validate_metadata_object(meta.to_owned())?
+        if meta.get_view("io.modelcontextprotocol/logLevel") is .Some(level) { let _ = decode_logging_level(level.to_owned())? }
+        if meta.get_view("io.modelcontextprotocol/clientInfo") is .Some(info) { validate_implementation(info.to_owned())? }
+        if meta.get_view("io.modelcontextprotocol/clientCapabilities") is .Some(declared) {
+            validate_client_capabilities(declared.to_owned())?
+        }
+    }
+}

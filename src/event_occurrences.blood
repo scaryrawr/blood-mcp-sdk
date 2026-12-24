@@ -1,0 +1,34 @@
+namespace mcp
+
+/// A checked occurrence and its unambiguous routing ID. No deduplication/cursor
+/// state may be committed until this preflight and the watch's name check succeed.
+priv struct IncomingOccurrence {
+    priv id: jsonrpc.Id,
+    priv event: events.Occurrence,
+}
+
+priv fn decode_event_occurrence(params: std.json.Value) -> IncomingOccurrence fails { jsonrpc.Error } {
+    let id = event_stream_id(params)?
+    let event = decode_event_data(params)?
+    IncomingOccurrence { id, event }
+}
+
+/// Shared occurrence data validation. Poll data has optional metadata, while
+/// push additionally requires a checked stream ID in decode_event_occurrence.
+priv fn decode_event_data(params: std.json.Value) -> events.Occurrence fails { jsonrpc.Error } {
+    event_frame_object(params, "Event occurrence")?
+    if params.get_view("_meta") is .Some(meta) { event_frame_object(meta, "Event occurrence metadata")? }
+    // Omission and explicit null remain valid, but malformed optional values must
+    // never turn into a no-resume-cursor state through a decoder default.
+    if params.get_view("cursor") is .Some(cursor) {
+        if !cursor.is_null() && !cursor.is_str() { fail notification_error("Event occurrence cursor must be a string or null") }
+    }
+    let event = std.json.decode<events.Occurrence>(params.encode()) catch {
+        std.json.Bad { .. } => fail notification_error("Invalid event occurrence"),
+    }
+    if event.event_id.is_empty() || !event.data.is_object() { fail notification_error("Invalid event occurrence") }
+    let _ = std.time.parse_rfc3339(event.timestamp) catch {
+        std.Malformed { .. } => fail notification_error("Event occurrence timestamp must be valid RFC 3339"),
+    }
+    event
+}

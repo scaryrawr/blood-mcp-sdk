@@ -1,0 +1,307 @@
+namespace mcp
+
+/// Request-local context. Never use self-reported identity or requestState as authorization.
+pub struct RequestContext {
+    pub id: jsonrpc.Id,
+    pub method: str,
+    pub params: std.json.Value,
+    pub meta: RequestMeta,
+    priv last_progress: Option<f64> = .None,
+    pub runtime_handle: u64 = 0,
+    priv logging_enabled: bool = false,
+    priv logging_level: Option<LoggingLevel> = .None,
+}
+
+/// Decode custom request fields, including inputResponses/requestState, without losing metadata.
+pub fn decode_context<T: std.Json>(context: RequestContext) -> T fails { jsonrpc.RpcError } {
+    std.json.decode<T>(context.params.encode()) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid operation parameters"),
+    }
+}
+
+/// Returns the exact opaque state provided by the client, without interpreting it.
+pub fn RequestContext.request_state(context: RequestContext) -> Option<str> {
+    if context.params.get_view("requestState") is .Some(value) { return value.as_str() }
+    .None
+}
+
+pub fn RequestContext.input_responses(context: RequestContext) -> std.json.Value {
+    if context.params.get_view("inputResponses") is .Some(value) { return value.to_owned() }
+    empty_object()
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Progress {
+    pub progress_token: jsonrpc.Id,
+    pub progress: f64,
+    @std.Json(omit_empty)
+    pub total: Option<f64> = .None,
+    @std.Json(omit_empty)
+    pub message: Option<str> = .None,
+}
+
+/// Constructs an opted-in, strictly increasing progress notification for the active request.
+/// The application delivers it on its transport before the terminal response.
+pub fn RequestContext.progress(mut context: RequestContext, value: f64, total: Option<f64>, message: str) -> Option<str> fails { jsonrpc.RpcError } {
+    let .Some(token) = context.meta.progress_token else { return .None }
+    if !value.is_finite() { fail jsonrpc.RpcError.invalid_params("Progress must be finite") }
+    if context.last_progress is .Some(previous) {
+        if value <= previous { fail jsonrpc.RpcError.invalid_params("Progress must increase") }
+    }
+    if total is .Some(n) {
+        if !n.is_finite() { fail jsonrpc.RpcError.invalid_params("Progress total must be finite") }
+    }
+    let note = jsonrpc.Notification.with_params("notifications/progress", Progress {
+        progress_token: token.clone(), progress: value, total,
+        message: if message.is_empty() { .None } else { .Some(message.clone()) },
+    }) catch { jsonrpc.Error { message: detail, .. } => fail jsonrpc.RpcError.internal_error(detail) }
+    let encoded = jsonrpc.encode_notification(note) catch {
+        jsonrpc.Error { message: detail, .. } => fail jsonrpc.RpcError.internal_error(detail),
+    }
+    context.last_progress = .Some(value)
+    .Some(encoded)
+}
+
+priv fn find_tool(tools: Vec<Tool>, name: str) -> Option<Tool> {
+    for tool in tools { if tool.name == name { return .Some(tool.clone()) } }
+    .None
+}
+
+priv fn validate_tool_schema(tool: Tool) needs { schema.Native } fails { jsonrpc.RpcError } {
+    validate_listed_tool(to_value(tool)?) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+    }
+}
+
+pub fn paginate<T: std.Clone>(items: Vec<T>, params: std.json.Value, method: str, size: u64) -> (Vec<T>, Option<str>) fails { jsonrpc.RpcError } {
+    if size == 0 || size > 1000 { fail jsonrpc.RpcError.invalid_params("Page size must be 1..1000") }
+    let offset: u64 = 0
+    if params.get_view("cursor") is .Some(field) {
+        let .Some(cursor) = field.as_str() else { fail jsonrpc.RpcError.invalid_params("cursor must be a string") }
+        let parts = cursor.split(":")
+        if parts.len() != 2 || parts[0] != method { fail jsonrpc.RpcError.invalid_params("Invalid cursor for this method") }
+        offset = std.num.parse_u64(parts[1]) catch {
+            std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("Invalid cursor offset"),
+            std.Overflow { .. } => fail jsonrpc.RpcError.invalid_params("Invalid cursor offset"),
+        }
+        if offset == 0 || offset >= items.len() { fail jsonrpc.RpcError.invalid_params("Expired cursor") }
+    }
+    let end = offset + std.num.min(size, items.len() - offset)
+    (items.slice(offset, end), if end < items.len() { .Some("$method:$end") } else { .None })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct MissingCapabilities {
+    priv required_capabilities: std.json.Value,
+}
+
+/// Requests a capability without assuming anything about earlier requests on the connection.
+pub fn require_capability(capabilities: std.json.Value, name: str) fails { jsonrpc.RpcError } {
+    if capabilities.get_view(name) is .Some(value) {
+        if value.is_object() { return }
+    }
+    let required = std.json.object()
+    required.push(name, empty_object())
+    fail jsonrpc.RpcError.with_data(-32021, "Missing required client capability", MissingCapabilities {
+        required_capabilities: required.finish(),
+    })
+}
+
+priv fn require_elicitation_mode(capabilities: std.json.Value, mode: str) fails { jsonrpc.RpcError } {
+    let supported = if capabilities.get_view("elicitation") is .Some(capability) {
+        // Only the genuinely empty legacy object implies form support. A URL-only
+        // declaration (or malformed/nonempty settings) must not gain form implicitly.
+        if mode == "form" && capability.is_object() && capability.len() == 0 { true }
+        else if capability.get_view(mode) is .Some(settings) { settings.is_object() }
+        else { false }
+    } else { false }
+    if supported { return }
+    let settings = std.json.object()
+    settings.push(mode, empty_object())
+    let required = std.json.object()
+    required.push("elicitation", settings.finish())
+    fail jsonrpc.RpcError.with_data(-32021, "Missing $mode elicitation capability", MissingCapabilities {
+        required_capabilities: required.finish(),
+    })
+}
+
+/// Core MRTR permits empty maps and state-only continuations, unlike input-required tasks.
+/// Validate the entire untrusted batch before capability checks, serialization, or host callbacks.
+priv fn validate_input_required_shape(input: InputRequiredResult) needs { schema.Native } fails { jsonrpc.RpcError } {
+    if input.input_requests.is_none() && input.request_state.is_none() {
+        fail jsonrpc.RpcError.internal_error("input_required needs inputRequests or requestState")
+    }
+    if input.input_requests is .Some(requests) {
+        if !requests.is_object() { fail jsonrpc.RpcError.internal_error("inputRequests must be an object") }
+        if requests.len() > 0 {
+            inputs.validate_requests(requests) catch {
+                jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+            }
+        }
+    }
+}
+
+priv fn validate_input_required(input: InputRequiredResult, meta: RequestMeta) needs { schema.Native } fails { jsonrpc.RpcError } {
+    validate_input_required_shape(input)?
+    if input.input_requests is .Some(requests) {
+        if requests is .Object { values, .. } {
+            for i in 0..values.len() {
+                let method = string_argument(values[i], "method")?
+                let cap = match method {
+                    "elicitation/create" => "elicitation",
+                    "sampling/createMessage" => "sampling",
+                    "roots/list" => "roots",
+                    _ => fail jsonrpc.RpcError.internal_error("Unsupported input request method"),
+                }
+                if method == "sampling/createMessage" {
+                    let params = values[i].get("params") catch { NotFound => fail jsonrpc.RpcError.internal_error("Missing sampling params") }
+                    if params.get_view("tools").is_some() || params.get_view("toolChoice").is_some() {
+                        require_sampling_tools(meta.client_capabilities)?
+                    } else { require_capability(meta.client_capabilities, cap)? }
+                } else { require_capability(meta.client_capabilities, cap)? }
+                if method == "elicitation/create" {
+                    let params = values[i].get("params") catch { NotFound => fail jsonrpc.RpcError.internal_error("Missing elicitation params") }
+                    let mode = if params.get_view("mode") is .Some(value) {
+                        let .Some(mode) = value.as_str() else { fail jsonrpc.RpcError.internal_error("Invalid elicitation mode") }
+                        if mode != "form" && mode != "url" { fail jsonrpc.RpcError.internal_error("Invalid elicitation mode") }
+                        mode
+                    } else { "form" }
+                    require_elicitation_mode(meta.client_capabilities, mode)?
+                }
+            }
+        }
+    }
+}
+
+priv fn execute<H: Handler>(mut s: Server<H>, request: jsonrpc.Request, params: std.json.Value,
+    meta: RequestMeta, mut out: std.bytes.Bytes,
+    invoke: (mut H, mut RequestContext) -> Result<OperationResult, jsonrpc.RpcError> fails E,
+) needs { schema.Native } fails { jsonrpc.RpcError, E } {
+    if params.get_view("inputResponses") is .Some(responses) {
+        if !responses.is_object() { fail jsonrpc.RpcError.invalid_params("inputResponses must be an object") }
+    }
+    if params.get_view("requestState") is .Some(state) {
+        if !state.is_str() { fail jsonrpc.RpcError.invalid_params("requestState must be a string") }
+    }
+    let context = RequestContext { id: request.id.clone(), method: request.method.clone(), params: params.clone(), meta: meta.clone(), runtime_handle: s.runtime_handle, logging_enabled: s.features.logging, logging_level: meta.log_level }
+    let outcome = invoke(mut s.handler, mut context)?
+    let outcome = match move outcome { .Ok(value) => value, .Err(error) => fail error }
+    match outcome {
+        .Tool(result) if request.method == "tools/call" => {
+            result.result = s.result_info()
+            if !result.is_error {
+                let name = string_argument(params, "name")?
+                if find_tool(s.handler.list_tools(), name) is .Some(tool) {
+                    if tool.output_schema is .Some(output) {
+                        let .Some(value) = result.structured_content else { fail jsonrpc.RpcError.internal_error("Tool omitted structuredContent required by outputSchema") }
+                        let valid = schema.validate(output, value) catch { schema.Error { message } => fail jsonrpc.RpcError.internal_error(message) }
+                        if !valid { fail jsonrpc.RpcError.internal_error("Tool output does not satisfy outputSchema") }
+                    }
+                }
+            }
+            encode_checked_result(request.id, request.method, result, mut out)?
+        },
+        .Resource(result) if request.method == "resources/read" => {
+            result.result = s.result_info()
+            encode_checked_result(request.id, request.method, result, mut out)?
+        },
+        .Prompt(result) if request.method == "prompts/get" => {
+            result.result = s.result_info()
+            encode_checked_result(request.id, request.method, result, mut out)?
+        },
+        .Completion(result) if request.method == "completion/complete" => {
+            if result.completion.values.len() > 100 { fail jsonrpc.RpcError.internal_error("Completion exceeds 100 values") }
+            result.result = s.result_info()
+            encode_checked_result(request.id, request.method, result, mut out)?
+        },
+        .InputRequired(input) if request.method == "tools/call" || request.method == "resources/read" || request.method == "prompts/get" => {
+            validate_input_required(input, meta)?
+            input.result_type = .InputRequired
+            input.meta = .Some(ResultMeta { server_info: .Some(s.info.clone()) })
+            encode_checked_result(request.id, request.method, input, mut out)?
+        },
+        .Task(task) if request.method == "tools/call" || request.method == "resources/read" || request.method == "prompts/get" => {
+            s.require_extension(meta, tasks.ID)?
+            if task.input_requests is .Some(requests) {
+                validate_input_required(InputRequiredResult {
+                    result_type: .InputRequired, input_requests: .Some(requests.clone()),
+                }, meta)?
+            }
+            let result = tasks.creation_result(task) catch {
+                jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+            }
+            encode_checked_result(request.id, request.method, result, mut out)?
+        },
+        .Stream(note) if request.method == "events/stream" => {
+            // Validate envelope direction: an extension stream starts with a notification, never a request.
+            let parsed = jsonrpc.parse_message(note) catch { jsonrpc.Error { .. } => fail jsonrpc.RpcError.internal_error("Invalid stream acknowledgment") }
+            let .Notification(frame) = parsed else { fail jsonrpc.RpcError.internal_error("Stream must begin with notification") }
+            if frame.method != "notifications/events/active" { fail jsonrpc.RpcError.internal_error("Stream must begin with events/active") }
+            let fields = frame.decode_params<std.json.Value>() catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message) }
+            validate_notification_payload(frame.method, fields) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message) }
+            let active = decode_event_control(frame.method, fields) catch { jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.internal_error(message) }
+            if active.id != request.id { fail jsonrpc.RpcError.internal_error("Stream active belongs to another request") }
+            out.push_str(note)
+        },
+        .Extension(result) if extension_method(request.method).is_some() || request.method == "resources/read" => {
+            let kind = validate_result_envelope(result, true) catch {
+                jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+            }
+            if kind != "complete" { fail jsonrpc.RpcError.internal_error("Generic extension result must be complete") }
+            validate_remaining_payload(request.method, result) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message) }
+            if request.method == "events/poll" {
+                let name = string_argument(params, "name")?
+                if result.get_view("events") is .Some(list) && list is .List(items) {
+                    for i in 0..items.len() {
+                        if string_argument(items[i], "name")? != name { fail jsonrpc.RpcError.internal_error("Polled event belongs to another event type") }
+                    }
+                }
+            }
+            if request.method == "events/stream" { validate_stream_result(result, .Some(request.id.clone())) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message) } }
+            validate_result_durations(request.method, result) catch {
+                jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+            }
+            if request.method == "skills/list" || request.method == "skills/get" {
+                skills.validate_result(request.method, result) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message) }
+            }
+            if request.method == "tasks/get" {
+                let task = tasks.decode_detailed(result) catch {
+                    jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+                }
+                if task.input_requests is .Some(input) {
+                    validate_input_required(InputRequiredResult { result_type: .InputRequired, input_requests: .Some(input.clone()) }, meta)?
+                }
+            }
+            let fields = std.json.object()
+            if result is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if keys[i] != "resultType" && keys[i] != "_meta" { fields.push(keys[i], values[i]) }
+                }
+            }
+            fields.push("resultType", .Str("complete"))
+            let metadata = std.json.object()
+            if result.get_view("_meta") is .Some(existing) && existing is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if keys[i] != "io.modelcontextprotocol/serverInfo" { metadata.push(keys[i], values[i]) }
+                }
+            }
+            metadata.push("io.modelcontextprotocol/serverInfo", to_value(s.info)?)
+            fields.push("_meta", metadata.finish())
+            encode_checked_result(request.id, request.method, fields.finish(), mut out)?
+        },
+        _ => fail jsonrpc.RpcError.internal_error("Handler returned the wrong operation result"),
+    }
+}
+
+pub fn RequestContext.is_cancelled(context: RequestContext) -> bool needs { stdio.Native } {
+    context.runtime_handle != 0 && stdio.Native.cancelled(context.runtime_handle, std.json.encode(context.id)) != 0
+}
+
+pub fn RequestContext.send_progress(mut context: RequestContext, value: f64, total: Option<f64>, message: str) needs { stdio.Native } fails { jsonrpc.RpcError, stdio.Error } {
+    if context.is_cancelled() { return }
+    if context.progress(value, total, message)? is .Some(note) {
+        stdio.send(context.runtime_handle, context.id, note)?
+    }
+}

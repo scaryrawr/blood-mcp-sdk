@@ -1,0 +1,331 @@
+namespace mcp
+
+priv fn async_method_params(method: str) -> std.json.Value fails { jsonrpc.RpcError } {
+    if method == "resources/read" { to_value(ReadResourceParams { uri: "custom:requested" })? }
+    else { to_value(GetPromptParams { name: "requested" })? }
+}
+priv fn create_method_async(mut c: Client, id: str, method: str) needs { schema.Native } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let (call, _request) = c.request(method, async_method_params(method)?)?
+    if !(c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle(id))?)?, call)? is .Task(_)) {
+        fail jsonrpc.RpcError.internal_error("Missing asynchronous operation handle")
+    }
+}
+priv fn method_task_result(id: str, body: std.json.Value) -> tasks.Task {
+    let task = async_handle(id)
+    task.status = .Completed
+    task.result = .Some(body.clone())
+    task
+}
+priv fn valid_method_result(method: str) -> std.json.Value fails { std.json.Bad } {
+    if method == "resources/read" { resource_body([std.json.Value.parse(r#"{"uri":"custom:binary","blob":"AP+A","mimeType":"application/octet-stream"}"#)?]) }
+    else { payload_prompt(std.json.Value.parse(r#"{"type":"text","text":"prompt"}"#)?)? }
+}
+priv fn bad_resource_task_results() -> Vec<std.json.Value> fails { std.json.Bad, NotFound } {
+    let values: Vec<std.json.Value> = [empty_object()]
+    for contents in invalid_resource_contents()? { values.push(resource_body([contents.clone()])) }
+    let base = resource_body([std.json.Value.parse(r#"{"uri":"custom:text","text":"ok"}"#)?])
+    for field in ["contents", "ttlMs", "cacheScope"] { values.push(control_field(base, field, .None)) }
+    for (field, raw) in [("contents", "null"), ("contents", "{}"), ("cacheScope", "null"), ("cacheScope", r#""shared""#), ("ttlMs", r#""0""#),
+        ("_meta", "null"), ("_meta", r#"{"io.modelcontextprotocol/serverInfo":{}}"#)] {
+        values.push(control_field(base, field, .Some(std.json.Value.parse(raw)?)))
+    }
+    values.push(resource_body([std.json.Value.parse(r#"{"uri":"custom:text","text":"ok","_meta":{"bad key":true}}"#)?]))
+    values.push(control_field(base, "future", .Some(std.json.Value.parse(r#"{"x":1,"x":2}"#)?)))
+    values.push(duplicate_control_field(base, "contents")?)
+    values
+}
+priv fn reject_method_task_result<R: std.Json>(method: str, body: std.json.Value)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let c = task_get_client()?
+    create_method_async(mut c, "method-task", method)?
+    let (get, _request) = c.request("tasks/get", async_get_params("method-task"))?
+    let rejected = try c.receive<R>(envelope_wire(get, to_value(method_task_result("method-task", body))?)?, get)
+    assert rejected is .Err(error) && error.kind == .InvalidResponse && error.code == 0
+    assert c.pending_count() == 0 && c.routes.watches.is_empty()
+}
+
+test "resource task results validate contents cache metadata and bytes through every get decoder" {
+    provide { schema.Native } {
+        for value in bad_resource_task_results()? {
+            reject_method_task_result<tasks.Task>("resources/read", value)?
+            reject_method_task_result<std.json.Value>("resources/read", value)?
+            reject_method_task_result<Empty>("resources/read", value)?
+        }
+    }
+}
+test "prompt task results validate messages roles and content through every get decoder" {
+    provide { schema.Native } {
+        for value in bad_prompt_results()? {
+            reject_method_task_result<tasks.Task>("prompts/get", value)?
+            reject_method_task_result<std.json.Value>("prompts/get", value)?
+            reject_method_task_result<Empty>("prompts/get", value)?
+        }
+    }
+}
+test "invalid resource and prompt task notifications preserve subscriptions and repaired delivery" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let server = task_delivery_server()?
+        create_method_async(mut c, "resource-notify", "resources/read")?
+        create_method_async(mut c, "prompt-notify", "prompts/get")?
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some(["resource-notify", "prompt-notify"]) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("method-other-progress"))?
+        for _i in 0..128 {
+            for id in ["resource-notify", "prompt-notify"] {
+                let bad = termination_note("notifications/tasks", listen, to_value(method_task_result(id, empty_object()))?)?
+                let rejected = try c.receive_notification(bad)
+                assert rejected is .Err(error) && error.kind == .InvalidResponse
+                assert c.pending_count() == 2 && server.subscription_count() == 1
+            }
+        }
+        for (id, method) in [("resource-notify", "resources/read"), ("prompt-notify", "prompts/get")] {
+            let note = termination_note("notifications/tasks", listen, to_value(method_task_result(id, valid_method_result(method)?))?)?
+            assert c.receive_notification(note)?.is_some()
+        }
+        assert c.receive_notification(run_failure_progress("method-other-progress")?)?.is_some()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+test "supplied resource and prompt creation results validate before storing or exposing handles" {
+    provide { schema.Native } {
+        for method in ["resources/read", "prompts/get"] {
+            for status in [tasks.Status.Working, tasks.Status.Completed] {
+                let c = task_get_client()?
+                let (call, _request) = c.request(method, async_method_params(method)?)?
+                let task = method_task_result("invalid-creation", empty_object())
+                task.status = status
+                let rejected = try c.receive<Empty>(envelope_wire(call, tasks.creation_result(task)?)?, call)
+                assert rejected is .Err(error) && error.kind == .InvalidResponse
+                assert c.routes.task_origins.is_empty() && c.pending_count() == 0
+            }
+        }
+    }
+}
+test "task results cannot select another operation type through result fields or metadata" {
+    provide { schema.Native } {
+        for (method, other) in [("resources/read", "prompts/get"), ("prompts/get", "resources/read")] {
+            let wrong = valid_method_result(other)?
+            let wrong = control_field(wrong, "method", .Some(.Str(other.clone())))
+            reject_method_task_result<Empty>(method, wrong)?
+            let wrong = control_field(tool_call_body()?, "_meta", .Some(std.json.Value.parse(r#"{"example.test/origin":"tools/call"}"#)?))
+            reject_method_task_result<std.json.Value>(method, wrong)?
+        }
+    }
+}
+test "nonterminal statuses cannot expose malformed supplied resource or prompt task results" {
+    provide { schema.Native } {
+        for method in ["resources/read", "prompts/get"] {
+            let c = task_get_client()?
+            create_method_async(mut c, "partial", method)?
+            let task = method_task_result("partial", empty_object())
+            task.status = .Working
+            let (get, _request) = c.request("tasks/get", async_get_params("partial"))?
+            let rejected = try c.receive<Empty>(envelope_wire(get, to_value(task)?)?, get)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0 && c.routes.task_origins.len() == 1
+        }
+    }
+}
+test "base only terminal resource and prompt handles retain method checks for later detail reads" {
+    provide { schema.Native } {
+        for method in ["resources/read", "prompts/get"] {
+            let c = task_get_client()?
+            let (call, _request) = c.request(method, async_method_params(method)?)?
+            let task = async_handle("terminal-method")
+            task.status = .Completed
+            assert c.receive<tasks.Task>(envelope_wire(call, tasks.creation_result(task)?)?, call)? is .Task(handle) && handle.result.is_none()
+            let (get, _request) = c.request("tasks/get", async_get_params("terminal-method"))?
+            let rejected = try c.receive<Empty>(envelope_wire(get, to_value(method_task_result("terminal-method", empty_object()))?)?, get)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+        }
+    }
+}
+test "terminal observations do not discard retained non tool task result methods" {
+    provide { schema.Native } {
+        for method in ["resources/read", "prompts/get"] {
+            let c = task_get_client()?
+            create_method_async(mut c, "retained-method", method)?
+            let (get, _request) = c.request("tasks/get", async_get_params("retained-method"))?
+            assert c.receive<tasks.Task>(envelope_wire(get, to_value(method_task_result("retained-method", valid_method_result(method)?))?)?, get)? is .Complete(_)
+            let (get, _request) = c.request("tasks/get", async_get_params("retained-method"))?
+            let rejected = try c.receive<Empty>(envelope_wire(get, to_value(method_task_result("retained-method", empty_object()))?)?, get)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0 && c.routes.task_origins.len() == 1
+        }
+    }
+}
+
+test "saved resource and prompt contexts restore method validation on fresh clients" {
+    provide { schema.Native } {
+        for method in ["resources/read", "prompts/get"] {
+            let c = task_get_client()?
+            create_method_async(mut c, "resumed-method", method)?
+            let .Some(saved) = c.task_method_context("resumed-method") else { fail jsonrpc.RpcError.internal_error("Missing method context") }
+            assert saved.method == method && c.task_tool_context("resumed-method").is_none()
+            let restored = task_get_client()?
+            restored.restore_task_method_context(std.json.decode<MethodTaskContext>(std.json.encode(saved))?)?
+            let (get, _request) = restored.request("tasks/get", async_get_params(saved.task_id))?
+            assert restored.receive<tasks.Task>(envelope_wire(get, to_value(method_task_result(saved.task_id, valid_method_result(method)?))?)?, get)? is .Complete(_)
+            let (get, _request) = restored.request("tasks/get", async_get_params(saved.task_id))?
+            let rejected = try restored.receive<Empty>(envelope_wire(get, to_value(method_task_result(saved.task_id, empty_object()))?)?, get)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+            let changed = saved.clone()
+            changed.method = if method == "resources/read" { "prompts/get" } else { "resources/read" }
+            assert (try restored.restore_task_method_context(changed)).is_err()
+            assert restored.task_method_context(saved.task_id).is_some() && restored.pending_count() == 0
+        }
+    }
+}
+
+test "resource and prompt task results require completed envelopes and valid common metadata" {
+    provide { schema.Native } {
+        for method in ["resources/read", "prompts/get"] {
+            let good = valid_method_result(method)?
+            for raw in [r#""task""#, r#""input_required""#, "null", "false"] {
+                reject_method_task_result<Empty>(method, control_field(good, "resultType", .Some(std.json.Value.parse(raw)?)))?
+            }
+            for raw in ["null", "[]", r#"{"bad key":true}"#, r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":false}}"#] {
+                reject_method_task_result<std.json.Value>(method, control_field(good, "_meta", .Some(std.json.Value.parse(raw)?)))?
+            }
+            let body = duplicate_control_field(good, "resultType")?
+            reject_method_task_result<tasks.Task>(method, body)?
+        }
+    }
+}
+
+test "valid asynchronous resource and prompt bodies preserve bytes roles metadata and raw fields" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let metadata = std.json.Value.parse(r#"{"example.test/future":[null,0.5]}"#)?
+        let resource = resource_body([std.json.Value.parse(r#"{"uri":"custom:text","text":"hello","_meta":{"example.test/source":"text"}}"#)?,
+            std.json.Value.parse(r#"{"uri":"custom:binary","blob":"AP+A","mimeType":"application/octet-stream"}"#)?])
+        let resource = control_field(resource, "ttlMs", .Some(std.json.Value.parse("0.125")?))
+        let resource = control_field(resource, "_meta", .Some(metadata.clone()))
+        let resource = control_field(resource, "future", .Some(std.json.Value.parse(r#"{"nested":[null,0.5]}"#)?))
+        let prompt = std.json.Value.parse(r#"{"messages":[{"role":"user","content":{"type":"text","text":"hello"}},{"role":"assistant","content":{"type":"resource","resource":{"uri":"custom:binary","blob":"AP+A"}}}],"description":"Prompt","future":null}"#)?
+        let prompt = control_field(prompt, "_meta", .Some(metadata))
+        for (id, method, result) in [("valid-resource", "resources/read", resource), ("valid-prompt", "prompts/get", prompt)] {
+            create_method_async(mut c, id, method)?
+            let task = to_value(method_task_result(id, result))?
+            let (get, _request) = c.request("tasks/get", async_get_params(id))?
+            assert c.receive<std.json.Value>(envelope_wire(get, task)?, get)? is .Complete(value) && value == task
+            let (get, _request) = c.request("tasks/get", async_get_params(id))?
+            let .Complete(value) = c.receive<tasks.Task>(envelope_wire(get, task)?, get)? else { fail jsonrpc.RpcError.internal_error("Missing task") }
+            let .Some(body) = value.result else { fail jsonrpc.RpcError.internal_error("Missing operation result") }
+            if method == "resources/read" {
+                let decoded = std.json.decode<ReadResourceResult>(body.encode())?
+                assert decoded.contents.len() == 2 && decoded.contents[0].as_text() == .Some("hello")
+                assert decoded.contents[1].bytes()? == [0, 255, 128] && decoded.cache.ttl_ms.as_integer().is_none()
+            } else {
+                let decoded = std.json.decode<GetPromptResult>(body.encode())?
+                assert decoded.messages.len() == 2 && decoded.description == "Prompt"
+            }
+        }
+        assert c.pending_count() == 0
+    }
+}
+
+test "large resource task replies retain configured transport limits instead of native schema byte caps" {
+    provide { schema.Native } {
+        let c = Client.with_max_reply_bytes(Implementation { name: "large-resource-task", version: "1" }, 8_388_608)?
+        let server = task_delivery_server()?
+        let (discovery, request) = c.discover()?
+        c.receive<DiscoverResult>(server.handle_str(request) ?? "", discovery)?
+        c.enable_extension(tasks.ID)?
+        create_method_async(mut c, "large-resource", "resources/read")?
+        let bytes: Vec<u8> = []
+        for _i in 0..1_048_576 { bytes.push(255) }
+        let resource = ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {}, contents: [ResourceContents.from_bytes("custom:large", bytes, "application/octet-stream")] }
+        let task = method_task_result("large-resource", to_value(resource)?)
+        let (get, _request) = c.request("tasks/get", async_get_params(task.task_id))?
+        let wire = envelope_wire(get, to_value(task)?)?
+        assert wire.len() > 1_048_576
+        let .Complete(result) = c.receive<tasks.Task>(wire, get)? else { fail jsonrpc.RpcError.internal_error("Missing large resource task") }
+        let .Some(body) = result.result else { fail jsonrpc.RpcError.internal_error("Missing resource result") }
+        let decoded = std.json.decode<ReadResourceResult>(body.encode())?
+        assert decoded.contents[0].bytes()?.len() == 1_048_576 && c.pending_count() == 0
+    }
+}
+
+test "shared synchronous resource checks match retained asynchronous resource structure requirements" {
+    provide { schema.Native } {
+        for value in bad_resource_task_results()? {
+            assert_bad_core_payload<ReadResourceResult>("resources/read", value)?
+            assert_bad_core_payload<std.json.Value>("resources/read", value)?
+            assert_bad_core_payload<Empty>("resources/read", value)?
+            let out = std.bytes.Bytes.new()
+            let modern = control_field(value, "resultType", .Some(.Str("complete")))
+            assert (try encode_checked_result(jsonrpc.Id.int(31), "resources/read", modern, mut out)).is_err()
+            assert out.len() == 0
+        }
+    }
+}
+
+test "task IDs cannot be rebound across resource prompt and tool operation families" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        create_method_async(mut c, "fixed-method", "resources/read")?
+        let before = c.routes.task_origin_bytes
+        let (call, _request) = c.request("prompts/get", async_method_params("prompts/get")?)?
+        assert (try c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("fixed-method"))?)?, call)).is_err()
+        let conflicting = MethodTaskContext { task_id: "fixed-method", created_at: async_handle("fixed-method").created_at, method: "prompts/get" }
+        assert (try c.restore_task_method_context(conflicting)).is_err()
+        let conflicting = ToolTaskContext { task_id: "fixed-method", created_at: async_handle("fixed-method").created_at, descriptor: output_tool("bound", .Some(empty_object())) }
+        assert (try c.restore_task_tool_context(conflicting)).is_err()
+        assert c.routes.task_origins.len() == 1 && c.routes.task_origin_bytes == before
+        let (get, _request) = c.request("tasks/get", async_get_params("fixed-method"))?
+        let wrong_id = method_task_result("other-id", valid_method_result("resources/read")?)
+        assert (try c.receive<Empty>(envelope_wire(get, to_value(wrong_id)?)?, get)).is_err()
+        let (get, _request) = c.request("tasks/get", async_get_params("fixed-method"))?
+        assert c.receive<Empty>(envelope_wire(get, to_value(method_task_result("fixed-method", valid_method_result("resources/read")?))?)?, get)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "restored method contexts validate identity and never accept peer selected unsupported operations" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let created_at = async_handle("restore").created_at
+        for method in ["tools/call", "tasks/get", "completion/complete", "unknown"] {
+            let result = try c.restore_task_method_context(MethodTaskContext { task_id: "restore", created_at: created_at.clone(), method: method.clone() })
+            assert result is .Err(error) && error.kind == .InvalidParams
+            assert c.routes.task_origins.is_empty() && c.routes.task_origin_bytes == 2
+        }
+        assert (try c.restore_task_method_context(MethodTaskContext { task_id: "", created_at: created_at.clone(), method: "resources/read" })).is_err()
+        assert (try c.restore_task_method_context(MethodTaskContext { task_id: "restore", created_at: "not a timestamp", method: "prompts/get" })).is_err()
+        c.restore_task_method_context(MethodTaskContext { task_id: "restore", created_at, method: "resources/read" })?
+        let (get, _request) = c.request("tasks/get", async_get_params("restore"))?
+        let mutating = method_task_result("restore", valid_method_result("resources/read")?)
+        mutating.created_at = "2026-12-24T00:00:02Z"
+        assert (try c.receive<Empty>(envelope_wire(get, to_value(mutating)?)?, get)).is_err()
+        assert c.routes.task_origins.len() == 1 && c.pending_count() == 0
+    }
+}
+
+test "resource and prompt failed cancelled and supplied partial results preserve task lifecycle distinctions" {
+    provide { schema.Native } {
+        for method in ["resources/read", "prompts/get"] {
+            let c = task_get_client()?
+            create_method_async(mut c, "lifecycle", method)?
+            for status in [tasks.Status.Failed, tasks.Status.Cancelled, tasks.Status.Working] {
+                let task = async_handle("lifecycle")
+                task.status = status
+                if status == .Failed { task.error = .Some(jsonrpc.RpcError.invalid_params("Operation failed")) }
+                let (get, _request) = c.request("tasks/get", async_get_params(task.task_id))?
+                assert c.receive<tasks.Task>(envelope_wire(get, to_value(task)?)?, get)? is .Complete(_)
+                task.result = .Some(empty_object())
+                let (get, _request) = c.request("tasks/get", async_get_params(task.task_id))?
+                assert (try c.receive<Empty>(envelope_wire(get, to_value(task)?)?, get)).is_err()
+            }
+            let .Some(saved) = c.task_method_context("lifecycle") else { fail jsonrpc.RpcError.internal_error("Missing method context") }
+            let (get, _request) = c.request("tasks/get", async_get_params("lifecycle"))?
+            assert (try c.forget_task_origin("lifecycle")).is_err()
+            assert c.cancel(get, "done")?.is_some()
+            assert c.forget_task_origin("lifecycle")? && c.routes.task_origin_bytes == 2
+            c.restore_task_method_context(saved)?
+            assert c.task_method_context("lifecycle").is_some() && c.pending_count() == 0
+        }
+    }
+}

@@ -1,0 +1,150 @@
+namespace mcp
+
+priv fn test_client() -> Client {
+    Client.new(Implementation { name: "blood-test", version: "0.1.0" })
+}
+
+test "client and server discovery round trip" {
+    provide { mcp.schema.Native } {
+    let c = test_client()
+    let s = test_server()
+    let (id, request) = c.discover()?
+    assert c.pending_count() == 1
+    let raw = s.handle_str(request) ?? ""
+    let received = c.receive<DiscoverResult>(raw, id)?
+    assert received is .Complete(result) && result.supported_versions[0] == PROTOCOL_VERSION
+    assert c.pending_count() == 0
+    }
+}
+
+test "client includes metadata independently on every request" {
+    provide { schema.Native } {
+    let c = test_client()
+    for method in ["server/discover", "tools/list", "resources/list", "prompts/list"] {
+        let (_id, raw) = c.request(method, Empty {})?
+        let req = jsonrpc.parse_message(raw)?
+        assert req is .Request(_)
+        assert raw.contains("io.modelcontextprotocol/protocolVersion")
+        assert raw.contains(PROTOCOL_VERSION)
+        assert raw.contains("io.modelcontextprotocol/clientCapabilities")
+        assert raw.contains("blood-test")
+    }
+    assert c.pending_count() == 4
+    }
+}
+
+test "client tools resources and prompts round trip" {
+    provide { mcp.schema.Native } {
+    let c = test_client()
+    let s = test_server()
+    let (id, request) = c.list_tools()?
+    let raw = s.handle_str(request) ?? ""
+    assert c.receive<ListToolsResult>(raw, id)? is .Complete(result) && result.tools.len() == 1
+    let (id2, request2) = c.call_tool("echo", std.json.Value.parse(r#"{"text":"hello"}"#)?)?
+    let raw2 = s.handle_str(request2) ?? ""
+    assert c.receive<CallToolResult>(raw2, id2)? is .Complete(result) && !result.is_error
+    let (id3, request3) = c.list_resources()?
+    let raw3 = s.handle_str(request3) ?? ""
+    assert c.receive<ListResourcesResult>(raw3, id3)? is .Complete(result) && result.resources.len() == 1
+    let (id4, request4) = c.read_resource("memory://hello")?
+    let raw4 = s.handle_str(request4) ?? ""
+    assert c.receive<ReadResourceResult>(raw4, id4)? is .Complete(result) && result.contents[0].as_text() == .Some("hello")
+    let (id5, request5) = c.list_prompts()?
+    let raw5 = s.handle_str(request5) ?? ""
+    assert c.receive<ListPromptsResult>(raw5, id5)? is .Complete(result) && result.prompts.len() == 1
+    let (id6, request6) = c.get_prompt("greet", std.json.Value.parse(r#"{"name":"Ada"}"#)?)?
+    let raw6 = s.handle_str(request6) ?? ""
+    assert c.receive<GetPromptResult>(raw6, id6)? is .Complete(result) && result.messages.len() == 1
+    }
+}
+
+test "client rejects non-object params and arguments before sending" {
+    provide { schema.Native } {
+    let c = test_client()
+    assert (try c.request("tools/list", "not an object")).is_err()
+    assert (try c.call_tool("echo", std.json.Value.Null)).is_err()
+    assert (try c.get_prompt("greet", std.json.Value.parse(r#"{"name":42}"#)?)).is_err()
+    assert c.pending_count() == 0
+    }
+}
+
+test "client rejects unknown ids and duplicate responses" {
+    provide { mcp.schema.Native } {
+    let c = test_client()
+    let s = test_server()
+    let (id, request) = c.discover()?
+    let raw = s.handle_str(request) ?? ""
+    assert (try c.receive<DiscoverResult>(raw, jsonrpc.Id.int(999))).is_err()
+    assert c.pending_count() == 1
+    c.receive<DiscoverResult>(raw, id)?
+    assert (try c.receive<DiscoverResult>(raw, id)).is_err()
+    }
+}
+
+test "client surfaces remote errors separately from local validation errors" {
+    provide { mcp.schema.Native } {
+    let c = test_client()
+    let s = test_server()
+    let (id, request) = c.read_resource("memory://missing")?
+    let raw = s.handle_str(request) ?? ""
+    let response = try c.receive<ReadResourceResult>(raw, id)
+    assert response is .Err(e) && e.kind == .RemoteError && e.code == -32602
+    }
+}
+
+test "client cancellation forgets pending calls and encodes stdio notification" {
+    provide { schema.Native } {
+    let c = test_client()
+    let (id, _request) = c.discover()?
+    let note = c.cancel(id, "deadline exceeded")?
+    assert note is .Some(raw) && raw.contains("notifications/cancelled") && raw.contains("requestId")
+    assert c.pending_count() == 0
+    assert c.cancel(id, "again")?.is_none()
+    }
+}
+
+test "client accepts omitted legacy resultType but rejects unknown types" {
+    provide { schema.Native } {
+    let c = test_client()
+    let (id, _req) = c.request("anything", Empty {})?
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(id, Empty {}, mut out)
+    assert c.receive<Empty>(out, id)? is .Complete(_)
+    let (id2, _req2) = c.request("anything", Empty {})?
+    let response = jsonrpc.Response.ok_raw(id2.clone(), r#"{"resultType":"future"}"#)?
+    let raw = jsonrpc.encode_response(response)?
+    assert (try c.receive<Empty>(raw, id2)).is_err()
+    }
+}
+
+test "client exposes input_required without treating it as a complete result" {
+    provide { schema.Native } {
+    let c = test_client()
+    let (id, _req) = c.request("tools/call", Empty {})?
+    let response = jsonrpc.Response.ok_raw(id.clone(), r#"{"resultType":"input_required","requestState":"opaque-state"}"#)?
+    let raw = jsonrpc.encode_response(response)?
+    assert c.receive<Empty>(raw, id)? is .InputRequired(input) && input.request_state == .Some("opaque-state")
+    }
+}
+
+test "client rejects malformed input_required and response batches" {
+    provide { schema.Native } {
+    let c = test_client()
+    let (id, _req) = c.request("tools/call", Empty {})?
+    let response = jsonrpc.Response.ok_raw(id.clone(), r#"{"resultType":"input_required"}"#)?
+    let raw = jsonrpc.encode_response(response)?
+    assert (try c.receive<Empty>(raw, id)).is_err()
+    let (id2, _req2) = c.request("anything", Empty {})?
+    assert (try c.receive<Empty>("[]", id2)).is_err()
+    }
+}
+
+test "result metadata may omit the recommended server identity" {
+    provide { schema.Native } {
+    let c = test_client()
+    let (id, _request) = c.list_tools()?
+    let response = jsonrpc.Response.ok_raw(id.clone(), r#"{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":[],"_meta":{"com.example/note":"test"}}"#)?
+    let raw = jsonrpc.encode_response(response)?
+    assert c.receive<ListToolsResult>(raw, id)? is .Complete(result) && result.tools.is_empty()
+    }
+}

@@ -1,0 +1,260 @@
+namespace mcp
+
+priv fn task_get_fixture(status: str) -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("taskId", .Str("get-task"))
+    fields.push("status", .Str(status.clone()))
+    fields.push("createdAt", .Str("2026-12-24T00:00:00Z"))
+    fields.push("lastUpdatedAt", .Str("2026-12-24T00:00:01Z"))
+    fields.push("ttlMs", .Null)
+    fields.finish()
+}
+
+priv fn task_get_field(value: std.json.Value, name: str, replacement: Option<std.json.Value>) -> std.json.Value {
+    let fields = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != name { fields.push(keys[i], values[i]) } }
+    }
+    if replacement is .Some(field) { fields.push(name, field) }
+    fields.finish()
+}
+
+priv fn malformed_task_get_results() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let results: Vec<std.json.Value> = []
+    for raw in ["null", "[]", r#""not-a-task""#, "true", "42", "{}"] { results.push(std.json.Value.parse(raw)?) }
+    let base = task_get_fixture("working")
+    for name in ["taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs"] {
+        results.push(task_get_field(base, name, .None))
+    }
+    for name in ["taskId", "status", "createdAt", "lastUpdatedAt"] {
+        for raw in ["null", "42", "[]"] { results.push(task_get_field(base, name, .Some(std.json.Value.parse(raw)?))) }
+    }
+    results.push(task_get_field(base, "taskId", .Some(.Str(""))))
+    results.push(task_get_field(base, "status", .Some(.Str("unknown"))))
+    for name in ["createdAt", "lastUpdatedAt"] { results.push(task_get_field(base, name, .Some(.Str("not-a-timestamp")))) }
+    for name in ["ttlMs", "pollIntervalMs"] {
+        for raw in [r#""1000""#, "[]", "true", "-1", "0.5", "9007199254740992", "18446744073709551615"] {
+            results.push(task_get_field(base, name, .Some(std.json.Value.parse(raw)?)))
+        }
+    }
+    results.push(task_get_field(base, "pollIntervalMs", .Some(.Null)))
+    for raw in ["null", "42", "[]"] { results.push(task_get_field(base, "statusMessage", .Some(std.json.Value.parse(raw)?))) }
+    results.push(task_get_fixture("completed"))
+    for raw in ["null", "[]", r#""not-an-object""#, "false", "42"] {
+        results.push(task_get_field(task_get_fixture("completed"), "result", .Some(std.json.Value.parse(raw)?)))
+    }
+    results.push(task_get_fixture("failed"))
+    for raw in ["null", "[]", "{}", r#"{"code":-32603}"#, r#"{"message":"missing code"}"#,
+        r#"{"code":"-32603","message":"wrong code"}"#, r#"{"code":0.5,"message":"fractional code"}"#,
+        r#"{"code":-32603,"message":false}"#] {
+        results.push(task_get_field(task_get_fixture("failed"), "error", .Some(std.json.Value.parse(raw)?)))
+    }
+    results.push(task_get_fixture("input_required"))
+    for raw in ["null", "[]", r#""not-a-map""#, "{}", r#"{"one":{"method":"unknown"}}"#,
+        r#"{"one":{"method":"sampling/createMessage","params":{"messages":[{}],"maxTokens":16}}}"#] {
+        results.push(task_get_field(task_get_fixture("input_required"), "inputRequests", .Some(std.json.Value.parse(raw)?)))
+    }
+    let duplicate = base.encode()
+    results.push(std.json.Value.parse(duplicate.replace(r#""status":"working""#, r#""status":"completed","status":"working""#))?)
+    results
+}
+
+priv fn valid_task_get_results() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let working = task_get_fixture("working")
+    working = task_get_field(working, "ttlMs", .Some(std.json.Value.from_u64(9007199254740991)))
+    working = task_get_field(working, "pollIntervalMs", .Some(std.json.Value.from_u64(9007199254740991)))
+    working = task_get_field(working, "statusMessage", .Some(.Str("Still working ✓")))
+    let completed = task_get_field(task_get_fixture("completed"), "result", .Some(empty_object()))
+    let nested = task_get_field(task_get_fixture("completed"), "result",
+        .Some(std.json.Value.parse(r#"{"arbitrary":[null,true,0.5,{"nested":"value"}]}"#)?))
+    let failed = task_get_field(task_get_fixture("failed"), "error",
+        .Some(std.json.Value.parse(r#"{"code":-32603,"message":"Task failed","data":[null,"details",0.5]}"#)?))
+    let pending = task_get_field(task_get_fixture("input_required"), "inputRequests", .Some(valid_pending_requests()?))
+    let zero = task_get_field(task_get_field(task_get_fixture("working"), "ttlMs", .Some(std.json.Value.from_u64(0))),
+        "pollIntervalMs", .Some(std.json.Value.from_u64(0)))
+    [working, task_get_fixture("working"), zero, task_get_fixture("cancelled"), completed, nested, failed, pending]
+}
+
+priv fn task_get_client() -> Client needs { schema.Native } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let c = mrtr_validation_client()?
+    let server = task_delivery_server()?
+    let (id, request) = c.discover()?
+    c.receive<DiscoverResult>(server.handle_str(request) ?? "", id)?
+    c.enable_extension(tasks.ID)?
+    c
+}
+
+priv fn task_get_params() -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("taskId", .Str("get-task"))
+    fields.finish()
+}
+
+test "server rejects malformed detailed tasks get results before publishing task payloads" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = task_get_client()?
+        task_delivery_listen(mut server, jsonrpc.Id.str("unrelated-subscription"), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
+        for task in malformed_task_get_results()? {
+            let (id, request) = c.extension_request("tasks/get", task_get_params())?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(task.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing tasks/get reply") }
+            let response = jsonrpc.parse_response_bytes(raw)?
+            assert response.id == id
+            assert response.error() is .Some(error) && error.code == -32603
+            assert !raw.to_str()?.contains("get-task")
+            assert server.subscription_count() == 1
+            let received = try c.receive<std.json.Value>(raw, id)
+            assert received is .Err(error) && error.kind == .RemoteError && error.code == -32603
+            assert c.pending_count() == 0
+        }
+        assert server.publish(.Tools)?.len() == 1
+        let (id, request) = c.extension_request("tasks/get", task_get_params())?
+        let good = task_get_fixture("working")
+        let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(good.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing valid tasks/get reply") }
+        assert c.receive<tasks.Task>(raw, id)? is .Complete(task) && task.status == .Working
+    }
+}
+
+test "client validates tasks get independently of the caller chosen result type and preserves other requests" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = task_get_client()?
+        let (subscription, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let (unrelated, _request) = c.list_tools()?
+        for task in malformed_task_get_results()? {
+            let params = task_get_field(task_get_params(), "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"get-progress"}"#)?))
+            let (id, _request) = c.extension_request("tasks/get", params)?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), task))?
+            let received = try c.receive<std.json.Value>(raw, id)
+            assert received is .Err(error) && error.kind == .InvalidResponse && error.code == 0
+            assert c.pending_count() == 2
+            assert (try c.receive<std.json.Value>(raw, id)).is_err()
+            assert (try c.receive_notification(run_failure_progress("get-progress")?)).is_err()
+            assert server.subscription_count() == 1
+        }
+        let messages = server.publish(.Tools)?
+        assert messages.len() == 1
+        assert c.receive_notification(messages[0])?.is_some()
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(unrelated.clone(), envelope_tools()?))?
+        assert c.receive<Empty>(raw, unrelated)? is .Complete(_)
+        for frame in server.close_subscriptions() { c.receive<Empty>(frame, subscription)? }
+        assert c.pending_count() == 0
+    }
+}
+
+test "typed tasks get receipt enforces completed input required and failed status invariants" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        for status in ["completed", "input_required", "failed"] {
+            let (id, _request) = c.extension_request("tasks/get", task_get_params())?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), task_get_fixture(status)))?
+            let result = try c.receive<tasks.Task>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "repeated invalid tasks get replies release RPC and progress routes beyond pending limits" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        for _i in 0..256 {
+            let params = task_get_field(task_get_params(), "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"get-progress"}"#)?))
+            let (id, _request) = c.extension_request("tasks/get", params)?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), task_get_fixture("completed")))?
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+        let (id, _request) = c.extension_request("tasks/get", task_get_params())?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), task_get_fixture("working")))?
+        assert c.receive<tasks.Task>(raw, id)? is .Complete(task) && task.status == .Working
+    }
+}
+
+test "tasks get preserves valid status variants nested results arbitrary error data and extension fields" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = task_get_client()?
+        for task in valid_task_get_results()? {
+            let extra = std.json.Value.parse(r#"{"unknown":[null,0.5,true]}"#)?
+            let task = task_get_field(task, "example.test/detail", .Some(extra.clone()))
+            let (id, request) = c.extension_request("tasks/get", task_get_params())?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(task.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing tasks/get reply") }
+            let .Complete(result) = c.receive<std.json.Value>(raw, id)? else { fail jsonrpc.RpcError.internal_error("Expected a complete detailed task") }
+            assert result.get("example.test/detail")? == extra
+            assert result.get("status")? == task.get("status")?
+            assert result.get("ttlMs")? == task.get("ttlMs")?
+            assert result.get("resultType")?.as_str() == .Some("complete")
+            assert c.pending_count() == 0
+        }
+        // Retain the existing client compatibility rule for an omitted resultType.
+        let (id, _request) = c.extension_request("tasks/get", task_get_params())?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), task_get_fixture("working")))?
+        assert c.receive<tasks.Task>(raw, id)? is .Complete(_)
+    }
+}
+
+test "tasks get still checks supported elicitation modes before exposing valid pending requests" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = task_get_client()?
+        let pending = task_get_field(task_get_fixture("input_required"), "inputRequests", elicitation_url_input().input_requests.clone())
+        for settings in [task_delivery_settings("form"), task_delivery_settings("url")] {
+            c.set_capability("elicitation", settings)?
+            let (id, request) = c.extension_request("tasks/get", task_get_params())?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(pending.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing tasks/get reply") }
+            if settings.get_view("url").is_some() {
+                assert c.receive<tasks.Task>(raw, id)? is .Complete(task) && task.status == .InputRequired
+            } else {
+                let result = try c.receive<tasks.Task>(raw, id)
+                assert result is .Err(error) && error.kind == .RemoteError && error.code == -32021
+                assert !raw.to_str()?.contains("get-task")
+            }
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "mismatched malformed tasks get reply cannot consume another request or its progress route" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let params = task_get_field(task_get_params(), "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"get-progress"}"#)?))
+        let (first, _request) = c.extension_request("tasks/get", params)?
+        let (second, _request) = c.extension_request("tasks/get", task_get_params())?
+        let malformed = jsonrpc.encode_response(jsonrpc.Response.ok(second.clone(), task_get_fixture("completed")))?
+        assert (try c.receive<Empty>(malformed, first)).is_err()
+        assert c.pending_count() == 2
+        assert c.receive_notification(run_failure_progress("get-progress")?)?.is_some()
+        let rejected = try c.receive<std.json.Value>(malformed, second)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 1
+        let valid = jsonrpc.encode_response(jsonrpc.Response.ok(first.clone(), task_get_fixture("working")))?
+        assert c.receive<tasks.Task>(valid, first)? is .Complete(task) && task.status == .Working
+        assert c.pending_count() == 0
+        assert (try c.receive_notification(run_failure_progress("get-progress")?)).is_err()
+    }
+}
+
+test "task duration bounds protect typed validation and creation without consuming an ID" {
+    provide { schema.Native } {
+        let store = tasks.Store.new()
+        let before = std.json.encode(store)
+        let rejected = try store.create("alice", 0, "2026-12-24T00:00:00Z", .Some(9007199254740992))
+        assert rejected is .Err(error) && error.code == -32602
+        assert std.json.encode(store) == before
+        let task = store.create("alice", 0, "2026-12-24T00:00:00Z", .Some(9007199254740991))?
+        assert task.task_id == "task-1"
+        tasks.validate(task)?
+        task.poll_interval_ms = .Some(9007199254740992)
+        assert (try tasks.validate(task)).is_err()
+        task.poll_interval_ms = .None
+        task.ttl_ms = .Some(9007199254740992)
+        assert (try tasks.validate(task)).is_err()
+    }
+}

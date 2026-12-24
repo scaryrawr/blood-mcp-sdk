@@ -1,0 +1,116 @@
+namespace mcp.stdio
+
+@derive(Copy, Eq)
+pub enum TransportErrorKind { Deadline, Eof, InvalidMessage }
+
+pub struct TransportError {
+    pub kind: TransportErrorKind,
+    pub message: str,
+}
+
+/// Owned subprocess connection. Must be closed or aborted; stderr is inherited, never mixed into MCP.
+pub linear struct ProcessConnection {
+    priv child: std.sys.IoChild,
+    priv lines: Lines,
+    priv frames: Vec<str>,
+    priv frame_head: u64,
+}
+
+pub fn ProcessConnection.open(command: std.sys.Command, max_message_bytes: u64) -> ProcessConnection
+    needs { std.sys.Process } fails { std.sys.IoError, FramingError } {
+    let lines = Lines.new(max_message_bytes)?
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(command, options)?
+    ProcessConnection { child, lines, frames: [], frame_head: 0 }
+}
+
+pub fn ProcessConnection.send(mut connection: ProcessConnection, message: str) fails { std.sys.IoError, TransportError } {
+    if message.contains("\n") || message.contains("\r") { fail TransportError { kind: .InvalidMessage, message: "MCP frames must be compact single-line JSON" } }
+    connection.child.write_all("$message\n")?
+}
+
+/// Reads one frame with a wall-time budget, including time spent receiving incomplete chunks.
+pub fn ProcessConnection.read(mut connection: ProcessConnection, timeout_ns: u64) -> str
+    needs { std.sys.Clock } fails { std.sys.IoError, FramingError, TransportError } {
+    let started = std.sys.Clock.now()
+    let input = std.bytes.Bytes.new()
+    loop {
+        if connection.frame_head < connection.frames.len() {
+            let frame = connection.frames[connection.frame_head].clone()
+            connection.frame_head += 1
+            if connection.frame_head == connection.frames.len() {
+                connection.frames.clear()
+                connection.frame_head = 0
+            }
+            return frame
+        }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= timeout_ns { fail TransportError { kind: .Deadline, message: "MCP request deadline exceeded" } }
+        input.clear()
+        let count = connection.child.read_stdout_within(mut input, timeout_ns - elapsed) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail TransportError { kind: .Deadline, message: "MCP request deadline exceeded" },
+            _ => ?,
+        }
+        if count == 0 {
+            connection.lines.finish()?
+            fail TransportError { kind: .Eof, message: "MCP server closed stdout" }
+        }
+        let frames: Vec<str> = []
+        connection.lines.feed(input) { line =>
+            let text = std.text.from_utf8_slice(line) catch { std.Malformed { .. } => fail TransportError { kind: .InvalidMessage, message: "MCP frame is not UTF-8" } }
+            frames.push(text)
+            if frames.len() > 1024 { fail TransportError { kind: .InvalidMessage, message: "Too many buffered MCP frames" } }
+        }?
+        connection.frames = move frames
+        connection.frame_head = 0
+    }
+}
+
+/// Sequential request/reply exchange with notifications demultiplexed through the client router.
+/// Timeout forgets the pending request and sends stdio cancellation before returning a LOCAL error.
+pub fn ProcessConnection.exchange(mut connection: ProcessConnection, mut client: mcp.Client,
+    id: jsonrpc.Id, request: str, timeout_ns: u64,
+    on_notification: jsonrpc.Notification -> () fails E,
+) -> str needs { std.sys.Clock, mcp.schema.Native } fails { std.sys.IoError, FramingError, TransportError, jsonrpc.Error, E } {
+    connection.send(request)?
+    let started = std.sys.Clock.now()
+    loop {
+        let elapsed = std.sys.Clock.now() - started
+        let remaining = if elapsed >= timeout_ns { 0 } else { timeout_ns - elapsed }
+        let raw = connection.read(remaining) catch {
+            TransportError { kind: .Deadline, message } => {
+                if client.cancel(id, "deadline exceeded")? is .Some(note) { connection.send(note)? }
+                fail TransportError { kind: .Deadline, message }
+            },
+            _ => ?,
+        }
+        let message = jsonrpc.parse_message(raw)?
+        if message is .Notification(_) {
+            if client.receive_notification(raw)? is .Some(note) { on_notification(note)? }
+            continue
+        }
+        let .Response(response) = message else { fail TransportError { kind: .InvalidMessage, message: "Modern MCP servers must not send requests" } }
+        if response.id != id { fail TransportError { kind: .InvalidMessage, message: "Unexpected response ID in sequential exchange" } }
+        return raw
+    }
+}
+
+/// Close stdin, wait at most grace_ns, then terminate/reap an uncooperative child.
+pub fn ProcessConnection.close(move connection: ProcessConnection, grace_ns: u64) needs { std.sys.Process } fails { std.sys.IoError } {
+    let ProcessConnection { child, .. } = move connection
+    child.close_stdin()
+    let exited = child.wait_within(grace_ns) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    if exited.is_none() { std.sys.IoChild.abort(move child) }
+    else { let _ = std.sys.IoChild.wait(move child)? }
+}
+
+pub fn ProcessConnection.abort(move connection: ProcessConnection) needs { std.sys.Process } {
+    let ProcessConnection { child, .. } = move connection
+    std.sys.IoChild.abort(move child)
+}

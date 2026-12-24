@@ -1,0 +1,139 @@
+namespace mcp.tasks
+
+priv const INPUT_TIME: str = "2026-12-23T00:00:00Z"
+
+priv fn input_store() -> (Store, Task) needs { mcp.schema.Native } fails { jsonrpc.RpcError, std.json.Bad } {
+    let store = Store.new()
+    let task = store.create("alice", 0, INPUT_TIME, .None)?
+    store.request_input("alice", task.task_id, 0, INPUT_TIME, std.json.Value.parse(r#"{
+        "form":{"method":"elicitation/create","params":{"message":"Provide details","requestedSchema":{"type":"object","properties":{"name":{"type":"string","minLength":1},"score":{"type":"number","minimum":0,"maximum":1}},"required":["name","score"],"additionalProperties":false}}},
+        "sample":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}},
+        "roots":{"method":"roots/list"}
+    }"#)?)?
+    (store, task)
+}
+
+test "known task response keys reject scalar and malformed method result shapes atomically" {
+    provide { mcp.schema.Native } {
+        let (store, task) = input_store()?
+        let before = std.json.encode(store)
+        for raw in [
+            r#"{"form":null}"#, r#"{"form":42}"#, r#"{"form":[]}"#, r#"{"form":"accept"}"#,
+            r#"{"form":{}}"#, r#"{"form":{"action":"unknown"}}"#,
+            r#"{"form":{"action":"accept"}}"#,
+            r#"{"form":{"action":"accept","content":[]}}"#,
+            r#"{"form":{"action":"accept","content":{"name":"Ada","score":"wrong"}}}"#,
+            r#"{"form":{"action":"accept","content":{"name":"Ada","score":2}}}"#,
+            r#"{"form":{"action":"accept","content":{"name":"Ada","score":0.5,"extra":true}}}"#,
+            r#"{"form":{"action":"accept","content":{"name":"Ada","score":null}}}"#,
+            r#"{"form":{"action":"decline","content":{"name":"Ada","score":0.5}}}"#,
+            r#"{"sample":{"model":"test","role":"system","content":{"type":"text","text":"hi"}}}"#,
+            r#"{"sample":{"model":42,"role":"assistant","content":{"type":"text","text":"hi"}}}"#,
+            r#"{"sample":{"model":"test","role":"assistant"}}"#,
+            r#"{"sample":{"model":"test","role":"assistant","content":{"type":"text","text":42}}}"#,
+            r#"{"sample":{"model":"test","role":"assistant","content":[{"type":"tool_use","name":"read","id":"one"}]}}"#,
+            r#"{"roots":{"roots":[{"uri":42}]}}"#,
+            r#"{"roots":{"roots":[{"uri":"https://example.test/not-a-file-root"}]}}"#,
+            r#"{"roots":{"roots":[{"uri":"file:///work","name":42}]}}"#,
+            r#"{"roots":{"roots":"not-an-array"}}"#
+        ] {
+            let result = try store.update("alice", task.task_id, 1, "2026-12-23T00:00:01Z", std.json.Value.parse(raw)?)
+            assert result is .Err(error) && error.code == -32602
+            assert std.json.encode(store) == before
+            assert store.get("alice", task.task_id, 1)?.status == .InputRequired
+            assert store.inputs("alice", task.task_id, 1)?.len() == 0
+        }
+    }
+}
+
+test "mixed valid and invalid task response batch cannot consume any pending input" {
+    provide { mcp.schema.Native } {
+        let (store, task) = input_store()?
+        let before = std.json.encode(store)
+        let responses = std.json.Value.parse(r#"{"form":{"action":"accept","content":{"name":"Ada","score":0.5}},"roots":{"roots":"invalid"},"unknown":null}"#)?
+        assert (try store.update("alice", task.task_id, 1, INPUT_TIME, responses)).is_err()
+        assert std.json.encode(store) == before
+        assert store.inputs("alice", task.task_id, 1)?.len() == 0
+    }
+}
+
+test "valid task responses accept fractional form numbers sampling blocks and file roots" {
+    provide { mcp.schema.Native } {
+        let (store, task) = input_store()?
+        store.update("alice", task.task_id, 1, INPUT_TIME, std.json.Value.parse(r#"{"form":{"action":"accept","content":{"name":"Ada","score":0.5}},"unknown":null}"#)?)?
+        assert store.get("alice", task.task_id, 1)?.status == .InputRequired
+        assert store.inputs("alice", task.task_id, 1)?.len() == 1
+        let unchanged = std.json.encode(store)
+        store.update("alice", task.task_id, 2, "2026-12-23T00:00:02Z", std.json.Value.parse(r#"{"form":false,"unknown":[]}"#)?)?
+        assert std.json.encode(store) == unchanged
+        // Already-satisfied/unknown keys are ignored, even if their supplied value is malformed.
+        store.update("alice", task.task_id, 2, INPUT_TIME, std.json.Value.parse(r#"{
+            "form":false,
+            "sample":{"role":"assistant","model":"test","content":[
+                {"type":"text","text":"OK"},
+                {"type":"tool_use","id":"one","name":"read","input":{}},
+                {"type":"tool_result","toolUseId":"one","content":[{"type":"text","text":"result"}],"structuredContent":null}
+            ]},
+            "roots":{"roots":[{"uri":"file:///work","name":"workspace"}]}
+        }"#)?)?
+        assert store.get("alice", task.task_id, 2)?.status == .Working
+        assert store.get("alice", task.task_id, 2)?.input_requests.is_none()
+        assert store.inputs("alice", task.task_id, 2)?.len() == 3
+    }
+}
+
+test "task elicitation cancellation decline and URL acceptance have mode correct results" {
+    provide { mcp.schema.Native } {
+        for action in ["decline", "cancel"] {
+            let (store, task) = input_store()?
+            let response = std.json.object()
+            let form = std.json.object()
+            form.push("action", .Str(action.clone()))
+            response.push("form", form.finish())
+            store.update("alice", task.task_id, 1, INPUT_TIME, response.finish())?
+            assert store.inputs("alice", task.task_id, 1)?.len() == 1
+        }
+        let store = Store.new()
+        let task = store.create("alice", 0, INPUT_TIME, .None)?
+        store.request_input("alice", task.task_id, 0, INPUT_TIME, std.json.Value.parse(r#"{"url":{"method":"elicitation/create","params":{"mode":"url","message":"Continue in browser","url":"https://example.test/approval"}}}"#)?)?
+        let before = std.json.encode(store)
+        assert (try store.update("alice", task.task_id, 1, INPUT_TIME, std.json.Value.parse(r#"{"url":{"action":"accept","content":{}}}"#)?)).is_err()
+        assert std.json.encode(store) == before
+        store.update("alice", task.task_id, 1, INPUT_TIME, std.json.Value.parse(r#"{"url":{"action":"accept"}}"#)?)?
+        assert store.get("alice", task.task_id, 1)?.status == .Working
+    }
+}
+
+test "malformed task input update does not persist or publish transaction changes" {
+    provide { mcp.schema.Native, std.sys.MemFs } {
+        let (store, task) = input_store()?
+        store.save("/tasks.json")?
+        let before = std.sys.Fs.read_text("/tasks.json")?
+        let rejected = try {
+            store.transact("/tasks.json") { next =>
+                next.update("alice", task.task_id, 1, INPUT_TIME, std.json.Value.parse(r#"{"form":{"action":"accept","content":{}}}"#) catch {
+                    std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid test fixture"),
+                })?
+            }?
+            false
+        } catch {
+            jsonrpc.RpcError { code, .. } => code == -32602,
+            _ => ?,
+        }
+        assert rejected
+        assert std.sys.Fs.read_text("/tasks.json")? == before
+        assert store.get("alice", task.task_id, 1)?.status == .InputRequired
+    }
+}
+
+test "invalid input request configuration does not move a task out of working" {
+    provide { mcp.schema.Native } {
+        let store = Store.new()
+        let task = store.create("alice", 0, INPUT_TIME, .None)?
+        for raw in [r#"{"one":{"method":"unknown"}}"#, r#"{"one":{"method":"elicitation/create","params":{"message":"Missing schema"}}}"#] {
+            let before = std.json.encode(store)
+            assert (try store.request_input("alice", task.task_id, 1, INPUT_TIME, std.json.Value.parse(raw)?)).is_err()
+            assert std.json.encode(store) == before
+        }
+    }
+}

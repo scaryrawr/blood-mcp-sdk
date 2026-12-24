@@ -1,0 +1,328 @@
+namespace mcp
+
+priv fn control_field(value: std.json.Value, name: str, replacement: Option<std.json.Value>) -> std.json.Value {
+    let fields = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != name { fields.push(keys[i], values[i]) } }
+    }
+    if replacement is .Some(field) { fields.push(name, field) }
+    fields.finish()
+}
+
+priv fn control_params(method: str, id: jsonrpc.Id) -> std.json.Value fails { jsonrpc.RpcError } {
+    let fields = std.json.object()
+    if method == "notifications/events/active" {
+        fields.push("cursor", .Str("start"))
+        fields.push("truncated", .Bool(false))
+        fields.push("heartbeatMs", std.json.Value.from_u64(1000))
+    } else if method == "notifications/events/heartbeat" {
+        fields.push("cursor", .Str("checked"))
+    } else {
+        let error = std.json.object()
+        error.push("code", std.json.Value.from_i64(-32603))
+        error.push("message", .Str("Recoverable failure"))
+        fields.push("error", error.finish())
+    }
+    let meta = std.json.object()
+    meta.push("io.modelcontextprotocol/subscriptionId", to_value(id)?)
+    fields.push("_meta", meta.finish())
+    fields.finish()
+}
+
+// Deliberately bypass the safe RPC constructor so invalid parameter kinds can be tested.
+priv fn control_note(method: str, params: std.json.Value) -> str {
+    let raw = r#"{"jsonrpc":"2.0","method":"#
+    raw.push(std.json.encode(method))
+    raw.push(r#", "params":"#)
+    raw.push(params.encode())
+    raw.push("}")
+    raw
+}
+
+priv fn duplicate_control_field(value: std.json.Value, name: str) -> std.json.Value fails { NotFound } {
+    let fields = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { fields.push(keys[i], values[i]) }
+    }
+    fields.push(name, value.get(name)?)
+    fields.finish()
+}
+
+priv fn malformed_control_params(method: str, id: jsonrpc.Id) -> Vec<std.json.Value> fails { jsonrpc.RpcError, std.json.Bad, NotFound } {
+    let base = control_params(method, id)?
+    let values: Vec<std.json.Value> = []
+    for raw in ["null", "[]", "true", "42", r#""invalid""#, "{}"] { values.push(std.json.Value.parse(raw)?) }
+    values.push(control_field(base, "_meta", .None))
+    for raw in ["null", "[]", "true", "42", r#""invalid""#, "{}"] {
+        values.push(control_field(base, "_meta", .Some(std.json.Value.parse(raw)?)))
+    }
+    let meta = base.get("_meta")?
+    for raw in ["null", "[]", "{}", "true", "0.5"] {
+        values.push(control_field(base, "_meta", .Some(control_field(meta, "io.modelcontextprotocol/subscriptionId", .Some(std.json.Value.parse(raw)?)))))
+    }
+    values.push(duplicate_control_field(base, "_meta")?)
+    values.push(control_field(base, "_meta", .Some(duplicate_control_field(meta, "io.modelcontextprotocol/subscriptionId")?)))
+    if method == "notifications/events/active" || method == "notifications/events/heartbeat" {
+        values.push(control_field(base, "cursor", .None))
+        for raw in ["42", "true", "[]", "{}"] { values.push(control_field(base, "cursor", .Some(std.json.Value.parse(raw)?))) }
+        values.push(duplicate_control_field(base, "cursor")?)
+    }
+    if method == "notifications/events/active" {
+        values.push(control_field(base, "truncated", .None))
+        for raw in ["null", "42", r#""false""#, "[]", "{}"] { values.push(control_field(base, "truncated", .Some(std.json.Value.parse(raw)?))) }
+        values.push(control_field(base, "heartbeatMs", .None))
+        for raw in ["null", "0", "-1", "0.5", r#""1000""#, "true", "[]", "{}", "0.9999999999999999999999", "18446744073709551615.0001"] {
+            values.push(control_field(base, "heartbeatMs", .Some(std.json.Value.parse(raw)?)))
+        }
+        values.push(duplicate_control_field(base, "heartbeatMs")?)
+        values.push(duplicate_control_field(base, "truncated")?)
+    }
+    if method == "notifications/events/error" {
+        values.push(control_field(base, "error", .None))
+        for raw in ["null", "[]", "42", r#""failure""#, "{}", r#"{"code":-32603}"#,
+            r#"{"message":"missing code"}"#, r#"{"code":"-32603","message":"bad"}"#,
+            r#"{"code":0.5,"message":"bad"}"#, r#"{"code":-32603,"message":null}"#,
+            r#"{"code":-32603.00000000000001,"message":"bad"}"#,
+            r#"{"code":-32603,"message":false}"#, r#"{"code":-32603,"message":"bad","data":null}"#,
+            r#"{"code":-32603,"message":"bad","data":[]}"#, r#"{"code":-32603,"message":"bad","data":"private"}"#] {
+            values.push(control_field(base, "error", .Some(std.json.Value.parse(raw)?)))
+        }
+        values.push(duplicate_control_field(base, "error")?)
+        values.push(control_field(base, "error", .Some(duplicate_control_field(base.get("error")?, "code")?)))
+        values.push(control_field(base, "error", .Some(duplicate_control_field(base.get("error")?, "message")?)))
+    }
+    values
+}
+
+priv fn control_router() -> NotificationRouter needs { schema.Native } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let router = event_test_router()?
+    router.register(jsonrpc.Id.str("target"), "events/stream", termination_params("target-progress"))?
+    router.register(jsonrpc.Id.int(2), "events/stream", termination_params("peer-progress"))?
+    router.register(jsonrpc.Id.int(3), "tools/list", run_failure_params("ordinary-progress"))?
+    let params = to_value(ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+    router.register(jsonrpc.Id.int(4), "subscriptions/listen", params)?
+    router.receive(termination_note("notifications/subscriptions/acknowledged", jsonrpc.Id.int(4), params)?)?
+    router.receive(termination_active(jsonrpc.Id.str("target"))?)?
+    router.receive(termination_active(jsonrpc.Id.int(2))?)?
+    router.receive(termination_event(jsonrpc.Id.str("target"))?)?
+    router
+}
+
+priv fn assert_control_state(router: NotificationRouter) needs { std.r#test.Asserts } {
+    assert router.watches.len() == 4
+    assert router.watches[0].acknowledged && router.watches[1].acknowledged && router.watches[3].acknowledged
+    assert router.cursor(jsonrpc.Id.str("target")) == .Some("next")
+    assert router.cursor(jsonrpc.Id.int(2)) == .Some("start")
+    assert router.watches[0].seen_events == ["one"] && router.watches[0].seen_offset == 0
+    assert router.watches[1].seen_events.is_empty()
+    assert router.watches[2].last_progress.is_none()
+    assert router.method(jsonrpc.Id.int(3)) == .Some("tools/list")
+    assert router.method(jsonrpc.Id.int(4)) == .Some("subscriptions/listen")
+}
+
+test "malformed event active frames cannot acknowledge a stream before full validation" {
+    provide { schema.Native } {
+        let id = jsonrpc.Id.str("target")
+        for params in malformed_control_params("notifications/events/active", id)? {
+            let router = event_test_router()?
+            router.register(id, "events/stream", termination_params("target-progress"))?
+            let received = try router.receive(control_note("notifications/events/active", params))
+            assert received.is_err()
+            if params.is_object() { assert received is .Err(error) && error.kind == .InvalidResponse }
+            assert router.watches.len() == 1 && !router.watches[0].acknowledged
+            assert router.cursor(id).is_none()
+            assert (try router.receive(termination_heartbeat(id)?)).is_err()
+            assert (try router.receive(termination_event(id)?)).is_err()
+            assert router.receive(termination_active(id)?)?.is_some()
+            assert router.receive(termination_event(id)?)?.is_some()
+            assert router.cursor(id) == .Some("next")
+        }
+    }
+}
+
+test "malformed active gap frames preserve existing cursors deduplication and unrelated subscriptions" {
+    provide { schema.Native } {
+        let router = control_router()?
+        let id = jsonrpc.Id.str("target")
+        for params in malformed_control_params("notifications/events/active", id)? {
+            assert (try router.receive(control_note("notifications/events/active", params))).is_err()
+            assert_control_state(router)
+        }
+        assert router.receive(termination_event(id)?)?.is_none()
+        assert router.receive(termination_heartbeat(jsonrpc.Id.int(2))?)?.is_some()
+        assert router.receive(termination_note("notifications/tools/list_changed", jsonrpc.Id.int(4), empty_object())?)?.is_some()
+        assert router.receive(run_failure_progress("ordinary-progress")?)?.is_some()
+    }
+}
+
+test "malformed heartbeat frames cannot erase or advance a stream cursor" {
+    provide { schema.Native } {
+        let router = control_router()?
+        let id = jsonrpc.Id.str("target")
+        for params in malformed_control_params("notifications/events/heartbeat", id)? {
+            assert (try router.receive(control_note("notifications/events/heartbeat", params))).is_err()
+            assert_control_state(router)
+        }
+        assert router.receive(termination_heartbeat(id)?)?.is_some()
+        assert router.cursor(id) == .Some("checked")
+        assert router.receive(termination_error(id, "notifications/events/error")?)?.is_some()
+        assert router.cursor(id) == .Some("checked")
+    }
+}
+
+test "malformed recoverable event errors preserve client streams ordinary requests and list subscriptions" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let (first, _request) = c.extension_request("events/stream", termination_params("first-progress"))?
+        let (second, _request) = c.extension_request("events/stream", termination_params("second-progress"))?
+        let (ordinary, _request) = c.request("tools/list", run_failure_params("ordinary-progress"))?
+        let params = to_value(ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        let (subscription, _request) = c.request("subscriptions/listen", params)?
+        c.receive_notification(termination_note("notifications/subscriptions/acknowledged", subscription, params)?)?
+        c.receive_notification(termination_active(first)?)?
+        c.receive_notification(termination_active(second)?)?
+        c.receive_notification(termination_event(first)?)?
+        for params in malformed_control_params("notifications/events/error", first)? {
+            assert (try c.receive_notification(control_note("notifications/events/error", params))).is_err()
+            assert c.pending_count() == 4
+            assert c.event_cursor(first) == .Some("next")
+            assert c.event_cursor(second) == .Some("start")
+        }
+        assert c.receive_notification(termination_error(first, "notifications/events/error")?)?.is_some()
+        assert c.pending_count() == 4
+        assert c.receive_notification(termination_heartbeat(second)?)?.is_some()
+        assert c.receive_notification(termination_note("notifications/tools/list_changed", subscription, empty_object())?)?.is_some()
+        assert c.receive_notification(run_failure_progress("ordinary-progress")?)?.is_some()
+        assert c.cancel(first, "cleanup")?.is_some()
+        assert c.cancel(second, "cleanup")?.is_some()
+        assert c.cancel(subscription, "cleanup")?.is_some()
+        let reply = jsonrpc.encode_response(jsonrpc.Response.ok(ordinary.clone(), envelope_tools()?))?
+        assert c.receive<Empty>(reply, ordinary)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "valid event control frames support null cursors gap reactivation and forward compatible fields" {
+    provide { schema.Native } {
+        let router = event_test_router()?
+        let id = jsonrpc.Id.str("target")
+        router.register(id, "events/stream", termination_params("target-progress"))?
+        let active = control_field(control_params("notifications/events/active", id)?, "cursor", .Some(.Null))
+        active = control_field(active, "heartbeatMs", .Some(std.json.Value.from_u64(1)))
+        assert router.receive(control_note("notifications/events/active", active))?.is_some()
+        assert router.watches[0].acknowledged && router.cursor(id).is_none()
+        let gap = control_field(active, "truncated", .Some(.Bool(true)))
+        gap = control_field(gap, "heartbeatMs", .Some(std.json.Value.from_u64(300001)))
+        gap = control_field(gap, "cursor", .Some(.Str("gap-position")))
+        gap = control_field(gap, "example.test/extra", .Some(std.json.Value.parse(r#"{"nested":[null,0.5]}"#)?))
+        gap = control_field(gap, "_meta", .Some(control_field(gap.get("_meta")?, "example.test/source", .Some(.Str("upstream")))))
+        let raw = control_note("notifications/events/active", gap)
+        let .Some(note) = router.receive(raw)? else { fail jsonrpc.RpcError.internal_error("Missing active frame") }
+        let .Notification(original) = jsonrpc.parse_message(raw)? else { fail jsonrpc.RpcError.internal_error("Invalid test frame") }
+        assert note.params == original.params
+        assert router.cursor(id) == .Some("gap-position")
+        let error = control_field(control_params("notifications/events/error", id)?, "cursor", .Some(.Str("must-not-advance")))
+        assert router.receive(control_note("notifications/events/error", error))?.is_some()
+        assert router.cursor(id) == .Some("gap-position")
+        for raw in [r#"{"code":-32603.0,"message":""}"#,
+            r#"{"code":2147483648,"message":"custom","data":{"details":[null,0.5]}}"#] {
+            let params = control_field(error, "error", .Some(std.json.Value.parse(raw)?))
+            assert router.receive(control_note("notifications/events/error", params))?.is_some()
+            assert router.cursor(id) == .Some("gap-position")
+        }
+        let heartbeat = control_field(control_params("notifications/events/heartbeat", id)?, "cursor", .Some(.Str("")))
+        assert router.receive(control_note("notifications/events/heartbeat", heartbeat))?.is_some()
+        assert router.cursor(id) == .Some("")
+        let reset = control_field(heartbeat, "cursor", .Some(.Null))
+        assert router.receive(control_note("notifications/events/heartbeat", reset))?.is_some()
+        assert router.cursor(id).is_none()
+        assert router.receive(termination_event(id)?)?.is_some()
+    }
+}
+
+test "unacknowledged unknown and non stream IDs cannot receive event control frames" {
+    provide { schema.Native } {
+        let router = event_test_router()?
+        let id = jsonrpc.Id.int(1)
+        router.register(id, "events/stream", termination_params("stream-progress"))?
+        router.register(jsonrpc.Id.int(2), "tools/list", run_failure_params("ordinary-progress"))?
+        for method in ["notifications/events/heartbeat", "notifications/events/error"] {
+            assert (try router.receive(control_note(method, control_params(method, id)?))).is_err()
+            assert !router.watches[0].acknowledged && router.cursor(id).is_none()
+        }
+        for other in [jsonrpc.Id.int(2), jsonrpc.Id.int(9999), jsonrpc.Id.str("1"), jsonrpc.Id.Null] {
+            for method in ["notifications/events/active", "notifications/events/heartbeat", "notifications/events/error"] {
+                assert (try router.receive(control_note(method, control_params(method, other)?))).is_err()
+                assert router.watches.len() == 2 && !router.watches[0].acknowledged
+                assert router.cursor(id).is_none()
+            }
+        }
+        assert router.receive(run_failure_progress("ordinary-progress")?)?.is_some()
+        assert router.receive(termination_active(id)?)?.is_some()
+        assert router.receive(termination_heartbeat(id)?)?.is_some()
+    }
+}
+
+test "client survives repeated malformed active frames without acknowledging or closing its pending stream" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        let invalid = control_field(control_params("notifications/events/active", id)?, "heartbeatMs", .Some(std.json.Value.from_u64(0)))
+        for _i in 0..256 {
+            let result = try c.receive_notification(control_note("notifications/events/active", invalid))
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1 && c.routes.watches.len() == 1
+            assert !c.routes.watches[0].acknowledged && c.event_cursor(id).is_none()
+            assert (try c.receive_notification(termination_heartbeat(id)?)).is_err()
+        }
+        assert c.receive_notification(termination_active(id)?)?.is_some()
+        assert c.receive_notification(termination_event(id)?)?.is_some()
+        assert c.event_cursor(id) == .Some("next")
+        assert c.cancel(id, "cleanup")?.is_some()
+        assert c.pending_count() == 0
+    }
+}
+
+test "exact integer classification remains independent of fractional heartbeat grant validation" {
+    for raw in ["1", "300001", "18446744073709551616", "1.0", "100e-2", "0.0100E+4", "1E+3",
+        "1e9223372036854775808", "100000e-5"] {
+        assert positive_event_integer(std.json.Value.parse(raw)?)
+    }
+    for raw in ["0", "0.0", "0e9223372036854775808", "-0", "-1", "1.5", "1e-1",
+        "1e-9223372036854775809", "0.9999999999999999999999", "1.0000000000000000000001",
+        r#""1""#, "true", "null", "[]", "{}"] {
+        assert !positive_event_integer(std.json.Value.parse(raw)?)
+    }
+    for raw in ["0", "-0", "-32603.0", "2147483648", "-1e9223372036854775808"] {
+        assert event_integer(std.json.Value.parse(raw)?, false)
+    }
+    assert !event_integer(std.json.Value.parse("-0.9999999999999999999")?, false)
+    provide { schema.Native } {
+        let router = event_test_router()?
+        let id = jsonrpc.Id.str("target")
+        router.register(id, "events/stream", termination_params("stream-progress"))?
+        for raw in ["1.0", "100e-2", "1E+3"] {
+            let params = control_field(control_params("notifications/events/active", id)?, "heartbeatMs", .Some(std.json.Value.parse(raw)?))
+            assert router.receive(control_note("notifications/events/active", params))?.is_some()
+            assert router.cursor(id) == .Some("start")
+        }
+    }
+}
+
+test "shared event error validation rejects malformed terminal metadata without closing a pending stream" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(id)?)?
+        c.receive_notification(termination_event(id)?)?
+        for params in malformed_control_params("notifications/events/error", id)? {
+            assert (try c.receive_notification(control_note("notifications/events/terminated", params))).is_err()
+            assert c.pending_count() == 1
+            assert c.event_cursor(id) == .Some("next")
+        }
+        assert c.receive_notification(termination_error(id, "notifications/events/terminated")?)?.is_some()
+        assert c.pending_count() == 0
+        assert c.event_cursor(id).is_none()
+        assert c.cancel(id, "already closed")?.is_none()
+    }
+}

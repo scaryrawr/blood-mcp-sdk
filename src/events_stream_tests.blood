@@ -1,0 +1,22 @@
+namespace mcp.events
+
+test "event push acknowledges before replay heartbeats and supports silent cancellation" {
+    provide { mcp.schema.Native } {
+        let journal = Journal.new(10)?
+        journal.register(EventType { name: "changed", description: "changes", input_schema: mcp.object_schema(), payload_schema: mcp.empty_object() })?
+        let streams = Streams.new()
+        let active = streams.open(journal, jsonrpc.Id.int(7), PollParams { name: "changed" }, 0, 100)?
+        assert active.contains("notifications/events/active")
+        assert active.contains("io.modelcontextprotocol/subscriptionId")
+        journal.append(Occurrence { event_id: "one", name: "changed", timestamp: "2026-12-23T00:00:00Z", data: mcp.empty_object() }, 1)?
+        let messages = streams.pump(journal, 1) { _args, _event => true }?
+        assert messages.len() == 1
+        assert messages[0].contains("notifications/events/event")
+        assert streams.pump(journal, 50) { _args, _event => true }?.is_empty()
+        let heartbeat = streams.pump(journal, 101) { _args, _event => true }?
+        assert heartbeat.len() == 1
+        assert heartbeat[0].contains("notifications/events/heartbeat")
+        streams.cancel(jsonrpc.Id.int(7))
+        assert streams.pump(journal, 200) { _args, _event => true }?.is_empty()
+    }
+}

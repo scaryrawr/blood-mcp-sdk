@@ -1,0 +1,257 @@
+namespace mcp
+
+priv fn incoming_occurrence(id: jsonrpc.Id, event_id: str) -> std.json.Value fails { jsonrpc.RpcError } {
+    let fields = std.json.object()
+    fields.push("eventId", .Str(event_id.clone()))
+    fields.push("name", .Str("changed"))
+    fields.push("timestamp", .Str("2026-12-24T00:00:00Z"))
+    fields.push("data", empty_object())
+    fields.push("cursor", .Str("accepted-position"))
+    let meta = std.json.object()
+    meta.push("io.modelcontextprotocol/subscriptionId", to_value(id)?)
+    fields.push("_meta", meta.finish())
+    fields.finish()
+}
+
+priv fn invalid_incoming_timestamps() -> Vec<std.json.Value> {
+    let values: Vec<std.json.Value> = [.Null, .Bool(false), std.json.Value.from_i64(42), .List(std.buf.new<std.json.Value>()), empty_object()]
+    for text in ["", "not-a-date", "2026-02-30T00:00:00Z", "2026-13-24T00:00:00Z",
+        "2026-12-24T24:00:00Z", "2026-12-24T00:60:00Z", "2026-12-24T00:00:00",
+        "2026-12-24T00:00:00+25:00", "2026-12-24T00:00:00Ztrailing", "2026-12-24"] {
+        values.push(.Str(text.clone()))
+    }
+    values
+}
+
+priv fn assert_occurrence_repair(mut router: NotificationRouter, id: jsonrpc.Id, valid: std.json.Value)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error } {
+    let raw = control_note("notifications/events/event", valid)
+    assert router.receive(raw)?.is_some()
+    assert router.cursor(id) == .Some("accepted-position")
+    assert router.watches[0].seen_events == ["one", "retry-event"]
+    assert router.watches[0].seen_offset == 0
+    assert router.receive(raw)?.is_none()
+}
+
+test "invalid incoming occurrence timestamps cannot reserve an event ID or mutate stream cursors" {
+    provide { schema.Native } {
+        let id = jsonrpc.Id.str("target")
+        let valid = incoming_occurrence(id, "retry-event")?
+        for timestamp in invalid_incoming_timestamps() {
+            let router = control_router()?
+            let bad = control_field(valid, "timestamp", .Some(timestamp.clone()))
+            let result = try router.receive(control_note("notifications/events/event", bad))
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert_control_state(router)
+            assert_occurrence_repair(mut router, id, valid)?
+        }
+    }
+}
+
+test "malformed incoming occurrence cursors and duplicate cursor members cannot poison deduplication" {
+    provide { schema.Native } {
+        let id = jsonrpc.Id.str("target")
+        let valid = incoming_occurrence(id, "retry-event")?
+        let malformed: Vec<std.json.Value> = []
+        for raw in ["42", "0.5", "true", "false", "[]", "{}"] {
+            malformed.push(control_field(valid, "cursor", .Some(std.json.Value.parse(raw)?)))
+        }
+        malformed.push(duplicate_control_field(valid, "cursor")?)
+        for bad in malformed {
+            let router = control_router()?
+            let result = try router.receive(control_note("notifications/events/event", bad))
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert_control_state(router)
+            assert_occurrence_repair(mut router, id, valid)?
+        }
+    }
+}
+
+test "incoming occurrence metadata required fields and duplicate members are validated before state changes" {
+    provide { schema.Native } {
+        let id = jsonrpc.Id.str("target")
+        let valid = incoming_occurrence(id, "retry-event")?
+        let malformed: Vec<std.json.Value> = []
+        for name in ["eventId", "name", "timestamp", "data", "_meta"] { malformed.push(control_field(valid, name, .None)) }
+        for name in ["eventId", "name", "data", "_meta"] {
+            for raw in ["null", "42", "[]", "true"] {
+                malformed.push(control_field(valid, name, .Some(std.json.Value.parse(raw)?)))
+            }
+        }
+        malformed.push(control_field(valid, "eventId", .Some(.Str(""))))
+        malformed.push(control_field(valid, "name", .Some(.Str("another-event"))))
+        malformed.push(control_field(valid, "_meta", .Some(empty_object())))
+        let meta = valid.get("_meta")?
+        for raw in ["null", "true", "0.5", "[]", "{}"] {
+            malformed.push(control_field(valid, "_meta", .Some(control_field(meta, "io.modelcontextprotocol/subscriptionId", .Some(std.json.Value.parse(raw)?)))))
+        }
+        malformed.push(control_field(valid, "_meta", .Some(duplicate_control_field(meta, "io.modelcontextprotocol/subscriptionId")?)))
+        for name in ["eventId", "name", "timestamp", "data", "_meta"] { malformed.push(duplicate_control_field(valid, name)?) }
+        for bad in malformed {
+            let router = control_router()?
+            let result = try router.receive(control_note("notifications/events/event", bad))
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert_control_state(router)
+            assert_occurrence_repair(mut router, id, valid)?
+        }
+    }
+}
+
+test "malformed duplicate occurrences are rejected rather than silently bypassing validation" {
+    provide { schema.Native } {
+        let router = control_router()?
+        let id = jsonrpc.Id.str("target")
+        let valid = incoming_occurrence(id, "one")?
+        for timestamp in invalid_incoming_timestamps() {
+            let bad = control_field(valid, "timestamp", .Some(timestamp.clone()))
+            let result = try router.receive(control_note("notifications/events/event", bad))
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert_control_state(router)
+        }
+        let duplicate = duplicate_control_field(valid, "timestamp")?
+        assert (try router.receive(control_note("notifications/events/event", duplicate))).is_err()
+        assert router.receive(control_note("notifications/events/event", valid))?.is_none()
+        assert_control_state(router)
+    }
+}
+
+test "invalid client occurrences preserve unrelated streams requests and subscriptions and accept same ID repair" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let (first, _request) = c.extension_request("events/stream", termination_params("first-progress"))?
+        let (second, _request) = c.extension_request("events/stream", termination_params("second-progress"))?
+        let (ordinary, _request) = c.request("tools/list", run_failure_params("ordinary-progress"))?
+        let params = to_value(ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        let (subscription, _request) = c.request("subscriptions/listen", params)?
+        c.receive_notification(termination_note("notifications/subscriptions/acknowledged", subscription, params)?)?
+        c.receive_notification(termination_active(first)?)?
+        c.receive_notification(termination_active(second)?)?
+        c.receive_notification(termination_event(first)?)?
+        let valid = incoming_occurrence(first, "retry-event")?
+        for timestamp in invalid_incoming_timestamps() {
+            let bad = control_field(valid, "timestamp", .Some(timestamp.clone()))
+            let result = try c.receive_notification(control_note("notifications/events/event", bad))
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 4
+            assert c.event_cursor(first) == .Some("next")
+            assert c.event_cursor(second) == .Some("start")
+            assert c.routes.watches[0].seen_events == ["one"]
+        }
+        let bad_cursor = control_field(valid, "cursor", .Some(std.json.Value.from_i64(42)))
+        assert (try c.receive_notification(control_note("notifications/events/event", bad_cursor))).is_err()
+        assert c.receive_notification(control_note("notifications/events/event", valid))?.is_some()
+        assert c.event_cursor(first) == .Some("accepted-position")
+        assert c.receive_notification(control_note("notifications/events/event", incoming_occurrence(second, "retry-event")?))?.is_some()
+        assert c.receive_notification(control_note("notifications/events/event", valid))?.is_none()
+        assert c.receive_notification(run_failure_progress("ordinary-progress")?)?.is_some()
+        assert c.receive_notification(termination_note("notifications/tools/list_changed", subscription, empty_object())?)?.is_some()
+        assert c.pending_count() == 4
+        c.cancel(first, "cleanup")?
+        c.cancel(second, "cleanup")?
+        c.cancel(subscription, "cleanup")?
+        let response = jsonrpc.encode_response(jsonrpc.Response.ok(ordinary.clone(), envelope_tools()?))?
+        assert c.receive<Empty>(response, ordinary)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "rejected incoming occurrences cannot rotate a full deduplication ring or evict an existing ID" {
+    provide { schema.Native } {
+        let router = event_test_router()?
+        let id = jsonrpc.Id.str("target")
+        router.register(id, "events/stream", termination_params("stream-progress"))?
+        router.receive(termination_active(id)?)?
+        for i in 0..1024 {
+            assert router.receive(control_note("notifications/events/event", incoming_occurrence(id, "ring-$i")?))?.is_some()
+        }
+        let before = router.watches[0].seen_events.clone()
+        let cursor = router.cursor(id)
+        let valid = incoming_occurrence(id, "retry-event")?
+        let bad = control_field(valid, "timestamp", .Some(.Str("invalid")))
+        assert (try router.receive(control_note("notifications/events/event", bad))).is_err()
+        assert router.watches[0].seen_events == before
+        assert router.watches[0].seen_offset == 0
+        assert router.cursor(id) == cursor
+        assert router.receive(control_note("notifications/events/event", incoming_occurrence(id, "ring-0")?))?.is_none()
+        assert router.receive(control_note("notifications/events/event", valid))?.is_some()
+        assert router.watches[0].seen_offset == 1
+        assert router.watches[0].seen_events[0] == "retry-event"
+        assert router.receive(control_note("notifications/events/event", incoming_occurrence(id, "ring-0")?))?.is_some()
+        assert router.watches[0].seen_offset == 2
+    }
+}
+
+test "valid occurrence timestamps opaque null and omitted cursors and extension fields remain accepted" {
+    provide { schema.Native } {
+        let router = event_test_router()?
+        let id = jsonrpc.Id.str("target")
+        router.register(id, "events/stream", termination_params("stream-progress"))?
+        router.receive(termination_active(id)?)?
+        let sequence: u64 = 0
+        for timestamp in ["2026-12-24T00:00:00Z", "2026-12-24t00:00:00z", "2026-12-24T01:30:00+01:30",
+            "2026-12-24T00:00:00.123456789123Z", "1969-12-31T23:59:59.999999999Z", "2016-12-31T23:59:60Z"] {
+            for cursor in [Option<std.json.Value>.None, .Some(.Null), .Some(.Str("")), .Some(.Str("opaque:✓|position"))] {
+                let event = incoming_occurrence(id, "valid-$sequence")?
+                sequence += 1
+                event = control_field(event, "timestamp", .Some(.Str(timestamp.clone())))
+                event = control_field(event, "cursor", cursor)
+                event = control_field(event, "example.test/extra", .Some(std.json.Value.parse(r#"{"nested":[null,true,0.5]}"#)?))
+                let raw = control_note("notifications/events/event", event)
+                let .Some(note) = router.receive(raw)? else { fail jsonrpc.RpcError.internal_error("Missing valid occurrence") }
+                let .Notification(original) = jsonrpc.parse_message(raw)? else { fail jsonrpc.RpcError.internal_error("Invalid test frame") }
+                assert note.params == original.params
+                let expected = if cursor is .Some(value) { value.as_str() } else { Option<str>.None }
+                assert router.cursor(id) == expected
+            }
+        }
+    }
+}
+
+test "client repeated malformed occurrences leave the same event ID available without leaking pending routes" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(id)?)?
+        let valid = incoming_occurrence(id, "retry-event")?
+        let bad = control_field(valid, "timestamp", .Some(.Str("malformed")))
+        for _i in 0..256 {
+            let result = try c.receive_notification(control_note("notifications/events/event", bad))
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1 && c.routes.watches.len() == 1
+            assert c.routes.watches[0].seen_events.is_empty() && c.routes.watches[0].seen_offset == 0
+            assert c.event_cursor(id) == .Some("start")
+        }
+        assert c.receive_notification(control_note("notifications/events/event", valid))?.is_some()
+        assert c.receive_notification(control_note("notifications/events/event", valid))?.is_none()
+        assert c.event_cursor(id) == .Some("accepted-position")
+        assert c.cancel(id, "cleanup")?.is_some()
+        assert c.pending_count() == 0
+    }
+}
+
+test "occurrence routing and acknowledgment checks precede any event ID reservation" {
+    provide { schema.Native } {
+        let router = event_test_router()?
+        let id = jsonrpc.Id.int(1)
+        router.register(id, "events/stream", termination_params("stream-progress"))?
+        router.register(jsonrpc.Id.int(2), "tools/list", run_failure_params("ordinary-progress"))?
+        let valid = incoming_occurrence(id, "retry-event")?
+        assert (try router.receive(control_note("notifications/events/event", valid))).is_err()
+        assert !router.watches[0].acknowledged && router.watches[0].seen_events.is_empty()
+        assert router.cursor(id).is_none()
+        for other in [jsonrpc.Id.int(2), jsonrpc.Id.int(9999), jsonrpc.Id.str("1"), jsonrpc.Id.Null] {
+            let result = try router.receive(control_note("notifications/events/event", incoming_occurrence(other, "retry-event")?))
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert router.watches.len() == 2 && router.watches[0].seen_events.is_empty()
+            assert router.cursor(id).is_none()
+        }
+        router.receive(termination_active(id)?)?
+        let other_name = control_field(valid, "name", .Some(.Str("another-event")))
+        assert (try router.receive(control_note("notifications/events/event", other_name))).is_err()
+        assert router.watches[0].seen_events.is_empty() && router.cursor(id) == .Some("start")
+        assert router.receive(control_note("notifications/events/event", valid))?.is_some()
+        assert (try router.receive(control_note("notifications/events/event", other_name))).is_err()
+        assert router.watches[0].seen_events == ["retry-event"]
+        assert router.receive(run_failure_progress("ordinary-progress")?)?.is_some()
+    }
+}

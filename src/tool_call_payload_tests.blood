@@ -1,0 +1,301 @@
+namespace mcp
+
+priv fn tool_call_body() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"resultType":"complete","content":[{"type":"text","text":"ok"}]}"#)?
+}
+priv fn tool_call_content(content: std.json.Value) -> std.json.Value fails { std.json.Bad } {
+    let values: Vec<std.json.Value> = [content.clone()]
+    control_field(tool_call_body()?, "content", .Some(.List(values.items)))
+}
+priv fn bad_tool_call_content() -> Vec<std.json.Value> fails { std.json.Bad, NotFound } {
+    let values: Vec<std.json.Value> = [control_field(tool_call_body()?, "content", .None)]
+    for raw in ["null", "{}", "42", r#""text""#] { values.push(control_field(tool_call_body()?, "content", .Some(std.json.Value.parse(raw)?))) }
+    for raw in ["null", "{}", r#"{"type":"unknown"}"#, r#"{"type":"text"}"#,
+        r#"{"type":"text","text":false}"#, r#"{"type":"image","data":"AB==","mimeType":"image/png"}"#,
+        r#"{"type":"audio","data":"AA=="}"#, r#"{"type":"resource","resource":{}}"#,
+        r#"{"type":"resource","resource":{"uri":"custom:x","blob":"not base64"}}"#,
+        r#"{"type":"resource","resource":{"uri":"custom:x","text":"x","blob":"AA=="}}"#,
+        r#"{"type":"resource_link","uri":"custom:x"}"#,
+        r#"{"type":"resource_link","uri":"custom:x","name":"x","icons":[{}]}"#,
+        r#"{"type":"text","text":"x","annotations":{"priority":1.0000000000000000000000001}}"#,
+        r#"{"type":"text","text":"x","annotations":{"audience":["system"]}}"#,
+        r#"{"type":"text","text":"x","_meta":{"bad key":true}}"#] {
+        values.push(tool_call_content(std.json.Value.parse(raw)?)?)
+    }
+    let text = std.json.Value.parse(r#"{"type":"text","text":"x"}"#)?
+    values.push(tool_call_content(duplicate_control_field(text, "text")?)?)
+    values
+}
+priv fn bad_tool_call_fields() -> Vec<std.json.Value> fails { std.json.Bad, NotFound } {
+    let values: Vec<std.json.Value> = []
+    for raw in ["null", "0", "1", r#""false""#, "[]", "{}"] {
+        values.push(control_field(tool_call_body()?, "isError", .Some(std.json.Value.parse(raw)?)))
+    }
+    for raw in [r#"{"x":1,"x":2}"#, r#"[true,{"x":1,"x":2}]"#] {
+        values.push(control_field(tool_call_body()?, "structuredContent", .Some(std.json.Value.parse(raw)?)))
+    }
+    let base = control_field(tool_call_body()?, "structuredContent", .Some(.Null))
+    values.push(duplicate_control_field(base, "structuredContent")?)
+    let base = control_field(tool_call_body()?, "isError", .Some(.Bool(false)))
+    values.push(duplicate_control_field(base, "isError")?)
+    values
+}
+
+test "tools call content validation applies to typed raw and Empty decoders atomically" {
+    provide { schema.Native } {
+        for value in bad_tool_call_content()? {
+            assert_bad_core_payload<CallToolResult>("tools/call", value)?
+            assert_bad_core_payload<std.json.Value>("tools/call", value)?
+            assert_bad_core_payload<Empty>("tools/call", value)?
+        }
+    }
+}
+test "tools call error flags and structured JSON ambiguity cannot bypass any result decoder" {
+    provide { schema.Native } {
+        for value in bad_tool_call_fields()? {
+            assert_bad_core_payload<CallToolResult>("tools/call", value)?
+            assert_bad_core_payload<std.json.Value>("tools/call", value)?
+            assert_bad_core_payload<Empty>("tools/call", value)?
+        }
+    }
+}
+test "tools call typed decoding distinguishes absent structured content from explicit JSON null" {
+    provide { schema.Native } {
+        let c = test_client()
+        let present = control_field(tool_call_body()?, "structuredContent", .Some(.Null))
+        let direct = std.json.decode<CallToolResult>(present.encode())?
+        assert direct.structured_content == .Some(std.json.Value.Null)
+        assert to_value(direct)?.get_view("structuredContent").is_some()
+        let (id, _request) = c.request("tools/call", retry_original())?
+        let .Complete(result) = c.receive<CallToolResult>(envelope_wire(id, present)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing result") }
+        assert result.structured_content == .Some(std.json.Value.Null)
+        let absent = std.json.decode<CallToolResult>(tool_call_body()?.encode())?
+        assert absent.structured_content.is_none() && to_value(absent)?.get_view("structuredContent").is_none()
+    }
+}
+test "server tool error results still reject malformed content and structured JSON before emission" {
+    provide { schema.Native } {
+        let s = test_server()
+        let request = test_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
+        for error in [false, true] {
+            let result = CallToolResult { result: ResultInfo {}, content: [.Resource { resource: empty_object() }], is_error: error }
+            let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Tool(result.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(value) && value.code == -32603
+            let result = CallToolResult { result: ResultInfo {}, content: [], is_error: error,
+                structured_content: .Some(std.json.Value.parse(r#"{"x":1,"x":2}"#)?) }
+            let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Tool(result.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(value) && value.code == -32603
+        }
+    }
+}
+test "raw checked tool result emission rejects invalid flags or content before writing any bytes" {
+    provide { schema.Native } {
+        let values = bad_tool_call_content()?
+        for value in bad_tool_call_fields()? { values.push(value.clone()) }
+        for value in values {
+            let out = std.bytes.Bytes.new()
+            let result = try encode_checked_result(jsonrpc.Id.int(31), "tools/call", value, mut out)
+            assert result is .Err(error) && error.code == -32603 && out.len() == 0
+        }
+    }
+}
+test "tool execution errors remain successful results while protocol errors retain remote classification" {
+    provide { schema.Native } {
+        let c = test_client()
+        let s = test_server()
+        let (id, request) = c.call_tool("echo", std.json.Value.parse(r#"{"text":"__fail"}"#)?)?
+        assert c.receive<CallToolResult>(s.handle_str(request) ?? "", id)? is .Complete(result) && result.is_error
+        let (id, request) = c.call_tool("missing", empty_object())?
+        let result = try c.receive<CallToolResult>(s.handle_str(request) ?? "", id)
+        assert result is .Err(error) && error.kind == .RemoteError && error.code == -32602
+        assert c.pending_count() == 0 && c.routes.watches.is_empty()
+    }
+}
+test "repeated invalid tool results preserve unrelated subscriptions and progress routing" {
+    provide { schema.Native } {
+        let c = test_client()
+        let s = task_delivery_server()?
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(s.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("tool-other-progress"))?
+        for _i in 0..256 {
+            let (id, _request) = c.request("tools/call", run_failure_params("tool-reusable-progress"))?
+            let bad = tool_call_content(std.json.Value.parse(r#"{"type":"resource","resource":{}}"#)?)?
+            let result = try c.receive<Empty>(envelope_wire(id, bad)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        }
+        assert c.receive_notification(run_failure_progress("tool-other-progress")?)?.is_some()
+        let frames = s.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+test "tools call structured results accept all JSON categories without treating them as content blocks" {
+    provide { schema.Native } {
+        let c = test_client()
+        for raw in ["{}", "[]", r#""text""#, "0.5", "true", "null", r#"{"type":"unknown","_meta":false,"nested":[null,0.5]}"#] {
+            let structured = std.json.Value.parse(raw)?
+            let body = control_field(tool_call_body()?, "structuredContent", .Some(structured.clone()))
+            let (id, _request) = c.request("tools/call", retry_original())?
+            assert c.receive<std.json.Value>(envelope_wire(id, body)?, id)? is .Complete(value) && value == body
+            let (id, _request) = c.request("tools/call", retry_original())?
+            assert c.receive<CallToolResult>(envelope_wire(id, body)?, id)? is .Complete(value) && value.structured_content == .Some(structured.clone())
+        }
+    }
+}
+
+test "tool execution error flags never bypass malformed content or structured value checks" {
+    provide { schema.Native } {
+        for value in bad_tool_call_content()? {
+            let body = control_field(value, "isError", .Some(.Bool(true)))
+            assert_bad_core_payload<CallToolResult>("tools/call", body)?
+            assert_bad_core_payload<Empty>("tools/call", body)?
+        }
+        let body = control_field(tool_call_body()?, "structuredContent", .Some(std.json.Value.parse(r#"{"x":1,"x":2}"#)?))
+        let body = control_field(body, "isError", .Some(.Bool(true)))
+        assert_bad_core_payload<std.json.Value>("tools/call", body)?
+    }
+}
+
+test "tools call valid media embedded resources links and future fields survive raw receipt" {
+    provide { schema.Native } {
+        let c = test_client()
+        for raw in [r#"{"type":"text","text":"ok","annotations":{"priority":0.125,"audience":["user","assistant"]},"_meta":{"example.test/future":[null,0.5]}}"#,
+            r#"{"type":"image","data":"AP+A","mimeType":"image/png"}"#,
+            r#"{"type":"audio","data":"AA==","mimeType":"audio/wav"}"#,
+            r#"{"type":"resource","resource":{"uri":"custom:binary","blob":"AP+A","mimeType":"application/octet-stream","_meta":{"example.test/future":null}}}"#,
+            r#"{"type":"resource","resource":{"uri":"custom:text","text":"hello"}}"#,
+            r#"{"type":"resource_link","uri":"custom:link","name":"link","size":0.5,"icons":[{"src":"custom:icon","sizes":["any"]}],"future":true}"#] {
+            let body = tool_call_content(std.json.Value.parse(raw)?)?
+            let (id, _request) = c.request("tools/call", retry_original())?
+            assert c.receive<std.json.Value>(envelope_wire(id, body)?, id)? is .Complete(value) && value == body
+            let (id, _request) = c.request("tools/call", retry_original())?
+            assert c.receive<CallToolResult>(envelope_wire(id, body)?, id)? is .Complete(value) && value.content.len() == 1 && !value.is_error
+        }
+        assert c.pending_count() == 0
+    }
+}
+
+test "structured tool content shares exact node limits and validates before raw emission" {
+    provide { schema.Native } {
+        let body = std.json.Value.parse(r#"{"content":[]}"#)?
+        let values: Vec<std.json.Value> = []
+        for _i in 0..32_765 { values.push(.Null) }
+        let exact = control_field(body, "structuredContent", .Some(.List(values.items.clone())))
+        validate_core_payload("tools/call", exact)?
+        values.push(.Null)
+        let too_many = control_field(body, "structuredContent", .Some(.List(values.items)))
+        assert (try validate_core_payload("tools/call", too_many)).is_err()
+        assert_bad_core_payload<Empty>("tools/call", too_many)?
+        let out = std.bytes.Bytes.new()
+        let too_many = control_field(too_many, "resultType", .Some(.Str("complete")))
+        assert (try encode_checked_result(jsonrpc.Id.int(31), "tools/call", too_many, mut out)).is_err()
+        assert out.len() == 0
+    }
+}
+
+test "structured tool content respects shared depth limits and the enclosing typed JSON budget" {
+    provide { schema.Native } {
+        let nested = std.json.Value.Bool(true)
+        for _i in 0..63 {
+            let items: Vec<std.json.Value> = [nested]
+            nested = .List(items.items)
+        }
+        let base = std.json.Value.parse(r#"{"content":[]}"#)?
+        let exact = control_field(base, "structuredContent", .Some(nested.clone()))
+        validate_core_payload("tools/call", exact)?
+        let items: Vec<std.json.Value> = [nested]
+        let too_deep = control_field(base, "structuredContent", .Some(.List(items.items)))
+        assert_bad_core_payload<Empty>("tools/call", too_deep)?
+        let with_nested_object = control_field(base, "structuredContent", .Some(empty_object()))
+        let at: u64 = 0
+        assert (try std.Json.from_json_at<CallToolResult>(std.bytes.of_str(with_nested_object.encode()), mut at, 127)).is_err()
+    }
+}
+
+test "wrong response IDs retain tool request state until matched payload validation runs" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (tool, _request) = c.request("tools/call", run_failure_params("tool-context"))?
+        let (other, _request) = c.list_tools()?
+        let bad = control_field(tool_call_body()?, "isError", .Some(.Null))
+        let wire = envelope_wire(tool, bad)?
+        assert (try c.receive<Empty>(wire, other)).is_err()
+        assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        assert c.receive_notification(run_failure_progress("tool-context")?)?.is_some()
+        assert (try c.receive<Empty>(wire, tool)).is_err()
+        assert c.pending_count() == 1 && c.routes.watches.len() == 1
+        assert (try c.receive_notification(run_failure_progress("tool-context")?)).is_err()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "actual tool emission failure leaves subscriptions and unrelated client progress usable" {
+    provide { schema.Native } {
+        let s = strict_server()
+        let c = test_client()
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(s.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("tool-server-other"))?
+        let (tool, request) = c.call_tool("strict", std.json.Value.parse(r#"{"text":"ok"}"#)?)?
+        let .Some(reply) = s.handle_with(request) { _h, _context =>
+            .Ok(OperationResult.Tool(CallToolResult { result: ResultInfo {}, content: [.Image { data: "AB==", mime_type: "image/png" }], is_error: true }))
+        } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        let result = try c.receive<Empty>(reply, tool)
+        assert result is .Err(error) && error.kind == .RemoteError && error.code == -32603
+        assert c.pending_count() == 2 && s.subscription_count() == 1
+        assert c.receive_notification(run_failure_progress("tool-server-other")?)?.is_some()
+        let frames = s.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+
+test "server output schemas continue accepting structured scalar array and explicit null results" {
+    provide { schema.Native } {
+        for raw in ["null", "[]", r#"[null,true,0.5]"#, r#""text""#, "0.5", "true", "{}"] {
+            let value = std.json.Value.parse(raw)?
+            let tool = Tool { name: "structured", input_schema: object_schema(), output_schema: .Some(empty_object()) }
+            let s = Server.new(Implementation { name: "structured", version: "1" }, Features { tools: true }, PayloadHandler { tools: [tool] })
+            let c = test_client()
+            let (id, request) = c.call_tool("structured", empty_object())?
+            let result = CallToolResult { result: ResultInfo {}, content: [], structured_content: .Some(value.clone()) }
+            let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Tool(result.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert c.receive<CallToolResult>(reply, id)? is .Complete(decoded) && decoded.structured_content == .Some(value.clone())
+        }
+        let tool = Tool { name: "nullable", input_schema: object_schema(), output_schema: .Some(std.json.Value.parse(r#"{"type":"null"}"#)?) }
+        let s = Server.new(Implementation { name: "nullable", version: "1" }, Features { tools: true }, PayloadHandler { tools: [tool] })
+        let request = test_request("tools/call", r#"{"name":"nullable","arguments":{}}"#)?
+        let null_result = CallToolResult { result: ResultInfo {}, content: [], structured_content: .Some(.Null) }
+        let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Tool(null_result.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert jsonrpc.parse_response_bytes(reply)?.decode_result<CallToolResult>()?.structured_content == .Some(std.json.Value.Null)
+        let missing = CallToolResult { result: ResultInfo {}, content: [] }
+        let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Tool(missing.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32603
+    }
+}
+
+test "tool result payload validation does not reinterpret MRTR or task creation variants" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let (id, _request) = c.request("tools/call", retry_original())?
+        let input = to_value(InputRequiredResult { result_type: .InputRequired, request_state: .Some("opaque") })?
+        assert c.receive<CallToolResult>(envelope_wire(id, input)?, id)? is .InputRequired(_)
+        let (id, _request) = c.request("tools/call", retry_original())?
+        let task = tasks.creation_result(bare_creation_task(.Working))?
+        assert c.receive<CallToolResult>(envelope_wire(id, task)?, id)? is .Task(_)
+        let (id, _request) = c.request("tools/call", retry_original())?
+        let legacy = std.json.Value.parse(r#"{"content":[],"structuredContent":null}"#)?
+        assert c.receive<CallToolResult>(envelope_wire(id, legacy)?, id)? is .Complete(value) && !value.is_error && value.structured_content == .Some(std.json.Value.Null)
+        assert c.pending_count() == 0
+    }
+}

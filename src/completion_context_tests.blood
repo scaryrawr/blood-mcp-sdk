@@ -1,0 +1,219 @@
+namespace mcp
+
+priv fn completion_context_params(context: Option<std.json.Value>) -> std.json.Value fails { std.json.Bad } {
+    let value = std.json.Value.parse(r#"{"ref":{"type":"ref/prompt","name":"requested"},"argument":{"name":"target","value":"prefix"}}"#)?
+    control_field(value, "context", context)
+}
+priv fn invalid_completion_contexts() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let values: Vec<std.json.Value> = []
+    for raw in ["null", "false", "42", "[]", r#""context""#, r#"{"arguments":null}"#, r#"{"arguments":[]}"#,
+        r#"{"arguments":{"x":1}}"#, r#"{"arguments":{"x":null}}"#, r#"{"arguments":{"x":false}}"#,
+        r#"{"arguments":{"x":{}}}"#, r#"{"arguments":{"x":"one","x":"two"}}"#,
+        r#"{"arguments":{},"arguments":{}}"#, r#"{"future":{"x":1,"x":2}}"#] {
+        values.push(std.json.Value.parse(raw)?)
+    }
+    values
+}
+
+test "completion context malformed shapes cannot round trip as valid typed request parameters" {
+    for context in invalid_completion_contexts()? {
+        let value = completion_context_params(.Some(context.clone()))?
+        assert (try std.json.decode<CompleteParams>(value.encode())).is_err()
+    }
+}
+test "client completion context validation rejects before request IDs or pending routes are allocated" {
+    provide { schema.Native } {
+        let c = test_client()
+        let control = test_client()
+        for context in invalid_completion_contexts()? {
+            let rejected = try c.request("completion/complete", completion_context_params(.Some(context.clone()))?)
+            assert rejected is .Err(error) && error.kind == .InvalidParams
+            assert c.pending_count() == 0 && c.routes.watches.is_empty()
+        }
+        let (actual, raw) = c.request("completion/complete", completion_context_params(.None)?)?
+        let (expected, control_raw) = control.request("completion/complete", completion_context_params(.None)?)?
+        assert actual == expected && raw == control_raw
+    }
+}
+test "server completion contexts reject malformed optionals before typed decode or callback invocation" {
+    provide { schema.Native } {
+        let server = strict_server()
+        let calls: u64 = 0
+        for context in invalid_completion_contexts()? {
+            let request = test_request("completion/complete", completion_context_params(.Some(context.clone()))?.encode())?
+            let .Some(reply) = server.handle_with(request) { _h, _context =>
+                calls += 1
+                .Ok(OperationResult.Completion(CompleteResult { result: ResultInfo {}, completion: Completion { values: [] } }))
+            } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32602
+            assert calls == 0
+        }
+    }
+}
+test "completion contexts preserve omission empty objects empty dictionaries and all string bindings" {
+    let contexts: Vec<Option<std.json.Value>> = [.None, .Some(empty_object()),
+        .Some(std.json.Value.parse(r#"{"arguments":{}}"#)?),
+        .Some(std.json.Value.parse(r#"{"arguments":{"language":"日本語","empty":"","punctuation":"a/b?c=d","":"empty key"}}"#)?)]
+    for context in contexts {
+        let original = completion_context_params(context)?
+        let result = to_value(std.json.decode<CompleteParams>(original.encode())?)?
+        assert_display_fields(original, result, ["ref", "argument", "context"])?
+    }
+}
+test "completion request context survives client emission and server typed operation dispatch" {
+    provide { schema.Native } {
+        let c = test_client()
+        let server = strict_server()
+        let context = std.json.Value.parse(r#"{"arguments":{"language":"en","region":"US","empty":""}}"#)?
+        let expected_context = context.encode()
+        let original = completion_context_params(.Some(context))?
+        let params = std.json.decode<CompleteParams>(original.encode())?
+        let (id, request) = c.request("completion/complete", params)?
+        let seen: u64 = 0
+        let .Some(reply) = server.handle_with(request) { _h, operation => try {
+            let decoded = decode_context<CompleteParams>(operation)?
+            assert std.json.encode(decoded.context) == expected_context
+            seen += 1
+            OperationResult.Completion(CompleteResult { result: ResultInfo {}, completion: Completion { values: ["prefix-result"] } })
+        } } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert seen == 1 && c.receive<CompleteResult>(reply, id)? is .Complete(result) && result.completion.values == ["prefix-result"]
+    }
+}
+test "invalid completion contexts preserve existing subscriptions ordinary progress and RPC state" {
+    provide { schema.Native } {
+        let c = test_client()
+        let server = strict_server()
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("completion-other-progress"))?
+        for _i in 0..256 {
+            let invalid = completion_context_params(.Some(std.json.Value.parse(r#"{"arguments":{"x":null}}"#)?))?
+            let rejected = try c.request("completion/complete", invalid)
+            assert rejected is .Err(error) && error.kind == .InvalidParams
+            assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        }
+        assert c.receive_notification(run_failure_progress("completion-other-progress")?)?.is_some()
+        let frames = server.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+test "completion context complexity limits apply before raw request emission" {
+    provide { schema.Native } {
+        let c = test_client()
+        let nodes: Vec<std.json.Value> = []
+        for _i in 0..32_767 { nodes.push(.Null) }
+        let context = control_field(empty_object(), "future", .Some(.List(nodes.items)))
+        let rejected = try c.request("completion/complete", completion_context_params(.Some(context))?)
+        assert rejected is .Err(error) && error.kind == .InvalidParams
+        assert c.pending_count() == 0
+    }
+}
+test "completion totals preserve pinned number values instead of narrowing to unsigned integers" {
+    provide { schema.Native } {
+        let c = test_client()
+        for raw in ["0.5", "-0", "-1.25", "18446744073709551616", "1.2345678901234567890123456789"] {
+            let completion = control_field(std.json.Value.parse(r#"{"values":[]}"#)?, "total", .Some(std.json.Value.parse(raw)?))
+            let body = control_field(empty_object(), "completion", .Some(completion))
+            let parsed = std.json.decode<CompleteResult>(body.encode())?
+            assert to_value(parsed)?.get("completion")?.get("total")? == std.json.Value.parse(raw)?
+            let (id, _request) = c.request("completion/complete", completion_context_params(.None)?)?
+            let .Complete(parsed) = c.receive<CompleteResult>(envelope_wire(id, body)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing completion result") }
+            assert to_value(parsed)?.get("completion")?.get("total")? == std.json.Value.parse(raw)?
+        }
+    }
+}
+
+test "typed completion context constructors expose string bindings while encoding dictionaries" {
+    let context = CompletionContext { arguments: .Some([
+        CompletionArgument { name: "language", value: "日本語" }, CompletionArgument { name: "empty", value: "" },
+        CompletionArgument { name: "", value: "empty key" },
+    ]) }
+    context.validate()?
+    assert context.get_argument("language") == .Some("日本語") && context.get_argument("empty") == .Some("")
+    assert context.get_argument("") == .Some("empty key") && context.get_argument("missing").is_none()
+    let value = to_value(context)?
+    assert value.get("arguments")?.is_object() && !value.get("arguments")?.is_array()
+    let restored = std.json.decode<CompletionContext>(value.encode())?
+    assert restored.get_argument("language") == .Some("日本語")
+    assert to_value(CompletionContext {})?.get_view("arguments").is_none()
+    assert to_value(CompletionContext { arguments: .Some([]) })?.get("arguments")?.is_object()
+    assert to_value(CompletionContext { arguments: .Some([]) })?.get("arguments")?.len() == 0
+}
+
+@derive(Copy)
+priv struct ContextCompletionHandler { priv calls: u64 = 0 }
+impl Handler for ContextCompletionHandler {
+    fn list_tools(_h: Self) -> Vec<Tool> { [] }
+    fn call_tool(mut _h: Self, _name: str, _args: std.json.Value) -> CallToolResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_resources(_h: Self) -> Vec<Resource> { [] }
+    fn read_resource(mut _h: Self, _uri: str) -> ReadResourceResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_prompts(_h: Self) -> Vec<Prompt> { [] }
+    fn get_prompt(mut _h: Self, _name: str, _args: std.json.Value) -> GetPromptResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn complete(mut h: Self, params: CompleteParams) -> CompleteResult fails { jsonrpc.RpcError } {
+        let .Some(context) = params.context else { fail jsonrpc.RpcError.invalid_params("Expected context") }
+        let language = context.get_argument("language").unwrap_or("missing")
+        h.calls += 1
+        CompleteResult { result: ResultInfo {}, completion: Completion { values: ["${params.argument.value}:$language"], total: .Some(JsonNumber.parse("0.5") catch { std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("Invalid test total") }) } }
+    }
+}
+
+test "ordinary completion handlers receive typed context and emit exact numeric totals" {
+    provide { schema.Native } {
+        let server = Server.new(Implementation { name: "context-handler", version: "1" }, Features { completions: true }, ContextCompletionHandler {})
+        let c = test_client()
+        let params = CompleteParams { reference: .Resource { uri: "custom:{id}" }, argument: CompletionArgument { name: "id", value: "pre" },
+            context: .Some(CompletionContext { arguments: .Some([CompletionArgument { name: "language", value: "en" }]) }) }
+        let (id, request) = c.request("completion/complete", params)?
+        let .Complete(result) = c.receive<CompleteResult>(server.handle_str(request) ?? "", id)? else { fail jsonrpc.RpcError.internal_error("Missing result") }
+        assert result.completion.values == ["pre:en"] && server.handler.calls == 1
+        assert result.completion.total is .Some(total) && total.text() == "0.5"
+        assert c.pending_count() == 0
+    }
+}
+
+test "completion context bounds duplicate typed bindings and enclosing depth remain checked" {
+    let duplicate = CompletionContext { arguments: .Some([CompletionArgument { name: "x", value: "one" }, CompletionArgument { name: "x", value: "two" }]) }
+    assert (try duplicate.validate()).is_err()
+    provide { schema.Native } {
+        let c = test_client()
+        let params = CompleteParams { reference: .Prompt { name: "p" }, argument: CompletionArgument { name: "x", value: "" }, context: .Some(duplicate) }
+        let rejected = try c.request("completion/complete", params)
+        assert rejected is .Err(error) && error.kind == .InvalidParams
+        assert c.pending_count() == 0 && c.routes.watches.is_empty()
+    }
+    let bindings: Vec<CompletionArgument> = []
+    for i in 0..32_766 { bindings.push(CompletionArgument { name: "arg-$i", value: "" }) }
+    let exact = CompletionContext { arguments: .Some(bindings.clone()) }
+    exact.validate()?
+    assert std.json.decode<CompletionContext>(std.json.encode(exact))?.get_argument("arg-32765") == .Some("")
+    bindings.push(CompletionArgument { name: "overflow", value: "" })
+    assert (try CompletionContext { arguments: .Some(bindings) }.validate()).is_err()
+    let text = "x"
+    for _i in 0..20 { text.push(text.clone()) }
+    let overhead = std.json.encode(CompletionContext { arguments: .Some([CompletionArgument { name: "x", value: "" }]) }).len()
+    let exact = CompletionContext { arguments: .Some([CompletionArgument { name: "x", value: text[..1_048_576 - overhead].clone() }]) }
+    exact.validate()?
+    let too_large = CompletionContext { arguments: .Some([CompletionArgument { name: "x", value: text[..1_048_577 - overhead].clone() }]) }
+    assert (try too_large.validate()).is_err()
+    let at: u64 = 0
+    assert (try std.Json.from_json_at<CompleteParams>(std.bytes.of_str(completion_context_params(.Some(empty_object()))?.encode()), mut at, 127)).is_err()
+}
+
+test "raw completion contexts keep future data and do not supply client capabilities or argument identity" {
+    provide { schema.Native } {
+        let c = test_client()
+        let context = std.json.Value.parse(r#"{"arguments":{"language":"en","clientCapabilities":"data only"},"future":{"value":[null,0.5]}}"#)?
+        let params = completion_context_params(.Some(context.clone()))?
+        let (_id, wire) = c.request("completion/complete", params)?
+        let .Request(request) = jsonrpc.parse_message(wire)? else { fail jsonrpc.RpcError.internal_error("Missing request") }
+        let emitted = request.decode_params<std.json.Value>()?
+        assert emitted.get("context")? == context
+        assert emitted.get("argument")?.get("name")?.as_str() == .Some("target")
+        assert emitted.get("argument")?.get("value")?.as_str() == .Some("prefix")
+        assert c.capabilities.len() == 0 && !c.extension_enabled(tasks.ID)
+        let decoded = std.json.decode<CompleteParams>(emitted.encode())?
+        assert decoded.context is .Some(value) && value.get_argument("language") == .Some("en")
+    }
+}

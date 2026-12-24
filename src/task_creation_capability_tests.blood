@@ -1,0 +1,163 @@
+namespace mcp
+
+priv fn input_required_task(input: InputRequiredResult) -> tasks.Task {
+    tasks.Task {
+        task_id: "task-handle-must-not-leak", status: .InputRequired,
+        created_at: "2026-12-24T00:00:00Z", last_updated_at: "2026-12-24T00:00:00Z",
+        ttl_ms: .Some(60_000), input_requests: input.input_requests.clone(),
+    }
+}
+
+priv fn task_capability_server() -> Server<StrictHandler> fails { jsonrpc.RpcError } {
+    let server = Server.new(Implementation { name: "task-capability-test", version: "1" },
+        Features { tools: true, resources: true, prompts: true }, StrictHandler {})
+    server.enable_extension(tasks.ID, empty_object())?
+    server
+}
+
+priv fn task_capability_request(method: str, elicitation: Option<std.json.Value>) -> str fails { jsonrpc.Error, std.json.Bad } {
+    let capabilities = std.json.object()
+    let extensions = std.json.object()
+    extensions.push(tasks.ID, empty_object())
+    capabilities.push("extensions", extensions.finish())
+    if elicitation is .Some(settings) { capabilities.push("elicitation", settings) }
+    let params = match method {
+        "tools/call" => r#"{"name":"strict","arguments":{"text":"ok"}}"#,
+        "resources/read" => r#"{"uri":"memory://task"}"#,
+        _ => r#"{"name":"task","arguments":{}}"#,
+    }
+    let request = test_request(method, params)?
+    let marker = r#""io.modelcontextprotocol/clientCapabilities":{}"#
+    let replacement = r#""io.modelcontextprotocol/clientCapabilities":"#
+    replacement.push(capabilities.finish().encode())
+    request.replace(marker, replacement)
+}
+
+priv fn assert_task_mode_rejected(method: str, settings: std.json.Value, task: tasks.Task, missing_mode: str)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error, jsonrpc.RpcError, std.json.Bad, NotFound } {
+    let server = task_capability_server()?
+    let request = task_capability_request(method, .Some(settings.clone()))?
+    let calls: u64 = 0
+    let .Some(raw) = server.handle_with(request) { _handler, _context =>
+        calls += 1
+        .Ok(OperationResult.Task(task.clone()))
+    } else { fail jsonrpc.RpcError.internal_error("Expected a task-creation response") }
+    assert calls == 1
+    let response = jsonrpc.parse_response_bytes(raw)?
+    assert response.id == jsonrpc.Id.int(1)
+    let .Some(error) = response.error() else { fail jsonrpc.RpcError.internal_error("Expected a missing-mode error") }
+    assert error.code == -32021
+    let .Some(data) = error.decode_data<MissingCapabilities>()? else { fail jsonrpc.RpcError.internal_error("Missing capability error data") }
+    let required = data.required_capabilities.get("elicitation")?
+    assert required.len() == 1
+    assert required.get(missing_mode)?.is_object()
+    let encoded = jsonrpc.encode_response(response)?
+    assert !encoded.contains(task.task_id)
+    assert !encoded.contains("inputRequests")
+    assert !encoded.contains(r#""resultType":"task""#)
+}
+
+priv fn assert_task_mode_allowed(method: str, settings: Option<std.json.Value>, task: tasks.Task)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error, jsonrpc.RpcError, std.json.Bad } {
+    let server = task_capability_server()?
+    let request = task_capability_request(method, settings)?
+    let .Some(raw) = server.handle_with(request) { _handler, _context => .Ok(OperationResult.Task(task.clone())) }
+        else { fail jsonrpc.RpcError.internal_error("Expected a task-creation response") }
+    let response = jsonrpc.parse_response_bytes(raw)?
+    assert response.is_ok()
+    let result = response.decode_result<tasks.Task>()?
+    assert result.task_id == task.task_id
+    assert result.status == task.status
+    assert result.input_requests == task.input_requests
+    assert jsonrpc.encode_response(response)?.contains(r#""resultType":"task""#)
+}
+
+test "URL only clients cannot receive form inputs in task creation results" {
+    provide { schema.Native } {
+        let settings = std.json.object()
+        settings.push("url", empty_object())
+        let settings = settings.finish()
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            assert_task_mode_rejected(method, settings, input_required_task(elicitation_form_input(true)), "form")?
+            assert_task_mode_rejected(method, settings, input_required_task(elicitation_form_input(false)), "form")?
+        }
+    }
+}
+
+test "form only clients cannot receive URL inputs in task creation results" {
+    provide { schema.Native } {
+        let settings = std.json.object()
+        settings.push("form", empty_object())
+        let settings = settings.finish()
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            assert_task_mode_rejected(method, settings, input_required_task(elicitation_url_input()), "url")?
+            assert_task_mode_rejected(method, empty_object(), input_required_task(elicitation_url_input()), "url")?
+        }
+    }
+}
+
+test "task creation preserves supported modes legacy form default and working tasks without inputs" {
+    provide { schema.Native } {
+        let form = std.json.object()
+        form.push("form", empty_object())
+        let form = form.finish()
+        let url = std.json.object()
+        url.push("url", empty_object())
+        let url = url.finish()
+        for method in ["tools/call", "resources/read", "prompts/get"] {
+            assert_task_mode_allowed(method, .Some(form.clone()), input_required_task(elicitation_form_input(true)))?
+            assert_task_mode_allowed(method, .Some(form.clone()), input_required_task(elicitation_form_input(false)))?
+            assert_task_mode_allowed(method, .Some(empty_object()), input_required_task(elicitation_form_input(true)))?
+            assert_task_mode_allowed(method, .Some(empty_object()), input_required_task(elicitation_form_input(false)))?
+            assert_task_mode_allowed(method, .Some(url.clone()), input_required_task(elicitation_url_input()))?
+            let working = input_required_task(elicitation_form_input(true))
+            working.status = .Working
+            working.input_requests = .None
+            assert_task_mode_allowed(method, .None, working)?
+        }
+    }
+}
+
+test "task creation validates every serialized pending input even on a working task" {
+    provide { schema.Native } {
+        let first = elicitation_url_input().input_requests.clone().unwrap_or(empty_object())
+        let second = elicitation_form_input(true).input_requests.clone().unwrap_or(empty_object())
+        let requests = std.json.object()
+        requests.push("supported-url", first.get("one")?)
+        requests.push("unsupported-form", second.get("one")?)
+        let task = input_required_task(InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests.finish()) })
+        let url = std.json.object()
+        url.push("url", empty_object())
+        let url = url.finish()
+        assert_task_mode_rejected("tools/call", url, task, "form")?
+        // creation_result serializes any present inputRequests; changing status
+        // cannot be used to bypass validation of the actual outgoing payload.
+        task.status = .Working
+        assert_task_mode_rejected("tools/call", url, task, "form")?
+    }
+}
+
+test "task creation checks capabilities anew for each request on the same server" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        let task = input_required_task(elicitation_form_input(true))
+        let url = std.json.object()
+        url.push("url", empty_object())
+        let url = url.finish()
+        let form = std.json.object()
+        form.push("form", empty_object())
+        let form = form.finish()
+        for settings in [url.clone(), form, url.clone()] {
+            let request = task_capability_request("tools/call", .Some(settings.clone()))?
+            let .Some(raw) = server.handle_with(request) { _handler, _context => .Ok(OperationResult.Task(task.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Expected a task-creation response") }
+            let response = jsonrpc.parse_response_bytes(raw)?
+            if settings.get_view("form").is_some() {
+                assert response.is_ok()
+            } else {
+                let .Some(error) = response.error() else { fail jsonrpc.RpcError.internal_error("Expected rejection") }
+                assert error.code == -32021
+            }
+        }
+    }
+}

@@ -1,0 +1,435 @@
+namespace mcp
+
+priv fn payload_descriptor(kind: str) -> events.EventType fails { std.json.Bad } {
+    events.EventType { name: "changed", description: "payload binding",
+        input_schema: std.json.Value.parse(r#"{"type":"object","properties":{"channel":{"type":"string"}},"additionalProperties":false}"#)?,
+        payload_schema: std.json.Value.parse(r#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"#.replace(r#""integer""#, std.json.encode(kind)))? }
+}
+
+priv fn receive_event_page(mut c: Client, descriptors: Vec<events.EventType>)
+    needs { schema.Native } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let (id, _request) = c.extension_request("events/list", Empty {})?
+    let fields = std.json.object()
+    fields.push("events", to_value(descriptors)?)
+    fields.push("resultType", .Str("complete"))
+    let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), fields.finish()))?
+    let _ = c.receive<events.ListResult>(raw, id)?
+}
+
+priv fn payload_client() -> Client needs { schema.Native } fails { jsonrpc.Error, jsonrpc.RpcError, std.json.Bad } {
+    let c = termination_client()?
+    receive_event_page(mut c, [payload_descriptor("integer")?])?
+    c
+}
+
+priv fn payload_note(id: jsonrpc.Id, event_id: str, data: std.json.Value) -> str fails { jsonrpc.RpcError } {
+    let fields = control_field(incoming_occurrence(id, event_id)?, "data", .Some(data.clone()))
+    control_note("notifications/events/event", fields)
+}
+
+test "client event payload mismatches do not reserve IDs advance cursors or close subscriptions" {
+    provide { schema.Native } {
+        for raw in ["{}", r#"{"value":"wrong"}"#, r#"{"value":0.5}"#, r#"{"value":1,"extra":true}"#] {
+            let c = payload_client()?
+            let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+            c.receive_notification(termination_active(id)?)?
+            let result = try c.receive_notification(payload_note(id, "repair", std.json.Value.parse(raw)?)?)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1 && c.event_cursor(id) == .Some("start")
+            assert c.routes.watches[0].seen_events.is_empty()
+            let repaired = payload_note(id, "repair", std.json.Value.parse(r#"{"value":1}"#)?)?
+            assert c.receive_notification(repaired)?.is_some()
+            assert c.receive_notification(repaired)?.is_none()
+            assert c.event_cursor(id) == .Some("accepted-position")
+            assert c.cancel(id, "cleanup")?.is_some()
+        }
+    }
+}
+
+test "already seen event IDs still undergo bound payload validation before duplicate suppression" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(id)?)?
+        let valid = payload_note(id, "same", std.json.Value.parse(r#"{"value":1}"#)?)?
+        assert c.receive_notification(valid)?.is_some()
+        let bad = payload_note(id, "same", std.json.Value.parse(r#"{"value":"invalid"}"#)?)?
+        let result = try c.receive_notification(bad)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert c.routes.watches[0].seen_events == ["same"]
+        assert c.event_cursor(id) == .Some("accepted-position")
+        assert c.receive_notification(valid)?.is_none()
+        let _ = c.cancel(id, "cleanup")?
+    }
+}
+
+test "payload rejection cannot rotate a full event deduplication ring" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(id)?)?
+        // Seed a valid full-cache state; ring mechanics are separately covered by
+        // receive-side tests, without repeating thousands of schema compilations.
+        for i in 0..1024 { c.routes.watches[0].seen_events.push("ring-$i") }
+        let before = c.routes.watches[0].seen_events.clone()
+        let bad = payload_note(id, "fresh", std.json.Value.parse(r#"{"value":"invalid"}"#)?)?
+        assert (try c.receive_notification(bad)).is_err()
+        assert c.routes.watches[0].seen_events == before && c.routes.watches[0].seen_offset == 0
+        assert c.event_cursor(id) == .Some("start")
+        let valid = payload_note(id, "fresh", std.json.Value.parse(r#"{"value":7}"#)?)?
+        assert c.receive_notification(valid)?.is_some()
+        assert c.routes.watches[0].seen_offset == 1 && c.routes.watches[0].seen_events[0] == "fresh"
+        let _ = c.cancel(id, "cleanup")?
+    }
+}
+
+test "event descriptor refresh applies to new streams without rebinding existing subscriptions" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let (old, _request) = c.extension_request("events/stream", termination_params("old-progress"))?
+        c.receive_notification(termination_active(old)?)?
+        receive_event_page(mut c, [payload_descriptor("string")?])?
+        let (fresh, _request) = c.extension_request("events/stream", termination_params("fresh-progress"))?
+        c.receive_notification(termination_active(fresh)?)?
+        let integer = std.json.Value.parse(r#"{"value":1}"#)?
+        let string = std.json.Value.parse(r#"{"value":"text"}"#)?
+        assert (try c.receive_notification(payload_note(old, "shared", string)?)).is_err()
+        assert c.receive_notification(payload_note(old, "shared", integer)?)?.is_some()
+        assert (try c.receive_notification(payload_note(fresh, "shared", integer)?)).is_err()
+        assert c.event_cursor(fresh) == .Some("start")
+        assert c.receive_notification(payload_note(fresh, "shared", string)?)?.is_some()
+        assert c.pending_count() == 2
+        c.cancel(old, "cleanup")?
+        let _ = c.cancel(fresh, "cleanup")?
+    }
+}
+
+test "malformed event descriptor pages cannot partially weaken the client registry" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let invalid = payload_descriptor("integer")?
+        invalid.name = "bad-second"
+        invalid.input_schema = std.json.Value.parse(r#"{"type":"object","minProperties":-1}"#)?
+        let (id, _request) = c.extension_request("events/list", Empty {})?
+        let fields = std.json.object()
+        let descriptors: Vec<events.EventType> = [payload_descriptor("string")?, invalid]
+        fields.push("events", to_value(descriptors)?)
+        fields.push("resultType", .Str("complete"))
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), fields.finish()))?
+        let result = try c.receive<Empty>(raw, id)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+        let (stream, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(stream)?)?
+        assert (try c.receive_notification(payload_note(stream, "same", std.json.Value.parse(r#"{"value":"wrong"}"#)?)?)).is_err()
+        assert c.receive_notification(payload_note(stream, "same", std.json.Value.parse(r#"{"value":1}"#)?)?)?.is_some()
+        let _ = c.cancel(stream, "cleanup")?
+    }
+}
+
+test "unknown event descriptors unsupported delivery and invalid subscription arguments allocate no request IDs" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let control = payload_client()?
+        for raw in [r#"{"name":"unknown"}"#, "{}", r#"{"name":"changed","arguments":null}"#,
+            r#"{"name":"changed","arguments":{"channel":42}}"#,
+            r#"{"name":"changed","name":"changed"}"#] {
+            let result = try c.request("events/stream", std.json.Value.parse(raw)?)
+            assert result is .Err(error) && error.kind == .InvalidParams
+            assert c.pending_count() == 0
+        }
+        let (actual, _request) = c.list_tools()?
+        let (expected, _request) = control.list_tools()?
+        assert actual == expected
+        c.cancel(actual, "cleanup")?
+        let poll_only = payload_descriptor("integer")?
+        poll_only.delivery = ["poll"]
+        receive_event_page(mut c, [poll_only])?
+        assert (try c.extension_request("events/stream", termination_params("unsupported"))).is_err()
+        assert c.pending_count() == 0
+    }
+}
+
+test "events list replies validate descriptor presence duplicate names and required raw fields" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let descriptor = to_value(payload_descriptor("integer")?)?
+        let missing_delivery = control_field(descriptor, "delivery", .None)
+        let pages: Vec<std.json.Value> = [empty_object(),
+            std.json.Value.parse(r#"{"events":null}"#)?, std.json.Value.parse(r#"{"events":[{}]}"#)?]
+        let fields = std.json.object()
+        fields.push("events", .List(std.buf.one(missing_delivery)))
+        pages.push(fields.finish())
+        let duplicate = std.json.object()
+        let descriptors: Vec<events.EventType> = [payload_descriptor("integer")?, payload_descriptor("integer")?]
+        duplicate.push("events", to_value(descriptors)?)
+        pages.push(duplicate.finish())
+        for field in ["title", "_meta"] {
+            let malformed = control_field(descriptor, field, .Some(std.json.Value.from_i64(42)))
+            let page = std.json.object()
+            page.push("events", .List(std.buf.one(malformed)))
+            pages.push(page.finish())
+        }
+        for page in pages {
+            let (id, _request) = c.extension_request("events/list", Empty {})?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), page))?
+            let result = try c.receive<Empty>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "polled event payloads are validated against the descriptor bound to the request" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        for data in [std.json.Value.parse(r#"{"value":"bad"}"#)?, std.json.Value.parse(r#"{"value":1}"#)?] {
+            let (id, _request) = c.extension_request("events/poll", events.PollParams { name: "changed" })?
+            let result = events.PollResult { events: [events.Occurrence { event_id: "same-event", name: "changed",
+                timestamp: "2026-12-24T00:00:00Z", data: data.clone() }], cursor: .Some("polled"), truncated: false, has_more: false }
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), result))?
+            let received = try c.receive<std.json.Value>(raw, id)
+            if data.get("value")?.is_str() {
+                assert received is .Err(error) && error.kind == .InvalidResponse
+            } else { assert received is .Ok(.Complete(_)) }
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "payload validation preserves unrelated event streams list subscriptions and ordinary progress" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let (target, _request) = c.extension_request("events/stream", termination_params("target-progress"))?
+        let (peer, _request) = c.extension_request("events/stream", termination_params("peer-progress"))?
+        let (ordinary, _request) = c.request("tools/list", run_failure_params("ordinary-progress"))?
+        let filters = to_value(ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        let (subscription, _request) = c.request("subscriptions/listen", filters)?
+        c.receive_notification(termination_note("notifications/subscriptions/acknowledged", subscription, filters)?)?
+        c.receive_notification(termination_active(target)?)?
+        c.receive_notification(termination_active(peer)?)?
+        let integer = std.json.Value.parse(r#"{"value":1}"#)?
+        c.receive_notification(payload_note(peer, "peer-event", integer)?)?
+        let bad = payload_note(target, "repair", std.json.Value.parse(r#"{"value":"bad"}"#)?)?
+        assert (try c.receive_notification(bad)).is_err()
+        assert c.pending_count() == 4
+        assert c.event_cursor(target) == .Some("start") && c.event_cursor(peer) == .Some("accepted-position")
+        assert c.routes.watches[0].seen_events.is_empty() && c.routes.watches[1].seen_events == ["peer-event"]
+        assert c.receive_notification(run_failure_progress("ordinary-progress")?)?.is_some()
+        assert c.receive_notification(termination_note("notifications/tools/list_changed", subscription, empty_object())?)?.is_some()
+        assert c.receive_notification(payload_note(target, "repair", integer)?)?.is_some()
+        c.cancel(target, "cleanup")?
+        c.cancel(peer, "cleanup")?
+        c.cancel(subscription, "cleanup")?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(ordinary.clone(), envelope_tools()?))?
+        assert c.receive<Empty>(raw, ordinary)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "standalone routers require validated event bindings and registry replacement is atomic" {
+    provide { schema.Native } {
+        let router = NotificationRouter.new()
+        let id = jsonrpc.Id.str("stream")
+        assert (try router.register(id, "events/stream", termination_params("progress"))).is_err()
+        assert router.watches.is_empty()
+        router.set_event_types([payload_descriptor("integer")?])?
+        assert (try router.register(jsonrpc.Id.Null, "events/stream", termination_params("null-progress"))).is_err()
+        router.register(id, "events/stream", termination_params("progress"))?
+        assert (try router.register(id, "events/stream", termination_params("duplicate-progress"))).is_err()
+        router.receive(termination_active(id)?)?
+        let bad = payload_descriptor("integer")?
+        bad.name = "invalid"
+        bad.payload_schema = .Bool(true)
+        let rejected = try router.set_event_types([payload_descriptor("string")?, bad])
+        assert rejected is .Err(error) && error.kind == .InvalidParams
+        let first = payload_note(id, "repair", std.json.Value.parse(r#"{"value":"wrong"}"#)?)?
+        assert (try router.receive(first)).is_err()
+        assert router.receive(payload_note(id, "repair", std.json.Value.parse(r#"{"value":1}"#)?)?)?.is_some()
+        // Clearing future descriptors must not silently unbind an existing stream.
+        router.set_event_types([])?
+        assert (try router.register(jsonrpc.Id.int(2), "events/stream", termination_params("new-progress"))).is_err()
+        assert router.receive(payload_note(id, "after-clear", std.json.Value.parse(r#"{"value":2}"#)?)?)?.is_some()
+        assert router.watches.len() == 1
+    }
+}
+
+test "event catalog changes commit only after the requested result decoder succeeds" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let (id, _request) = c.extension_request("events/list", Empty {})?
+        let values: Vec<events.EventType> = [payload_descriptor("string")?]
+        let page = std.json.object()
+        page.push("events", to_value(values)?)
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), page.finish()))?
+        assert (try c.receive<CallToolResult>(raw, id)).is_err()
+        assert c.pending_count() == 0
+        let (stream, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(stream)?)?
+        assert (try c.receive_notification(payload_note(stream, "same", std.json.Value.parse(r#"{"value":"wrong"}"#)?)?)).is_err()
+        assert c.receive_notification(payload_note(stream, "same", std.json.Value.parse(r#"{"value":1}"#)?)?)?.is_some()
+        let _ = c.cancel(stream, "cleanup")?
+    }
+}
+
+test "pending poll requests retain their original payload descriptor across catalog refresh" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let (id, _request) = c.extension_request("events/poll", events.PollParams { name: "changed" })?
+        receive_event_page(mut c, [payload_descriptor("string")?])?
+        let response = events.PollResult { events: [events.Occurrence { event_id: "old-schema", name: "changed",
+            timestamp: "2026-12-24T00:00:00Z", data: std.json.Value.parse(r#"{"value":1}"#)? }],
+            cursor: .Some("polled"), truncated: false, has_more: false }
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), response))?
+        assert c.receive<events.PollResult>(raw, id)? is .Complete(_)
+        let (next, _request) = c.extension_request("events/poll", events.PollParams { name: "changed" })?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(next.clone(), response))?
+        let result = try c.receive<std.json.Value>(raw, next)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+
+test "client event catalogs preserve paginated descriptors and recognize unsupported remote delivery modes" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let remote = payload_descriptor("integer")?
+        remote.name = "webhook-only"
+        remote.delivery = ["webhook"]
+        receive_event_page(mut c, [remote])?
+        assert (try c.extension_request("events/stream", events.PollParams { name: "webhook-only" })).is_err()
+        // A later partial or empty page is not evidence that changed disappeared.
+        receive_event_page(mut c, [])?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(id)?)?
+        assert c.receive_notification(payload_note(id, "valid", std.json.Value.parse(r#"{"value":1}"#)?)?)?.is_some()
+        c.cancel(id, "cleanup")?
+        let all_modes = payload_descriptor("integer")?
+        all_modes.delivery = ["webhook", "poll", "push"]
+        receive_event_page(mut c, [all_modes])?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        assert c.cancel(id, "cleanup")?.is_some()
+    }
+}
+
+test "event payload binding preserves local references and validates data separately from transport metadata" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let descriptor = payload_descriptor("integer")?
+        descriptor.payload_schema = std.json.Value.parse(r##"{"$id":"https://example.test/event","$defs":{"value":{"type":"integer"}},"type":"object","properties":{"value":{"$ref":"#/$defs/value"},"_meta":{"type":"string"}},"required":["value","_meta"],"additionalProperties":false}"##)?
+        receive_event_page(mut c, [descriptor])?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(id)?)?
+        let result = try c.receive_notification(payload_note(id, "same", std.json.Value.parse(r#"{"value":1}"#)?)?)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        // The frame's routing _meta must not satisfy a property required inside data.
+        assert c.routes.watches[0].seen_events.is_empty() && c.event_cursor(id) == .Some("start")
+        let valid = std.json.Value.parse(r#"{"value":1,"_meta":"application payload"}"#)?
+        assert c.receive_notification(payload_note(id, "same", valid)?)?.is_some()
+        let _ = c.cancel(id, "cleanup")?
+    }
+}
+
+test "poll envelope and occurrence batch failures expose no partial results and release pending state" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let good = events.PollResult { events: [events.Occurrence { event_id: "good", name: "changed",
+            timestamp: "2026-12-24T00:00:00Z", data: std.json.Value.parse(r#"{"value":1}"#)? }],
+            cursor: .Some("polled"), truncated: false, has_more: false }
+        let value = to_value(good)?
+        let malformed: Vec<std.json.Value> = []
+        for field in ["events", "cursor", "truncated", "hasMore", "nextPollMs"] { malformed.push(control_field(value, field, .None)) }
+        malformed.push(control_field(value, "cursor", .Some(std.json.Value.from_i64(42))))
+        malformed.push(control_field(value, "truncated", .Some(.Null)))
+        malformed.push(control_field(value, "hasMore", .Some(.Str("false"))))
+        malformed.push(control_field(value, "nextPollMs", .Some(std.json.Value.from_i64(-1))))
+        let batch = good.clone()
+        batch.events.push(events.Occurrence { event_id: "bad-second", name: "changed", timestamp: "2026-12-24T00:00:00Z",
+            data: std.json.Value.parse(r#"{"value":"bad"}"#)? })
+        malformed.push(to_value(batch)?)
+        for reply in malformed {
+            let (id, _request) = c.extension_request("events/poll", events.PollParams { name: "changed" })?
+            let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), reply))?
+            let result = try c.receive<std.json.Value>(raw, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+        let (id, _request) = c.extension_request("events/poll", events.PollParams { name: "changed" })?
+        let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), good))?
+        assert c.receive<events.PollResult>(raw, id)? is .Complete(_)
+    }
+}
+
+test "repeated payload mismatches preserve a pending event stream for same ID correction" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+        c.receive_notification(termination_active(id)?)?
+        let bad = payload_note(id, "repair", std.json.Value.parse(r#"{"value":"bad"}"#)?)?
+        for _i in 0..256 {
+            let result = try c.receive_notification(bad)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1 && c.routes.watches.len() == 1
+            assert c.routes.watches[0].seen_events.is_empty()
+            assert c.event_cursor(id) == .Some("start")
+        }
+        assert c.receive_notification(payload_note(id, "repair", std.json.Value.parse(r#"{"value":1}"#)?)?)?.is_some()
+        assert c.cancel(id, "cleanup")?.is_some()
+        assert c.pending_count() == 0
+    }
+}
+
+test "subprocess event discovery binds payload validation before delivering a corrected same ID occurrence" {
+    provide { std.sys.Host, schema.Native } {
+        let command = std.sys.command("python3")
+        command.args = ["-u", "-c", r#"import json,sys
+prefix='io.modelcontextprotocol/'
+for line in sys.stdin:
+    request=json.loads(line)
+    method=request.get('method')
+    if method=='notifications/cancelled':
+        continue
+    if method=='server/discover':
+        result={'resultType':'complete','ttlMs':0,'cacheScope':'private','supportedVersions':['2026-07-28'],'capabilities':{'extensions':{prefix+'events':{}}}}
+    elif method=='events/list':
+        result={'resultType':'complete','events':[{'name':'changed','description':'subprocess fixture','delivery':['push'],'inputSchema':{'type':'object'},'payloadSchema':{'type':'object','properties':{'value':{'type':'integer'}},'required':['value']}}]}
+    elif method=='events/stream':
+        meta={prefix+'subscriptionId':request['id']}
+        def emit(method,params):
+            print(json.dumps({'jsonrpc':'2.0','method':method,'params':{**params,'_meta':meta}}),flush=True)
+        emit('notifications/events/active',{'cursor':'start','truncated':False,'heartbeatMs':1000})
+        for value in ['invalid',7]:
+            emit('notifications/events/event',{'eventId':'same','name':'changed','timestamp':'2026-12-24T00:00:00Z','data':{'value':value},'cursor':'accepted'})
+        continue
+    else:
+        raise RuntimeError('unexpected method')
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}),flush=True)
+"#]
+        let connection = stdio.ProcessConnection.open(command, 4096)?
+        let c = test_client()
+        let passed = try {
+            let (id, request) = c.discover()?
+            let raw = connection.exchange(mut c, id, request, 2_000_000_000) { _note => }?
+            c.receive<DiscoverResult>(raw, id)?
+            c.enable_extension(events.ID)?
+            let (id, request) = c.extension_request("events/list", Empty {})?
+            let raw = connection.exchange(mut c, id, request, 2_000_000_000) { _note => }?
+            c.receive<events.ListResult>(raw, id)?
+            let (id, request) = c.extension_request("events/stream", events.PollParams { name: "changed" })?
+            connection.send(request)?
+            c.receive_notification(connection.read(2_000_000_000)?)?
+            let invalid = connection.read(2_000_000_000)?
+            let rejected = try c.receive_notification(invalid)
+            let unchanged = rejected is .Err(error) && error.kind == .InvalidResponse && c.event_cursor(id) == .Some("start") && c.pending_count() == 1
+            let accepted = c.receive_notification(connection.read(2_000_000_000)?)?
+            let corrected = accepted.is_some() && c.event_cursor(id) == .Some("accepted") && c.routes.watches[0].seen_events == ["same"]
+            if c.cancel(id, "cleanup")? is .Some(note) { connection.send(note)? }
+            unchanged && corrected && c.pending_count() == 0
+        } catch {
+            jsonrpc.Error { .. } | std.sys.IoError { .. } | stdio.TransportError { .. } => false,
+            stdio.FramingError.InvalidLimit | stdio.FramingError.MessageTooLarge | stdio.FramingError.UnterminatedMessage => false,
+        }
+        stdio.ProcessConnection.close(move connection, 1_000_000_000)?
+        assert passed
+    }
+}

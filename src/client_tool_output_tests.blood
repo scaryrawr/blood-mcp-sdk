@@ -1,0 +1,319 @@
+namespace mcp
+
+priv fn output_tool(name: str, output: Option<std.json.Value>) -> Tool {
+    Tool { name: name.clone(), input_schema: object_schema(), output_schema: output.clone() }
+}
+priv fn receive_output_tools(mut c: Client, tools: Vec<Tool>) needs { schema.Native } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let (id, _request) = c.list_tools()?
+    let body = ListToolsResult { result: ResultInfo {}, cache: CacheInfo {}, tools: tools.clone() }
+    let _ = c.receive<Empty>(envelope_wire(id, to_value(body)?)?, id)?
+}
+priv fn known_output_client(output: std.json.Value) -> Client needs { schema.Native } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let c = test_client()
+    receive_output_tools(mut c, [output_tool("bound", .Some(output.clone()))])?
+    c
+}
+priv fn bound_result(value: Option<std.json.Value>, error: bool) -> std.json.Value fails { jsonrpc.RpcError } {
+    to_value(CallToolResult { result: ResultInfo {}, content: [], is_error: error, structured_content: value.clone() })?
+}
+priv fn assert_bound_output_rejected<R: std.Json>(output: std.json.Value, value: Option<std.json.Value>)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let c = known_output_client(output)?
+    let (id, _request) = c.call_tool("bound", empty_object())?
+    let result = try c.receive<R>(envelope_wire(id, bound_result(value, false)?)?, id)
+    assert result is .Err(error) && error.kind == .InvalidResponse && error.code == 0
+    assert c.pending_count() == 0 && c.routes.watches.is_empty()
+}
+
+test "known tool output schema violations are rejected before typed raw and Empty exposure" {
+    provide { schema.Native } {
+        let output = std.json.Value.parse(r#"{"type":"integer"}"#)?
+        for raw in [r#""wrong""#, "null", "[]", "{}", "false", "0.5"] {
+            let value = std.json.Value.parse(raw)?
+            assert_bound_output_rejected<CallToolResult>(output, .Some(value.clone()))?
+            assert_bound_output_rejected<std.json.Value>(output, .Some(value.clone()))?
+            assert_bound_output_rejected<Empty>(output, .Some(value.clone()))?
+        }
+    }
+}
+test "known schemas require structured content and distinguish present null from omission" {
+    provide { schema.Native } {
+        for output in [empty_object(), std.json.Value.parse(r#"{"type":"null"}"#)?] {
+            assert_bound_output_rejected<CallToolResult>(output, .None)?
+            assert_bound_output_rejected<std.json.Value>(output, .None)?
+            assert_bound_output_rejected<Empty>(output, .None)?
+        }
+        let c = known_output_client(std.json.Value.parse(r#"{"type":"null"}"#)?)?
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<CallToolResult>(envelope_wire(id, bound_result(.Some(.Null), false)?)?, id)? is .Complete(value) && value.structured_content == .Some(std.json.Value.Null)
+    }
+}
+test "catalog schema removal or weakening cannot authorize an already transmitted invalid output" {
+    provide { schema.Native } {
+        let integer = std.json.Value.parse(r#"{"type":"integer"}"#)?
+        for replacement in [Option<std.json.Value>.None, .Some(empty_object())] {
+            let c = known_output_client(integer)?
+            let (old, _request) = c.call_tool("bound", empty_object())?
+            receive_output_tools(mut c, [output_tool("bound", replacement)])?
+            let invalid = bound_result(.Some(.Str("wrong for original")), false)?
+            let received = try c.receive<Empty>(envelope_wire(old, invalid)?, old)
+            assert received is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+            let (fresh, _request) = c.call_tool("bound", empty_object())?
+            assert c.receive<Empty>(envelope_wire(fresh, invalid)?, fresh)? is .Complete(_)
+        }
+    }
+}
+test "catalog strengthening affects future calls but does not retroactively constrain prior requests" {
+    provide { schema.Native } {
+        let c = known_output_client(empty_object())?
+        let (old, _request) = c.call_tool("bound", empty_object())?
+        receive_output_tools(mut c, [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
+        let string_result = bound_result(.Some(.Str("allowed by old schema")), false)?
+        assert c.receive<Empty>(envelope_wire(old, string_result)?, old)? is .Complete(_)
+        let (fresh, _request) = c.call_tool("bound", empty_object())?
+        let received = try c.receive<Empty>(envelope_wire(fresh, string_result)?, fresh)
+        assert received is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+test "concurrent calls retain distinct request time schemas across later catalog replacements" {
+    provide { schema.Native } {
+        let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let (integer, _request) = c.call_tool("bound", empty_object())?
+        receive_output_tools(mut c, [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))])?
+        let (string, _request) = c.call_tool("bound", empty_object())?
+        receive_output_tools(mut c, [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"null"}"#)?))])?
+        assert c.receive<CallToolResult>(envelope_wire(string, bound_result(.Some(.Str("yes")), false)?)?, string)? is .Complete(_)
+        let rejected = try c.receive<Empty>(envelope_wire(integer, bound_result(.Some(.Str("not integer")), false)?)?, integer)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        let (fresh, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<CallToolResult>(envelope_wire(fresh, bound_result(.Some(.Null), false)?)?, fresh)? is .Complete(value) && value.structured_content == .Some(std.json.Value.Null)
+        assert c.pending_count() == 0
+    }
+}
+test "failed caller decoding of a valid tool page cannot replace the last validated catalog" {
+    provide { schema.Native } {
+        let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let (page, _request) = c.list_tools()?
+        let body = ListToolsResult { result: ResultInfo {}, cache: CacheInfo {}, tools: [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))] }
+        assert (try c.receive<RejectDiscovery>(envelope_wire(page, to_value(body)?)?, page)).is_err()
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        let rejected = try c.receive<Empty>(envelope_wire(id, bound_result(.Some(.Str("must still reject")), false)?)?, id)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+test "output schema rejection releases matched pending and progress without disturbing subscriptions" {
+    provide { schema.Native } {
+        let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let server = task_delivery_server()?
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("output-other-progress"))?
+        for _i in 0..256 {
+            let params = control_field(run_failure_params("output-reusable-progress"), "name", .Some(.Str("bound")))
+            let (id, _request) = c.request("tools/call", params)?
+            let rejected = try c.receive<Empty>(envelope_wire(id, bound_result(.Some(.Str("wrong")), false)?)?, id)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 2 && c.routes.watches.len() == 2
+            assert (try c.receive_notification(run_failure_progress("output-reusable-progress")?)).is_err()
+        }
+        assert c.receive_notification(run_failure_progress("output-other-progress")?)?.is_some()
+        let frames = server.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+test "unknown tools remain callable and later discovery cannot retroactively bind their outputs" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (unknown, _request) = c.call_tool("bound", empty_object())?
+        receive_output_tools(mut c, [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
+        let body = bound_result(.Some(.Str("unknown when requested")), false)?
+        assert c.receive<Empty>(envelope_wire(unknown, body)?, unknown)? is .Complete(_)
+        let (known, _request) = c.call_tool("bound", empty_object())?
+        let rejected = try c.receive<Empty>(envelope_wire(known, body)?, known)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+
+test "explicit tool catalog replacement validates atomically clones caller data and consumes no request ID" {
+    provide { schema.Native } {
+        let integer = std.json.Value.parse(r#"{"type":"integer"}"#)?
+        let c = test_client()
+        let control = test_client()
+        let descriptor = output_tool("bound", .Some(integer.clone()))
+        c.set_tools([descriptor.clone()])?
+        control.set_tools([descriptor.clone()])?
+        let before = std.json.encode(c.tool_catalog)
+        descriptor.output_schema = .Some(std.json.Value.parse(r#"{"type":"string"}"#)?)
+        let invalid: Vec<Tool> = [Tool { name: "rootless", input_schema: empty_object() },
+            output_tool("bad-output", .Some(.Bool(true))),
+            output_tool("bad-pattern", .Some(std.json.Value.parse(r#"{"type":"string","pattern":"["}"#)?))]
+        for tool in invalid {
+            assert (try c.set_tools([descriptor.clone(), tool.clone()])).is_err()
+            assert std.json.encode(c.tool_catalog) == before && c.pending_count() == 0
+        }
+        assert (try c.set_tools([descriptor.clone(), descriptor.clone()])).is_err()
+        assert std.json.encode(c.tool_catalog) == before
+        let (actual, raw) = c.call_tool("bound", empty_object())?
+        let (expected, control_raw) = control.call_tool("bound", empty_object())?
+        assert actual == expected && raw == control_raw
+        let rejected = try c.receive<Empty>(envelope_wire(actual, bound_result(.Some(.Str("caller mutation must not affect catalog")), false)?)?, actual)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+
+test "malformed or ambiguous remote tool pages cannot partially overwrite the existing catalog" {
+    provide { schema.Native } {
+        let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let original = std.json.encode(c.tool_catalog)
+        let changed = output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))
+        let pages: Vec<Vec<Tool>> = [[changed.clone(), Tool { name: "bad", input_schema: empty_object() }],
+            [changed.clone(), output_tool("bound", .Some(empty_object()))]]
+        for tools in pages {
+            let (page, _request) = c.list_tools()?
+            let body = ListToolsResult { result: ResultInfo {}, cache: CacheInfo {}, tools: tools.clone() }
+            let result = try c.receive<std.json.Value>(envelope_wire(page, to_value(body)?)?, page)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert std.json.encode(c.tool_catalog) == original && c.pending_count() == 0
+        }
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        let rejected = try c.receive<Empty>(envelope_wire(id, bound_result(.Some(.Str("wrong")), false)?)?, id)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+    }
+}
+
+test "paginated tool discovery upserts names without treating other pages or empty pages as removals" {
+    provide { schema.Native } {
+        let c = test_client()
+        let integer = output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))
+        let (page, _request) = c.list_tools()?
+        let first = ListToolsResult { result: ResultInfo {}, cache: CacheInfo {}, tools: [integer.clone()], next_cursor: .Some("next") }
+        c.receive<ListToolsResult>(envelope_wire(page, to_value(first)?)?, page)?
+        receive_output_tools(mut c, [output_tool("other", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))])?
+        receive_output_tools(mut c, [])?
+        assert c.tool_catalog.len() == 2
+        let (bound, _request) = c.call_tool("bound", empty_object())?
+        let (other, _request) = c.call_tool("other", empty_object())?
+        assert c.receive<CallToolResult>(envelope_wire(other, bound_result(.Some(.Str("ok")), false)?)?, other)? is .Complete(_)
+        let rejected = try c.receive<Empty>(envelope_wire(bound, bound_result(.Some(.Str("wrong")), false)?)?, bound)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}
+
+test "explicit catalog clearing affects future calls without erasing already pinned schemas" {
+    provide { schema.Native } {
+        let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let (old, _request) = c.call_tool("bound", empty_object())?
+        c.set_tools([])?
+        let body = bound_result(.Some(.Str("unknown only for future calls")), false)?
+        let rejected = try c.receive<Empty>(envelope_wire(old, body)?, old)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        let (fresh, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<Empty>(envelope_wire(fresh, body)?, fresh)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "bound schemas preserve execution error policy remote errors and mandatory payload checks" {
+    provide { schema.Native } {
+        let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<CallToolResult>(envelope_wire(id, bound_result(.None, true)?)?, id)? is .Complete(value) && value.is_error
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        let invalid = control_field(tool_call_content(std.json.Value.parse(r#"{"type":"resource","resource":{}}"#)?)?, "isError", .Some(.Bool(true)))
+        assert (try c.receive<Empty>(envelope_wire(id, invalid)?, id)).is_err()
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        let remote = jsonrpc.encode_response(jsonrpc.Response.err(id.clone(), jsonrpc.RpcError.invalid_params("remote")))?
+        let rejected = try c.receive<Empty>(remote, id)
+        assert rejected is .Err(error) && error.kind == .RemoteError && error.code == -32602
+        assert c.pending_count() == 0 && c.routes.watches.is_empty()
+    }
+}
+
+test "wrong IDs cannot consume a tool schema snapshot or retroactively bind an unrelated call" {
+    provide { schema.Native } {
+        let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
+        let (known, _request) = c.call_tool("bound", empty_object())?
+        let (unknown, _request) = c.call_tool("plain", empty_object())?
+        let unknown_body = envelope_wire(unknown, bound_result(.Some(.Str("plain")), false)?)?
+        assert (try c.receive<Empty>(unknown_body, known)).is_err()
+        assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        assert c.receive<Empty>(unknown_body, unknown)? is .Complete(_)
+        let wrong = envelope_wire(known, bound_result(.Some(.Str("wrong")), false)?)?
+        let rejected = try c.receive<Empty>(wrong, known)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0 && c.routes.watches.is_empty()
+    }
+}
+
+test "tool descriptor count limits are inclusive and overflowing refreshes preserve the full catalog" {
+    provide { schema.Native } {
+        let c = test_client()
+        let tools: Vec<Tool> = []
+        for i in 0..1024 { tools.push(output_tool("tool-$i", .None)) }
+        c.set_tools(tools)?
+        assert c.tool_catalog.len() == 1024
+        tools.push(output_tool("overflow", .None))
+        assert (try c.set_tools(tools)).is_err()
+        assert c.tool_catalog.len() == 1024 && c.pending_count() == 0
+        let (page, _request) = c.list_tools()?
+        let body = ListToolsResult { result: ResultInfo {}, cache: CacheInfo {}, tools: [output_tool("overflow", .None)] }
+        let rejected = try c.receive<Empty>(envelope_wire(page, to_value(body)?)?, page)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.tool_catalog.len() == 1024 && c.pending_count() == 0
+    }
+}
+
+test "tool descriptor byte limits are inclusive and rejected replacements retain owned catalog data" {
+    provide { schema.Native } {
+        let c = test_client()
+        let tools: Vec<Tool> = []
+        for i in 0..5 { tools.push(output_tool("tool-$i", .None)) }
+        let overhead = to_value(tools)?.encode().len()
+        let available = 4_194_304 - overhead
+        let text = "x"
+        for _i in 0..20 { text.push(text.clone()) }
+        for i in 0..5 {
+            let size = available / 5 + if i == 4 { available % 5 } else { 0 }
+            tools[i].description = text[..size].clone()
+        }
+        assert to_value(tools)?.encode().len() == 4_194_304
+        c.set_tools(tools)?
+        assert to_value(c.tool_catalog)?.encode().len() == 4_194_304
+        tools[0].description.push("x")
+        let rejected = try c.set_tools(tools)
+        assert rejected is .Err(error) && error.kind == .InvalidParams
+        assert to_value(c.tool_catalog)?.encode().len() == 4_194_304 && c.pending_count() == 0
+    }
+}
+
+test "bound output validation preserves schema references and per RPC MRTR and task variant handling" {
+    provide { schema.Native } {
+        let referenced = std.json.Value.parse(r##"{"$defs":{"Output":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}},"$ref":"#/$defs/Output"}"##)?
+        let c = known_output_client(referenced)?
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        assert c.receive<CallToolResult>(envelope_wire(id, bound_result(.Some(std.json.Value.parse(r#"{"x":1}"#)?), false)?)?, id)? is .Complete(_)
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        let rejected = try c.receive<Empty>(envelope_wire(id, bound_result(.Some(std.json.Value.parse(r#"{"x":"wrong"}"#)?), false)?)?, id)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        let (id, _request) = c.call_tool("bound", empty_object())?
+        let continuation = InputRequiredResult { result_type: .InputRequired, request_state: .Some("opaque") }
+        let .InputRequired(input) = c.receive<CallToolResult>(envelope_wire(id, to_value(continuation)?)?, id)? else { fail jsonrpc.RpcError.internal_error("Missing continuation") }
+        c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))])?
+        let original = to_value(CallToolParams { name: "bound" })?
+        let (retry, _request) = c.retry("tools/call", original, input) { _method, _params => empty_object() }?
+        assert c.receive<CallToolResult>(envelope_wire(retry, bound_result(.Some(.Str("new request uses current descriptor")), false)?)?, retry)? is .Complete(_)
+        let tasks_client = task_get_client()?
+        tasks_client.set_tools([output_tool("bound", .Some(empty_object()))])?
+        let (id, _request) = tasks_client.call_tool("bound", empty_object())?
+        assert tasks_client.receive<CallToolResult>(envelope_wire(id, tasks.creation_result(bare_creation_task(.Working))?)?, id)? is .Task(_)
+        assert tasks_client.pending_count() == 0 && tasks_client.routes.watches.is_empty()
+    }
+}

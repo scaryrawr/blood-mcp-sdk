@@ -1,0 +1,413 @@
+namespace mcp
+
+priv fn sampling_tool_inputs() -> Vec<InputRequiredResult> fails { std.json.Bad } {
+    let values: Vec<InputRequiredResult> = []
+    for raw in [
+        r#"{"messages":[],"maxTokens":16,"tools":[]}"#,
+        r#"{"messages":[],"maxTokens":16,"tools":[{"name":"private-tool-must-not-leak","inputSchema":{"type":"object"}}]}"#,
+        r#"{"messages":[],"maxTokens":16,"toolChoice":{}}"#,
+        r#"{"messages":[],"maxTokens":16,"toolChoice":{"mode":"none"}}"#,
+        r#"{"messages":[],"maxTokens":16,"toolChoice":{"mode":"required"}}"#,
+        r#"{"messages":[],"maxTokens":16,"tools":[],"toolChoice":{"mode":"auto"}}"#
+    ] { values.push(retry_input("sampling/createMessage", std.json.Value.parse(raw)?)) }
+    values
+}
+
+priv fn sampling_settings(tools: Option<std.json.Value>) -> std.json.Value {
+    let settings = std.json.object()
+    if tools is .Some(value) { settings.push("tools", value) }
+    settings.finish()
+}
+
+priv fn sampling_capabilities(settings: Option<std.json.Value>) -> std.json.Value {
+    let capabilities = std.json.object()
+    let extensions = std.json.object()
+    extensions.push(tasks.ID, empty_object())
+    capabilities.push("extensions", extensions.finish())
+    if settings is .Some(value) { capabilities.push("sampling", value) }
+    capabilities.finish()
+}
+
+priv fn sampling_request(method: str, settings: Option<std.json.Value>) -> str fails { jsonrpc.Error, std.json.Bad } {
+    let params = match method {
+        "tools/call" => r#"{"name":"strict","arguments":{"text":"ok"}}"#,
+        "resources/read" => r#"{"uri":"memory://task"}"#,
+        "tasks/get" => r#"{"taskId":"task-handle-must-not-leak"}"#,
+        _ => r#"{"name":"task","arguments":{}}"#,
+    }
+    let request = test_request(method, params)?
+    let replacement = r#""io.modelcontextprotocol/clientCapabilities":"#
+    replacement.push(sampling_capabilities(settings).encode())
+    request.replace(r#""io.modelcontextprotocol/clientCapabilities":{}"#, replacement)
+}
+
+priv fn assert_sampling_tools_error(error: jsonrpc.RpcError) needs { std.r#test.Asserts } fails { jsonrpc.RpcError, std.json.Bad, NotFound } {
+    assert error.code == -32021
+    let .Some(data) = error.decode_data<MissingCapabilities>()? else { fail jsonrpc.RpcError.internal_error("Missing capability data") }
+    let required = data.required_capabilities
+    assert required.len() == 1
+    assert required.get("sampling")?.len() == 1
+    assert required.get("sampling")?.get("tools")?.is_object()
+}
+
+priv fn sampling_retry_client(settings: Option<std.json.Value>, input: InputRequiredResult) -> Client needs { schema.Native } fails { jsonrpc.Error } {
+    let c = test_client()
+    // Retry tests need a valid received input before capabilities narrow. Receipt
+    // authorization itself is covered by the request-snapshot regression suite.
+    c.set_capability("sampling", sampling_settings(.Some(empty_object())))?
+    c.set_capability("roots", empty_object())?
+    let (id, _request) = c.request("tools/call", retry_original())?
+    let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+    c.receive<Empty>(raw, id)?
+    if settings is .Some(value) { c.set_capability("sampling", value)? }
+    else {
+        let current = std.json.object()
+        current.push("roots", empty_object())
+        c.capabilities = current.finish()
+    }
+    c
+}
+
+priv fn sampling_result() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"model":"test","role":"assistant","content":{"type":"text","text":"ok"}}"#)?
+}
+
+test "server sampling tools and toolChoice presence require the tools sub capability on every MRTR method" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        for input in sampling_tool_inputs()? {
+            for method in ["tools/call", "resources/read", "prompts/get"] {
+                let request = sampling_request(method, .Some(empty_object()))?
+                let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.InputRequired(input.clone())) }
+                    else { fail jsonrpc.RpcError.internal_error("Missing sampling reply") }
+                let .Some(error) = jsonrpc.parse_response_bytes(raw)?.error() else { fail jsonrpc.RpcError.internal_error("Expected a missing sampling.tools error") }
+                assert_sampling_tools_error(error)?
+                let text = raw.to_str()?
+                assert !text.contains("private-tool-must-not-leak") && !text.contains("opaque:do-not-edit") && !text.contains("inputRequests")
+            }
+        }
+    }
+}
+
+test "missing or malformed sampling tools settings never grant support" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"tools":[]}"#)?)
+        let settings: Vec<Option<std.json.Value>> = [.None, .Some(empty_object()), .Some(std.json.Value.parse(r#"{"context":{}}"#)?)]
+        for raw in ["null", "false", "true", "42", r#""true""#, "[]"] {
+            settings.push(.Some(sampling_settings(.Some(std.json.Value.parse(raw)?))))
+        }
+        for value in settings {
+            let request = sampling_request("tools/call", value)?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.InputRequired(input.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing sampling reply") }
+            let .Some(error) = jsonrpc.parse_response_bytes(raw)?.error() else { fail jsonrpc.RpcError.internal_error("Expected a sampling capability error") }
+            if (try validate_client_capabilities(sampling_capabilities(value))).is_err() {
+                assert error.code == -32602
+            } else { assert_sampling_tools_error(error)? }
+        }
+    }
+}
+
+test "client sampling tools preflight rejects before callbacks retry allocation or state replay" {
+    provide { schema.Native } {
+        let response = sampling_result()?
+        for input in sampling_tool_inputs()? {
+            let c = sampling_retry_client(.Some(empty_object()), input)?
+            let control = sampling_retry_client(.Some(empty_object()), input)?
+            let calls: u64 = 0
+            let result = try c.retry("tools/call", retry_original(), input) { _method, _params =>
+                calls += 1
+                response.clone()
+            }
+            assert result is .Err(error) && error.kind == .InvalidResponse && error.code == 0 && error.message.contains("tools")
+            assert calls == 0 && c.pending_count() == 0
+            let (actual, actual_raw) = c.list_tools()?
+            let (expected, expected_raw) = control.list_tools()?
+            assert actual == expected && actual_raw == expected_raw
+        }
+    }
+}
+
+test "client sampling tools checks reject malformed subsettings and validate the full batch before any fulfillment" {
+    provide { schema.Native } {
+        let params = std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"toolChoice":{"mode":"none"}}"#)?
+        let input = retry_input("sampling/createMessage", params)
+        let response = sampling_result()?
+        for raw in ["null", "false", "true", "42", r#""true""#, "[]"] {
+            let settings = sampling_settings(.Some(std.json.Value.parse(raw)?))
+            let c = sampling_retry_client(.Some(empty_object()), input)?
+            assert (try c.set_capability("sampling", settings)).is_err()
+            // Deliberately corrupt internal state to retain the retry-layer
+            // defense-in-depth check now that public setters reject this data.
+            c.capabilities = control_field(c.capabilities, "sampling", .Some(settings.clone()))
+            let calls: u64 = 0
+            let result = try c.retry("tools/call", retry_original(), input) { _method, _params =>
+                calls += 1
+                response.clone()
+            }
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert calls == 0 && c.pending_count() == 0
+        }
+        let requests = std.json.object()
+        requests.push("supported-first", std.json.Value.parse(r#"{"method":"roots/list"}"#)?)
+        requests.push("unsupported-second", input.input_requests.clone().unwrap_or(empty_object()).get("one")?)
+        let batch = InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests.finish()) }
+        let c = sampling_retry_client(.Some(empty_object()), batch)?
+        let calls: u64 = 0
+        let roots = std.json.Value.parse(r#"{"roots":[]}"#)?
+        let result = try c.retry("tools/call", retry_original(), batch) { method, _params =>
+            calls += 1
+            if method == "roots/list" { roots.clone() } else { response.clone() }
+        }
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert calls == 0 && c.pending_count() == 0
+    }
+}
+
+test "explicit object sampling tools support preserves tools choices and opaque retry state" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        let response = sampling_result()?
+        for tools in [empty_object(), std.json.Value.parse(r#"{"example.test/future":true}"#)?] {
+            let settings = sampling_settings(.Some(tools.clone()))
+            for input in sampling_tool_inputs()? {
+                let request = sampling_request("tools/call", .Some(settings.clone()))?
+                let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.InputRequired(input.clone())) }
+                    else { fail jsonrpc.RpcError.internal_error("Missing supported sampling reply") }
+                assert jsonrpc.parse_response_bytes(raw)?.is_ok()
+                let c = sampling_retry_client(.Some(settings.clone()), input)?
+                let calls: u64 = 0
+                let (_id, raw) = c.retry("tools/call", retry_original(), input) { _method, _params =>
+                    calls += 1
+                    response.clone()
+                }?
+                assert calls == 1 && c.pending_count() == 1
+                assert raw.contains("opaque:do-not-edit") && raw.contains("inputResponses")
+            }
+        }
+    }
+}
+
+test "sampling sub capability checks protect inline task creation and detailed get results on every request" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        for input in sampling_tool_inputs()? {
+            let task = input_required_task(input)
+            for method in ["tools/call", "resources/read", "prompts/get", "tasks/get"] {
+                let request = sampling_request(method, .Some(empty_object()))?
+                let value = to_value(task)?
+                let .Some(raw) = server.handle_with(request) { _h, _context =>
+                    .Ok(if method == "tasks/get" { OperationResult.Extension(value.clone()) } else { OperationResult.Task(task.clone()) })
+                } else { fail jsonrpc.RpcError.internal_error("Missing task reply") }
+                let .Some(error) = jsonrpc.parse_response_bytes(raw)?.error() else { fail jsonrpc.RpcError.internal_error("Expected a task sampling capability error") }
+                assert_sampling_tools_error(error)?
+                assert !raw.to_str()?.contains(task.task_id) && !raw.to_str()?.contains("inputRequests")
+            }
+        }
+    }
+}
+
+priv fn sampling_listen(mut server: Server<TaskDeliveryHandler>, id: jsonrpc.Id, filter: NotificationFilter, settings: Option<std.json.Value>)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let params = std.json.object()
+    params.push("notifications", to_value(filter)?)
+    params.push("_meta", to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: sampling_capabilities(settings) })?)
+    let request = jsonrpc.encode_request(jsonrpc.Request.with_params(id.clone(), "subscriptions/listen", params.finish())?)?
+    let .Some(raw) = server.handle_str(request) else { fail jsonrpc.RpcError.internal_error("Missing listen acknowledgment") }
+    assert raw.contains("notifications/subscriptions/acknowledged")
+}
+
+test "sampling tools failures close only incompatible task subscriptions using their own capability context" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"toolChoice":{}}"#)?)
+        let task = input_required_task(input)
+        let supported = sampling_settings(.Some(empty_object()))
+        sampling_listen(mut server, jsonrpc.Id.str("bad"), NotificationFilter { task_ids: .Some([task.task_id.clone()]) }, .Some(empty_object()))?
+        sampling_listen(mut server, jsonrpc.Id.int(2), NotificationFilter { task_ids: .Some([task.task_id.clone()]) }, .Some(supported.clone()))?
+        sampling_listen(mut server, jsonrpc.Id.int(3), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
+        sampling_listen(mut server, jsonrpc.Id.int(4), NotificationFilter { task_ids: .Some(["other-task"]) }, .None)?
+        // A subsequent capable request must not upgrade the original bad listener.
+        let request = sampling_request("tasks/get", .Some(supported.clone()))?
+        let value = to_value(task)?
+        let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(value.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing capable get reply") }
+        assert jsonrpc.parse_response_bytes(raw)?.is_ok()
+        let messages = server.publish(Change.Task(task.clone()))?
+        assert messages.len() == 2
+        let errors: u64 = 0
+        let notes: u64 = 0
+        for frame in messages {
+            match jsonrpc.parse_message(frame)? {
+                .Response(response) => {
+                    errors += 1
+                    assert response.id == jsonrpc.Id.str("bad")
+                    let .Some(error) = response.error() else { fail jsonrpc.RpcError.internal_error("Expected scoped sampling failure") }
+                    assert_sampling_tools_error(error)?
+                    assert !frame.contains(task.task_id) && !frame.contains("inputRequests")
+                },
+                .Notification(note) => {
+                    notes += 1
+                    assert note.method == "notifications/tasks" && task_delivery_id(frame)? == jsonrpc.Id.int(2)
+                },
+                _ => fail jsonrpc.RpcError.internal_error("Unexpected server request"),
+            }
+        }
+        assert errors == 1 && notes == 1 && server.subscription_count() == 3
+        assert server.publish(Change.Task(task.clone()))?.len() == 1
+        let tools = server.publish(.Tools)?
+        assert tools.len() == 1 && task_delivery_id(tools[0])? == jsonrpc.Id.int(3)
+        let other = task.clone()
+        other.task_id = "other-task"
+        other.status = .Working
+        other.input_requests = .None
+        let unrelated = server.publish(Change.Task(other))?
+        assert unrelated.len() == 1 && task_delivery_id(unrelated[0])? == jsonrpc.Id.int(4)
+    }
+}
+
+test "malformed sampling task data rejects publication before any subscriber closure" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"tools":[]}"#)?)
+        let good = input_required_task(input)
+        sampling_listen(mut server, jsonrpc.Id.int(1), NotificationFilter { task_ids: .Some([good.task_id.clone()]) }, .Some(empty_object()))?
+        sampling_listen(mut server, jsonrpc.Id.int(2), NotificationFilter { task_ids: .Some([good.task_id.clone()]) }, .Some(sampling_settings(.Some(empty_object()))))?
+        sampling_listen(mut server, jsonrpc.Id.int(3), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
+        let malformed = good.clone()
+        malformed.input_requests = .Some(std.json.Value.parse(r#"{"one":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16,"tools":null}}}"#)?)
+        let result = try server.publish(Change.Task(malformed))
+        assert result is .Err(error) && error.code == -32602
+        assert server.subscription_count() == 3
+        let messages = server.publish(Change.Task(good))?
+        assert messages.len() == 2 && server.subscription_count() == 2
+        assert server.publish(.Tools)?.len() == 1
+    }
+}
+
+test "plain sampling does not infer tools use from unrelated metadata or require the tools sub capability" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"metadata":{"tools":["application metadata"],"toolChoice":{"mode":"none"}}}"#)?)
+        let request = sampling_request("tools/call", .Some(empty_object()))?
+        let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.InputRequired(input.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing plain sampling reply") }
+        assert jsonrpc.parse_response_bytes(raw)?.is_ok()
+        let c = sampling_retry_client(.Some(empty_object()), input)?
+        let response = sampling_result()?
+        let calls: u64 = 0
+        let (id, _request) = c.retry("tools/call", retry_original(), input) { _method, _params =>
+            calls += 1
+            response.clone()
+        }?
+        assert calls == 1 && c.pending_count() == 1
+        assert c.cancel(id, "cleanup")?.is_some()
+        // The base capability is still required when no subfeature is requested.
+        let missing = sampling_request("tools/call", .None)?
+        let .Some(raw) = server.handle_with(missing) { _h, _context => .Ok(OperationResult.InputRequired(input.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing base sampling failure") }
+        let .Some(error) = jsonrpc.parse_response_bytes(raw)?.error() else { fail jsonrpc.RpcError.internal_error("Expected a base sampling failure") }
+        assert error.code == -32021
+        let .Some(data) = error.decode_data<MissingCapabilities>()? else { fail jsonrpc.RpcError.internal_error("Missing base sampling data") }
+        assert data.required_capabilities.get("sampling")?.is_object()
+        assert data.required_capabilities.get("sampling")?.len() == 0
+    }
+}
+
+test "sampling tools support is rechecked for each request and before client fulfillment" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"tools":[]}"#)?)
+        let supported = sampling_settings(.Some(empty_object()))
+        for settings in [empty_object(), supported.clone(), empty_object()] {
+            let request = sampling_request("tools/call", .Some(settings.clone()))?
+            let .Some(raw) = server.handle_with(request) { _h, _context => .Ok(OperationResult.InputRequired(input.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing sampling reply") }
+            let response = jsonrpc.parse_response_bytes(raw)?
+            if settings.get_view("tools").is_some() { assert response.is_ok() }
+            else {
+                let .Some(error) = response.error() else { fail jsonrpc.RpcError.internal_error("Expected a fresh sampling capability check") }
+                assert_sampling_tools_error(error)?
+            }
+        }
+        let c = sampling_retry_client(.Some(supported.clone()), input)?
+        let control = sampling_retry_client(.Some(supported.clone()), input)?
+        c.set_capability("sampling", empty_object())?
+        let response = sampling_result()?
+        let calls: u64 = 0
+        let denied = try c.retry("tools/call", retry_original(), input) { _method, _params =>
+            calls += 1
+            response.clone()
+        }
+        assert denied is .Err(error) && error.kind == .InvalidResponse
+        assert calls == 0 && c.pending_count() == 0
+        c.set_capability("sampling", supported)?
+        let (actual, _request) = c.retry("tools/call", retry_original(), input) { _method, _params =>
+            calls += 1
+            response.clone()
+        }?
+        let (expected, _request) = control.list_tools()?
+        assert actual == expected && calls == 1
+    }
+}
+
+test "working task status cannot bypass sampling tools checks for serialized pending inputs" {
+    provide { schema.Native } {
+        let server = task_capability_server()?
+        let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"toolChoice":{"mode":"none"}}"#)?)
+        let task = input_required_task(input)
+        task.status = .Working
+        let value = to_value(task)?
+        for method in ["tools/call", "resources/read", "prompts/get", "tasks/get"] {
+            let request = sampling_request(method, .Some(empty_object()))?
+            let .Some(raw) = server.handle_with(request) { _h, _context =>
+                .Ok(if method == "tasks/get" { OperationResult.Extension(value.clone()) } else { OperationResult.Task(task.clone()) })
+            } else { fail jsonrpc.RpcError.internal_error("Missing working task reply") }
+            let .Some(error) = jsonrpc.parse_response_bytes(raw)?.error() else { fail jsonrpc.RpcError.internal_error("Expected a sampling capability failure") }
+            assert_sampling_tools_error(error)?
+            assert !raw.to_str()?.contains(task.task_id)
+        }
+    }
+}
+
+test "subprocess MRTR sampling tools rejection occurs before client run fulfillment or retry I O" {
+    provide { std.sys.Host, schema.Native } {
+        let command = std.sys.command("python3")
+        command.args = ["-u", "-c", r#"import json,sys
+for line in sys.stdin:
+    request=json.loads(line)
+    if 'id' not in request:
+        continue
+    result={'resultType':'input_required','requestState':'opaque','inputRequests':{'sample':{'method':'sampling/createMessage','params':{'messages':[],'maxTokens':16,'tools':[],'toolChoice':{'mode':'none'}}}}}
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}),flush=True)
+"#]
+        let c = test_client()
+        c.set_capability("sampling", empty_object())?
+        let callbacks: u64 = 0
+        let exchanges: u64 = 0
+        let response = sampling_result()?
+        let connection = stdio.ProcessConnection.open(command, 4096)?
+        let rejected = try {
+            c.run<Empty>("tools/call", retry_original(), 2,
+                { request =>
+                    exchanges += 1
+                    connection.send(request)?
+                    connection.read(2_000_000_000)?
+                },
+                { _method, _params =>
+                    callbacks += 1
+                    response.clone()
+                },
+            )?
+            false
+        } catch {
+            jsonrpc.Error { kind: .InvalidResponse, message, .. } => message.contains("sampling.tools"),
+            jsonrpc.Error { .. } | std.sys.IoError { .. } | stdio.TransportError { .. } => false,
+            stdio.FramingError.InvalidLimit | stdio.FramingError.MessageTooLarge | stdio.FramingError.UnterminatedMessage => false,
+        }
+        stdio.ProcessConnection.close(move connection, 1_000_000_000)?
+        assert rejected && callbacks == 0 && exchanges == 1
+        assert c.pending_count() == 0
+    }
+}

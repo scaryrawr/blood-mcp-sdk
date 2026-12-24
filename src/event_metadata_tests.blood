@@ -1,0 +1,214 @@
+namespace mcp
+
+priv fn metadata_event() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"name":"changed","title":"Changed display ✨","description":"Changes","delivery":["poll","push"],"inputSchema":{"type":"object"},"payloadSchema":{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"]},"_meta":{"example.test/source":{"value":[null,0.5]},"":{"emptyName":true}}}"#)?
+}
+priv fn metadata_event_page(value: std.json.Value) -> std.json.Value {
+    let values: Vec<std.json.Value> = [value.clone()]
+    control_field(control_field(empty_object(), "resultType", .Some(.Str("complete"))), "events", .Some(.List(values.items)))
+}
+priv fn assert_event_metadata(expected: std.json.Value, value: events.EventType)
+    needs { std.r#test.Asserts } fails { jsonrpc.RpcError, NotFound } {
+    assert_display_fields(expected, to_value(value)?, ["name", "description", "delivery", "inputSchema", "payloadSchema", "title", "_meta"])?
+}
+
+test "event type title and metadata survive direct typed round trips" {
+    let original = metadata_event()?
+    assert_event_metadata(original, std.json.decode<events.EventType>(original.encode())?)?
+}
+test "typed event discovery receipt retains title metadata and registry descriptors" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let original = metadata_event()?
+        let (id, _request) = c.request("events/list", empty_object())?
+        let .Complete(result) = c.receive<events.ListResult>(envelope_wire(id, metadata_event_page(original))?, id)? else { fail jsonrpc.RpcError.internal_error("Missing discovery") }
+        assert_event_metadata(original, result.events[0])?
+        assert_event_metadata(original, c.routes.event_types[0])?
+        assert c.pending_count() == 0
+    }
+}
+test "explicit event registries preserve metadata through checked client and router replacement" {
+    provide { schema.Native } {
+        let original = metadata_event()?
+        let descriptor = std.json.decode<events.EventType>(original.encode())?
+        let c = termination_client()?
+        c.set_event_types([descriptor.clone()])?
+        assert_event_metadata(original, c.routes.event_types[0])?
+        let router = NotificationRouter.new()
+        router.set_event_types([descriptor])?
+        assert_event_metadata(original, router.event_types[0])?
+    }
+}
+test "event stream requests retain complete metadata snapshots across later registry changes" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let original = metadata_event()?
+        c.set_event_types([std.json.decode<events.EventType>(original.encode())?])?
+        let (id, _request) = c.request("events/stream", termination_params("metadata-stream"))?
+        let changed = control_field(control_field(original, "title", .Some(.Str("Changed later"))), "_meta", .Some(empty_object()))
+        c.set_event_types([std.json.decode<events.EventType>(changed.encode())?])?
+        let .Some(snapshot) = bound_event_descriptor(c.routes, id) else { fail jsonrpc.RpcError.internal_error("Missing stream snapshot") }
+        assert_event_metadata(original, snapshot)?
+        assert_event_metadata(changed, c.routes.event_types[0])?
+        assert c.cancel(id, "done")?.is_some()
+    }
+}
+test "event poll requests retain metadata snapshots independently of discovery refreshes" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let original = metadata_event()?
+        let (page, _request) = c.request("events/list", empty_object())?
+        c.receive<Empty>(envelope_wire(page, metadata_event_page(original))?, page)?
+        let (poll, _request) = c.request("events/poll", termination_params("metadata-poll"))?
+        let changed = control_field(original, "title", .Some(.Str("Fresh discovery label")))
+        let (page, _request) = c.request("events/list", empty_object())?
+        c.receive<Empty>(envelope_wire(page, metadata_event_page(changed))?, page)?
+        let .Some(snapshot) = bound_event_descriptor(c.routes, poll) else { fail jsonrpc.RpcError.internal_error("Missing poll snapshot") }
+        assert_event_metadata(original, snapshot)?
+        assert_event_metadata(changed, c.routes.event_types[0])?
+        assert c.cancel(poll, "done")?.is_some()
+    }
+}
+test "event journal discovery emission preserves configured title and metadata" {
+    provide { schema.Native } {
+        let original = metadata_event()?
+        let journal = events.Journal.new(16)?
+        journal.register(std.json.decode<events.EventType>(original.encode())?)?
+        let server = strict_server()
+        server.enable_extension(events.ID, empty_object())?
+        let c = termination_client()?
+        let (id, request) = c.request("events/list", empty_object())?
+        let .Some(reply) = server.handle_with(request) { _h, context => try { OperationResult.Extension(journal.handle(context, 0, 100) { _args, _event => true }?) } }
+            else { fail jsonrpc.RpcError.internal_error("Missing discovery reply") }
+        let emitted = jsonrpc.parse_response_bytes(reply)?.decode_result<std.json.Value>()?.get("events")?.at(0)?
+        assert_display_fields(original, emitted, ["title", "_meta"])?
+        let .Complete(result) = c.receive<events.ListResult>(reply, id)? else { fail jsonrpc.RpcError.internal_error("Missing event page") }
+        assert_event_metadata(original, result.events[0])?
+    }
+}
+test "event journal restoration preserves optional descriptor metadata rather than discarding it" {
+    provide { schema.Native } {
+        let original = metadata_event()?
+        let journal = events.Journal.new(16)?
+        let document = std.json.Value.parse(journal.snapshot())?
+        let values: Vec<std.json.Value> = [original.clone()]
+        let document = control_field(document, "types", .Some(.List(values.items)))
+        let restored = events.Journal.restore(document.encode())?
+        assert_event_metadata(original, restored.list()[0])?
+        let round_trip = events.Journal.restore(restored.snapshot())?
+        assert_event_metadata(original, round_trip.list()[0])?
+    }
+}
+test "event title and metadata distinguish absent fields from explicit empty values" {
+    let base = control_field(control_field(metadata_event()?, "title", .None), "_meta", .None)
+    let cases: Vec<std.json.Value> = [base.clone(),
+        control_field(base, "title", .Some(.Str(""))),
+        control_field(base, "_meta", .Some(empty_object()))]
+    for original in cases { assert_event_metadata(original, std.json.decode<events.EventType>(original.encode())?)? }
+}
+
+test "invalid local and remote event metadata preserves catalogs snapshots and unrelated progress" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let original = metadata_event()?
+        c.set_event_types([std.json.decode<events.EventType>(original.encode())?])?
+        let (stream, _request) = c.request("events/stream", termination_params("event-meta-stream"))?
+        c.receive_notification(termination_active(stream)?)?
+        let (other, _request) = c.request("tools/list", run_failure_params("event-meta-other"))?
+        for raw in ["null", r#"{"bad key":true}"#, r#"{"example.test/value":{"x":1,"x":2}}"#] {
+            let local = std.json.decode<events.EventType>(original.encode())?
+            local.meta = .Some(std.json.Value.parse(raw)?)
+            assert (try c.set_event_types([local])).is_err()
+            assert_event_metadata(original, c.routes.event_types[0])?
+        }
+        for (field, raw) in [("title", "null"), ("title", "true"), ("_meta", "null"), ("_meta", r#"{"bad key":true}"#)] {
+            let bad = control_field(original, field, .Some(std.json.Value.parse(raw)?))
+            let (page, _request) = c.request("events/list", empty_object())?
+            let rejected = try c.receive<Empty>(envelope_wire(page, metadata_event_page(bad))?, page)
+            assert rejected is .Err(error) && error.kind == .InvalidResponse
+            assert_event_metadata(original, c.routes.event_types[0])?
+            assert c.pending_count() == 2 && c.event_cursor(stream) == .Some("start")
+        }
+        let changed = control_field(original, "title", .Some(.Str("Must not commit")))
+        let (page, _request) = c.request("events/list", empty_object())?
+        assert (try c.receive<RejectDiscovery>(envelope_wire(page, metadata_event_page(changed))?, page)).is_err()
+        assert_event_metadata(original, c.routes.event_types[0])?
+        let .Some(snapshot) = bound_event_descriptor(c.routes, stream) else { fail jsonrpc.RpcError.internal_error("Missing snapshot") }
+        assert_event_metadata(original, snapshot)?
+        assert c.receive_notification(run_failure_progress("event-meta-other")?)?.is_some()
+        assert c.receive_notification(termination_heartbeat(stream)?)?.is_some()
+        assert c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)? is .Complete(_)
+        assert c.cancel(stream, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+
+test "journal metadata restoration rejects malformed supplied optionals before nullable DTO decoding" {
+    provide { schema.Native } {
+        let journal = events.Journal.new(16)?
+        let original = metadata_event()?
+        journal.register(std.json.decode<events.EventType>(original.encode())?)?
+        let before = journal.snapshot()
+        let document = std.json.Value.parse(before)?
+        for (field, raw) in [("title", "null"), ("title", "false"), ("_meta", "null"), ("_meta", "[]"),
+            ("_meta", r#"{"bad key":true}"#), ("_meta", r#"{"example.test/value":{"x":1,"x":2}}"#)] {
+            let bad = control_field(original, field, .Some(std.json.Value.parse(raw)?))
+            let types: Vec<std.json.Value> = [bad]
+            let malformed = control_field(document, "types", .Some(.List(types.items)))
+            assert (try events.Journal.restore(malformed.encode())).is_err()
+            assert journal.snapshot() == before
+        }
+        let invalid = std.json.decode<events.EventType>(original.encode())?
+        invalid.name = "new-invalid"
+        invalid.meta = .Some(.Null)
+        assert (try journal.register(invalid)).is_err()
+        assert journal.snapshot() == before
+    }
+}
+
+test "metadata preserving registry refreshes keep active streams on their original payload schemas" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let original = metadata_event()?
+        c.set_event_types([std.json.decode<events.EventType>(original.encode())?])?
+        let (old, _request) = c.request("events/stream", termination_params("old-event-meta"))?
+        c.receive_notification(termination_active(old)?)?
+        let changed = control_field(original, "payloadSchema", .Some(payload_descriptor("string")?.payload_schema))
+        let changed = control_field(changed, "title", .Some(.Str("Changed display, new schema")))
+        let changed = control_field(changed, "_meta", .Some(empty_object()))
+        c.set_event_types([std.json.decode<events.EventType>(changed.encode())?])?
+        let (fresh, _request) = c.request("events/stream", termination_params("fresh-event-meta"))?
+        c.receive_notification(termination_active(fresh)?)?
+        let string_data = std.json.Value.parse(r#"{"value":"new"}"#)?
+        assert (try c.receive_notification(payload_note(old, "repair", string_data)?)).is_err()
+        assert c.event_cursor(old) == .Some("start") && c.routes.watches[0].seen_events.is_empty()
+        assert c.receive_notification(payload_note(fresh, "fresh", string_data)?)?.is_some()
+        assert c.receive_notification(payload_note(old, "repair", std.json.Value.parse(r#"{"value":1}"#)?)?)?.is_some()
+        let .Some(old_snapshot) = bound_event_descriptor(c.routes, old) else { fail jsonrpc.RpcError.internal_error("Missing old binding") }
+        let .Some(new_snapshot) = bound_event_descriptor(c.routes, fresh) else { fail jsonrpc.RpcError.internal_error("Missing new binding") }
+        assert_event_metadata(original, old_snapshot)?
+        assert_event_metadata(changed, new_snapshot)?
+        assert c.cancel(old, "done")?.is_some() && c.cancel(fresh, "done")?.is_some()
+    }
+}
+
+test "event metadata constructors are owned data and display labels are not event identities" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        let original = metadata_event()?
+        let descriptor = std.json.decode<events.EventType>(original.encode())?
+        c.set_event_types([descriptor.clone()])?
+        descriptor.title = .Some("Caller mutation")
+        descriptor.meta = .Some(empty_object())
+        assert_event_metadata(original, c.routes.event_types[0])?
+        let unknown = control_field(termination_params("display-alias"), "name", .Some(.Str("Changed display ✨")))
+        let rejected = try c.request("events/stream", unknown)
+        assert rejected is .Err(error) && error.kind == .InvalidParams && c.pending_count() == 0
+        let plain = events.EventType { name: "plain", description: "Plain", input_schema: object_schema(), payload_schema: empty_object() }
+        let plain = to_value(plain)?
+        assert plain.get_view("title").is_none() && plain.get_view("_meta").is_none()
+        let explicit = events.EventType { name: "empty", title: .Some(""), meta: .Some(empty_object()), description: "Empty display", input_schema: object_schema(), payload_schema: empty_object() }
+        events.validate_type(explicit)?
+        let explicit = to_value(explicit)?
+        assert explicit.get("title")?.as_str() == .Some("") && explicit.get("_meta")?.len() == 0
+    }
+}

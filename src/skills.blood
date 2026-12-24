@@ -1,0 +1,271 @@
+namespace mcp.skills
+
+@derive(std.Json, Eq)
+pub struct ManifestFile {
+    pub uri: str,
+    pub digest: str,
+    pub size: u64,
+}
+
+/// Complete metadata; resources is a manifest array or the exact string "dynamic".
+@derive(std.Json, Eq)
+pub struct Skill {
+    pub uri: str,
+    pub frontmatter: std.json.Value,
+    pub resources: std.json.Value,
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<std.json.Value> = .None,
+}
+
+pub struct File {
+    pub path: str,
+    pub bytes: Vec<u8>,
+    pub mime_type: str = "application/octet-stream",
+}
+
+pub fn File.text(move path: str, text: str) -> File {
+    File { path, bytes: std.bytes.of_str(text), mime_type: "text/markdown" }
+}
+
+priv struct Stored {
+    priv skill: Skill,
+    priv root: str,
+    priv files: Vec<File>,
+}
+
+pub struct Catalog {
+    priv skills: Vec<Stored> = [],
+}
+
+pub fn Catalog.new() -> Catalog { Catalog {} }
+
+priv fn yaml_value(doc: yaml.Doc, node: yaml.NodeId, depth: u64) -> std.json.Value fails { jsonrpc.RpcError } {
+    if depth > 32 { fail jsonrpc.RpcError.invalid_params("Frontmatter nesting exceeds limit") }
+    match doc.kind(node) {
+        .Map => {
+            let result = std.json.object()
+            for i in 0..doc.pair_count(node) {
+                let .Some(key_node) = doc.at(node, i * 2) else { fail jsonrpc.RpcError.invalid_params("Invalid YAML mapping") }
+                let .Some(value_node) = doc.at(node, i * 2 + 1) else { fail jsonrpc.RpcError.invalid_params("Invalid YAML mapping") }
+                let .Some(key) = doc.as_str(key_node) else { fail jsonrpc.RpcError.invalid_params("Frontmatter keys must be strings") }
+                result.push(key, yaml_value(doc, value_node, depth + 1)?)
+            }
+            result.finish()
+        },
+        .Seq => {
+            let values = std.buf.new<std.json.Value>()
+            for i in 0..doc.child_count(node) {
+                if doc.at(node, i) is .Some(child) { values.push(yaml_value(doc, child, depth + 1)?) }
+            }
+            .List(move values)
+        },
+        .Scalar => {
+            if doc.scalar_style(node) == .Plain {
+                if doc.is_null(node) { return .Null }
+                if doc.as_bool(node) is .Some(value) { return .Bool(value) }
+                if doc.as_i64(node) is .Some(value) { return std.json.Value.from_i64(value) }
+                if doc.as_u64(node) is .Some(value) { return std.json.Value.from_u64(value) }
+                if doc.as_f64(node) is .Some(value) {
+                    if !value.is_finite() { fail jsonrpc.RpcError.invalid_params("Non-finite frontmatter number") }
+                    return std.json.Value.from_f64(value)
+                }
+            }
+            if doc.as_str(node) is .Some(value) { .Str(value) }
+            else { fail jsonrpc.RpcError.invalid_params("Invalid frontmatter scalar") }
+        },
+        .Alias => {
+            let budget: u64 = 32
+            if doc.resolve_with_budget(node, mut budget) is .Some(target) { yaml_value(doc, target, depth + 1)? }
+            else { fail jsonrpc.RpcError.invalid_params("Invalid frontmatter alias") }
+        },
+        _ => fail jsonrpc.RpcError.invalid_params("Invalid frontmatter node"),
+    }
+}
+
+/// Parses the full YAML frontmatter without dropping unknown fields.
+pub fn frontmatter(bytes: [u8]) -> std.json.Value fails { jsonrpc.RpcError } {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("SKILL.md must be UTF-8") }
+    let start: u64 = if text.starts_with("---\n") { 4 } else if text.starts_with("---\r\n") { 5 }
+        else { fail jsonrpc.RpcError.invalid_params("SKILL.md must begin with YAML frontmatter") }
+    let end = if (try text.find_from("\n---\n", start)).ok() is .Some(offset) { offset }
+        else if (try text.find_from("\n---\r\n", start)).ok() is .Some(offset) { offset }
+        else { fail jsonrpc.RpcError.invalid_params("Missing YAML frontmatter terminator") }
+    let doc = yaml.Doc.parse_with(text[start..end], yaml.Options {
+        max_depth: 32, max_nodes: 4096, max_alias_expansions: 128, max_input_bytes: 262144,
+        max_decoded_bytes: 262144, allow_duplicate_keys: false, validate_aliases: true,
+    }) catch { yaml.Error { .. } => fail jsonrpc.RpcError.invalid_params("Invalid YAML frontmatter") }
+    let .Some(root) = doc.root_id() else { fail jsonrpc.RpcError.invalid_params("Empty frontmatter") }
+    let value = yaml_value(doc, root, 0)?
+    validate_frontmatter(value)?
+    value
+}
+
+priv fn valid_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") || path.contains("\\") || path.contains("%") || path.contains(":") || path.contains("?") || path.contains("#") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// Registers exactly the bytes served. There is no ambient filesystem traversal or eager client read.
+pub fn Catalog.register(mut catalog: Catalog, root: str, files: Vec<File>) -> Skill needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if root.ends_with("/") || root.contains("?") || root.contains("#") || files.is_empty() || files.len() > 512 {
+        fail jsonrpc.RpcError.invalid_params("Invalid skill root or file count")
+    }
+    let manifest: Vec<ManifestFile> = []
+    for part in root.split("/") { if part == "." || part == ".." { fail jsonrpc.RpcError.invalid_params("Unsafe skill root") } }
+    let total: u64 = 0
+    let metadata: Option<std.json.Value> = .None
+    for file in files {
+        if !valid_path(file.path) { fail jsonrpc.RpcError.invalid_params("Unsafe skill path") }
+        total += file.bytes.len()
+        if total > 16_777_216 { fail jsonrpc.RpcError.invalid_params("Skill exceeds 16 MiB") }
+        let uri = "$root/${file.path}"
+        for existing in manifest { if existing.uri == uri { fail jsonrpc.RpcError.invalid_params("Duplicate skill file") } }
+        manifest.push(ManifestFile { uri, size: file.bytes.len(), digest: mcp.schema.sha256(file.bytes) catch {
+            mcp.schema.Error { message } => fail jsonrpc.RpcError.internal_error(message),
+        } })
+        if file.path == "SKILL.md" { metadata = .Some(frontmatter(file.bytes)?) }
+    }
+    let .Some(metadata) = metadata else { fail jsonrpc.RpcError.invalid_params("Skill must include SKILL.md") }
+    let skill = Skill { uri: "$root/SKILL.md", frontmatter: metadata, resources: mcp.to_value(manifest)? }
+    validate(skill)?
+    for existing in catalog.skills { if existing.skill.uri == skill.uri { fail jsonrpc.RpcError.invalid_params("Duplicate skill URI") } }
+    catalog.skills.push(Stored { skill: skill.clone(), root: root.clone(), files: files.clone() })
+    skill
+}
+
+pub fn Catalog.list(catalog: Catalog) -> Vec<Skill> {
+    let skills: Vec<Skill> = []
+    for stored in catalog.skills { skills.push(stored.skill.clone()) }
+    skills
+}
+
+pub fn Catalog.get(catalog: Catalog, uri: str) -> Skill fails { jsonrpc.RpcError } {
+    for stored in catalog.skills { if stored.skill.uri == uri { return stored.skill.clone() } }
+    fail jsonrpc.RpcError.invalid_params("Unknown skill")
+}
+
+/// Reads only a registered file. The result uses text for UTF-8 and base64 blob for binary bytes.
+pub fn Catalog.read(catalog: Catalog, uri: str) -> std.json.Value fails { jsonrpc.RpcError } {
+    mcp.to_value(catalog.read_typed(uri)?)?
+}
+
+/// Same served bytes as read(), using the common typed text/blob resource model.
+pub fn Catalog.read_typed(catalog: Catalog, uri: str) -> mcp.ReadResourceResult fails { jsonrpc.RpcError } {
+    for stored in catalog.skills {
+        for file in stored.files {
+            if "${stored.root}/${file.path}" == uri {
+                let content = if (try std.text.from_utf8_slice(file.bytes)).ok() is .Some(text) {
+                    mcp.ResourceContents.from_text(uri, text, file.mime_type)
+                } else { mcp.ResourceContents.from_bytes(uri, file.bytes, file.mime_type) }
+                return mcp.ReadResourceResult { result: mcp.ResultInfo {}, cache: mcp.CacheInfo {}, contents: [content] }
+            }
+        }
+    }
+    fail jsonrpc.RpcError.invalid_params("Unknown skill file")
+}
+
+pub fn Catalog.directory(catalog: Catalog, uri: str) -> Vec<mcp.Resource> fails { jsonrpc.RpcError } {
+    if uri.ends_with("/") { fail jsonrpc.RpcError.invalid_params("Directory URI must not end with slash") }
+    let resources: Vec<mcp.Resource> = []
+    for stored in catalog.skills {
+        if uri != stored.root && !uri.starts_with("${stored.root}/") { continue }
+        for file in stored.files {
+            let full = "${stored.root}/${file.path}"
+            if !full.starts_with("$uri/") { continue }
+            let relative = full[uri.len() + 1..].clone()
+            let parts = relative.split("/")
+            let child = "$uri/${parts[0]}"
+            let exists = resources.any { entry => entry.uri == child }
+            if !exists {
+                resources.push(mcp.Resource { uri: child, name: parts[0].clone(),
+                    mime_type: if parts.len() > 1 { "inode/directory" } else { file.mime_type.clone() } })
+            }
+        }
+    }
+    if resources.is_empty() { fail jsonrpc.RpcError.invalid_params("Unknown skill directory") }
+    resources
+}
+
+priv fn cached(key: str, value: std.json.Value, next: Option<str>) -> std.json.Value {
+    let result = std.json.object()
+    result.push(key, value)
+    result.push("resultType", .Str("complete"))
+    result.push("ttlMs", std.json.Value.from_u64(0))
+    result.push("cacheScope", .Str("private"))
+    if next is .Some(cursor) { result.push("nextCursor", .Str(cursor.clone())) }
+    result.finish()
+}
+
+pub fn Catalog.handle(catalog: Catalog, context: mcp.RequestContext, page_size: u64) -> std.json.Value fails { jsonrpc.RpcError } {
+    match context.method {
+        "skills/list" => {
+            let (page, next) = mcp.paginate(catalog.list(), context.params, context.method, page_size)?
+            cached("skills", mcp.to_value(page)?, next)
+        },
+        "skills/get" => cached("skill", mcp.to_value(catalog.get(mcp.string_argument(context.params, "uri")?)?)?, .None),
+        "resources/read" => catalog.read(mcp.string_argument(context.params, "uri")?)?,
+        "resources/directory/read" => {
+            let children = catalog.directory(mcp.string_argument(context.params, "uri")?)?
+            let (page, next) = mcp.paginate(children, context.params, context.method, page_size)?
+            cached("resources", mcp.to_value(page)?, next)
+        },
+        _ => fail jsonrpc.RpcError.method_not_found(),
+    }
+}
+
+/// Host-retained origin and manifest. Skill names alone are NEVER an identity or approval key.
+pub struct Approval {
+    priv origin: str,
+    priv entry: Skill,
+}
+
+/// Call only after explicit host consent. Validation is not consent, execution,
+/// filesystem completeness proof, or a claim that the skill's content is harmless.
+pub fn Approval.new(origin: str, entry: Skill) -> Approval fails { jsonrpc.RpcError } {
+    if origin.is_empty() { fail jsonrpc.RpcError.invalid_params("Approval requires a host-assigned origin") }
+    let .Some(_manifest) = checked_manifest(entry)? else { fail jsonrpc.RpcError.invalid_params("Dynamic skills require per-read approval") }
+    Approval { origin: origin.clone(), entry: entry.clone() }
+}
+
+pub fn Approval.origin(approval: Approval) -> str { approval.origin.clone() }
+pub fn Approval.skill_uri(approval: Approval) -> str { approval.entry.uri.clone() }
+
+priv fn approval_manifest(approval: Approval) -> Vec<ManifestFile> fails { jsonrpc.RpcError } {
+    if approval.origin.is_empty() { fail jsonrpc.RpcError.invalid_params("Approval requires a host-assigned origin") }
+    let .Some(manifest) = checked_manifest(approval.entry)? else { fail jsonrpc.RpcError.invalid_params("Dynamic skills require per-read approval") }
+    manifest
+}
+
+/// Resolves only files from the retained manifest, with no cross-server or traversal fallback.
+pub fn Approval.resolve(approval: Approval, relative: str) -> str fails { jsonrpc.RpcError } {
+    let manifest = approval_manifest(approval)?
+    if !valid_path(relative) || !approval.entry.uri.ends_with("/SKILL.md") { fail jsonrpc.RpcError.invalid_params("Unsafe skill reference") }
+    let root = approval.entry.uri[..approval.entry.uri.len() - 9]
+    let uri = "$root/$relative"
+    for file in manifest { if file.uri == uri { return uri } }
+    fail jsonrpc.RpcError.invalid_params("File is outside the retained manifest")
+}
+
+/// Verifies on EVERY use, including cache hits. The host must obtain approval before constructing this.
+pub fn Approval.verify(approval: Approval, origin: str, uri: str, bytes: [u8]) needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    if origin != approval.origin { fail jsonrpc.RpcError.invalid_params("Cross-server skill read requires new approval") }
+    let manifest = approval_manifest(approval)?
+    let found = false
+    for file in manifest {
+        if file.uri == uri {
+            if file.size != bytes.len() { fail jsonrpc.RpcError.invalid_params("Skill content changed; refresh entry and approval") }
+            let digest = mcp.schema.sha256(bytes) catch { mcp.schema.Error { message } => fail jsonrpc.RpcError.internal_error(message) }
+            if file.digest != digest { fail jsonrpc.RpcError.invalid_params("Skill content changed; refresh entry and approval") }
+            found = true
+        }
+    }
+    if !found { fail jsonrpc.RpcError.invalid_params("File is outside the retained manifest") }
+    if uri == approval.entry.uri {
+        let parsed = frontmatter(bytes)?
+        let constraint = std.json.object()
+        constraint.push("const", approval.entry.frontmatter)
+        let matches = mcp.schema.validate(constraint.finish(), parsed) catch { mcp.schema.Error { message } => fail jsonrpc.RpcError.internal_error(message) }
+        if !matches { fail jsonrpc.RpcError.invalid_params("Skill frontmatter does not match retained entry") }
+    }
+}

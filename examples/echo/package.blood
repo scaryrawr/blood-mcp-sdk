@@ -1,0 +1,9 @@
+Package {
+    name: "mcp_echo"
+    entry: "mcp.example.main"
+    src: "."
+    deps: [
+        Dep { name: "mcp", source: .Path { path: "../.." }, caps: [.Stdio], allow_ffi: true }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

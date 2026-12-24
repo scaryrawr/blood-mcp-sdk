@@ -1,0 +1,17 @@
+namespace mcp
+
+/// Presence of either tools or toolChoice requires sampling.tools, even for an
+/// empty tool array, an empty/default choice, or mode none. There is no legacy
+/// inference from an empty sampling object, and malformed settings never grant it.
+priv fn require_sampling_tools(capabilities: std.json.Value) fails { jsonrpc.RpcError } {
+    if capabilities.get_view("sampling") is .Some(sampling) && sampling.is_object() {
+        if sampling.get_view("tools") is .Some(settings) && settings.is_object() { return }
+    }
+    let sampling = std.json.object()
+    sampling.push("tools", empty_object())
+    let required = std.json.object()
+    required.push("sampling", sampling.finish())
+    fail jsonrpc.RpcError.with_data(-32021, "Missing sampling.tools capability", MissingCapabilities {
+        required_capabilities: required.finish(),
+    })
+}

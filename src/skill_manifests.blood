@@ -1,0 +1,157 @@
+namespace mcp.skills
+
+priv const MAX_MANIFEST_FILES: u64 = 512
+priv const MAX_SKILL_BYTES: u64 = 16_777_216
+
+priv fn skill_object(value: std.json.Value, label: str) fails { jsonrpc.RpcError } {
+    if !value.is_object() { fail jsonrpc.RpcError.invalid_params("$label must be an object") }
+    if value is .Object { keys, .. } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+        names.sort()
+        for i in 1..names.len() {
+            if names[i - 1] == names[i] { fail jsonrpc.RpcError.invalid_params("Duplicate $label field") }
+        }
+    }
+}
+
+priv fn frontmatter_tree(value: std.json.Value, depth: u64, mut remaining: u64) fails { jsonrpc.RpcError } {
+    if depth > 32 || remaining == 0 { fail jsonrpc.RpcError.invalid_params("Skill frontmatter exceeds validation limits") }
+    remaining -= 1
+    if value is .Object { values, .. } {
+        skill_object(value, "Skill frontmatter")?
+        for i in 0..values.len() { frontmatter_tree(values[i], depth + 1, mut remaining)? }
+    } else if value is .List(items) {
+        for i in 0..items.len() { frontmatter_tree(items[i], depth + 1, mut remaining)? }
+    }
+}
+
+priv fn validate_frontmatter(value: std.json.Value) fails { jsonrpc.RpcError } {
+    skill_object(value, "Skill frontmatter")?
+    if value.encode().len() > 262144 { fail jsonrpc.RpcError.invalid_params("Skill frontmatter exceeds byte limit") }
+    let remaining: u64 = 4096
+    frontmatter_tree(value, 0, mut remaining)?
+    let name = mcp.string_argument(value, "name")?
+    let description = mcp.string_argument(value, "description")?
+    if name.is_empty() || name.len() > 64 || description.trim().is_empty() || description.len() > 1024 || name.starts_with("-") || name.ends_with("-") || name.contains("--") {
+        fail jsonrpc.RpcError.invalid_params("Invalid skill name or description")
+    }
+    for byte in std.bytes.of_str(name) {
+        if !(byte >= 'a' && byte <= 'z') && !(byte >= '0' && byte <= '9') && byte != '-' { fail jsonrpc.RpcError.invalid_params("Skill name must be lowercase alphanumeric with hyphens") }
+    }
+}
+
+// Match the existing catalog's conservative literal-path profile: do not normalize
+// aliases, decode escapes, resolve authorities, or infer a new approval boundary.
+priv fn safe_skill_uri(uri: str) -> bool {
+    if uri.contains("\\") || uri.contains("%") || uri.contains("?") || uri.contains("#") { return false }
+    for byte in std.bytes.of_str(uri) { if byte <= 32 || byte == 127 { return false } }
+    true
+}
+
+priv fn skill_root(entry: Skill) -> str fails { jsonrpc.RpcError } {
+    if !entry.uri.ends_with("/SKILL.md") || !safe_skill_uri(entry.uri) { fail jsonrpc.RpcError.invalid_params("Invalid skill SKILL.md URI") }
+    let root = entry.uri[..entry.uri.len() - 9].clone()
+    let colon = root.find(":") catch { NotFound => fail jsonrpc.RpcError.invalid_params("Skill URI must have a scheme") }
+    if colon == 0 { fail jsonrpc.RpcError.invalid_params("Invalid skill URI scheme") }
+    for i in 0..colon {
+        let byte = root.byte(i)
+        let alpha = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+        if !alpha && (i == 0 || !((byte >= '0' && byte <= '9') || byte == '+' || byte == '-' || byte == '.')) {
+            fail jsonrpc.RpcError.invalid_params("Invalid skill URI scheme")
+        }
+    }
+    let path = root[colon + 1..].clone()
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == '/' { start += 1 }
+    if start > 3 || start == path.len() { fail jsonrpc.RpcError.invalid_params("Invalid skill root") }
+    let tail = path[start..].clone()
+    let parts = tail.split("/")
+    for part in parts { if part.is_empty() || part == "." || part == ".." { fail jsonrpc.RpcError.invalid_params("Unsafe skill root") } }
+    let name = mcp.string_argument(entry.frontmatter, "name")?
+    if parts[parts.len() - 1] != name { fail jsonrpc.RpcError.invalid_params("Skill name must match parent directory") }
+    root
+}
+
+priv fn valid_manifest_digest(digest: str) -> bool {
+    if digest.len() != 71 || !digest.starts_with("sha256:") { return false }
+    for byte in std.bytes.of_str(digest[7..]) {
+        if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') { return false }
+    }
+    true
+}
+
+/// Validates the complete entry and returns its static manifest, or None for a
+/// structurally valid dynamic entry. No file read, hash check, or consent is implied.
+priv fn checked_manifest(entry: Skill) -> Option<Vec<ManifestFile>> fails { jsonrpc.RpcError } {
+    validate_frontmatter(entry.frontmatter)?
+    let root = skill_root(entry)?
+    if entry.resources.as_str() == .Some("dynamic") { return .None }
+    let .List(items) = entry.resources else { fail jsonrpc.RpcError.invalid_params("Skill resources must be a manifest array or dynamic") }
+    if items.len() == 0 || items.len() > MAX_MANIFEST_FILES { fail jsonrpc.RpcError.invalid_params("Invalid skill manifest file count") }
+    let prefix = "$root/"
+    let files: Vec<ManifestFile> = []
+    let uris: Vec<str> = []
+    let total: u64 = 0
+    let includes_self = false
+    for i in 0..items.len() {
+        skill_object(items[i], "Skill manifest resource")?
+        let file = std.json.decode<ManifestFile>(items[i].encode()) catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Malformed skill manifest resource fields"),
+        }
+        if !file.uri.starts_with(prefix) || !safe_skill_uri(file.uri) { fail jsonrpc.RpcError.invalid_params("Manifest resource is outside the skill root") }
+        let relative = file.uri[prefix.len()..].clone()
+        if !valid_path(relative) { fail jsonrpc.RpcError.invalid_params("Unsafe skill manifest path") }
+        if !valid_manifest_digest(file.digest) { fail jsonrpc.RpcError.invalid_params("Invalid skill manifest SHA-256 digest format") }
+        if file.size > MAX_SKILL_BYTES - total { fail jsonrpc.RpcError.invalid_params("Skill manifest exceeds 16 MiB") }
+        total += file.size
+        if file.uri == entry.uri {
+            if file.size == 0 { fail jsonrpc.RpcError.invalid_params("Skill SKILL.md must not be empty") }
+            includes_self = true
+        }
+        uris.push(file.uri.clone())
+        files.push(file)
+    }
+    uris.sort()
+    for i in 1..uris.len() { if uris[i - 1] == uris[i] { fail jsonrpc.RpcError.invalid_params("Duplicate skill manifest URI") } }
+    if !includes_self { fail jsonrpc.RpcError.invalid_params("Skill manifest must include its SKILL.md") }
+    .Some(files)
+}
+
+pub fn validate(entry: Skill) fails { jsonrpc.RpcError } {
+    if entry.meta is .Some(meta) { mcp.validate_metadata_object(meta)? }
+    let _ = checked_manifest(entry)?
+}
+
+/// Checked remote ingress. Dynamic entries are valid data, but cannot create a
+/// content-bound Approval without a separate application-owned per-read policy.
+pub fn decode(value: std.json.Value) -> Skill fails { jsonrpc.RpcError } {
+    skill_object(value, "Skill entry")?
+    if value.get_view("_meta") is .Some(meta) { mcp.validate_metadata_object(meta.to_owned())? }
+    let entry = std.json.decode<Skill>(value.encode()) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Malformed skill entry fields"),
+    }
+    validate(entry)?
+    entry
+}
+
+pub fn validate_result(method: str, value: std.json.Value) fails { jsonrpc.RpcError } {
+    skill_object(value, "Skill result")?
+    if method == "skills/get" {
+        let .Some(entry) = value.get_view("skill") else { fail jsonrpc.RpcError.invalid_params("Missing skill entry") }
+        let _ = decode(entry)?
+    } else if method == "skills/list" {
+        if value.get_view("nextCursor") is .Some(cursor) {
+            if !cursor.is_str() { fail jsonrpc.RpcError.invalid_params("Skill nextCursor must be a string") }
+        }
+        let .Some(list) = value.get_view("skills") else { fail jsonrpc.RpcError.invalid_params("Missing skill list") }
+        let .List(entries) = list else { fail jsonrpc.RpcError.invalid_params("Skills must be an array") }
+        let uris: Vec<str> = []
+        for i in 0..entries.len() {
+            let entry = decode(entries[i])?
+            uris.push(entry.uri.clone())
+        }
+        uris.sort()
+        for i in 1..uris.len() { if uris[i - 1] == uris[i] { fail jsonrpc.RpcError.invalid_params("Duplicate skill entry URI") } }
+    }
+}

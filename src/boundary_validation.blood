@@ -1,0 +1,121 @@
+namespace mcp
+
+priv fn boundary_id(value: std.json.Value) -> jsonrpc.Id fails { jsonrpc.RpcError } {
+    let id = jsonrpc.parse_id(value.encode()) catch { jsonrpc.Error { .. } => fail jsonrpc.RpcError.invalid_params("Invalid request/subscription ID") }
+    if id.is_null() { fail jsonrpc.RpcError.invalid_params("Request/subscription ID cannot be null") }
+    id
+}
+
+priv fn validate_subscription_filter(params: std.json.Value) fails { jsonrpc.RpcError } {
+    let .Some(filter) = params.get_view("notifications") else { fail jsonrpc.RpcError.invalid_params("Missing notification filter") }
+    result_object(filter.to_owned(), "Notification filter")?
+    for field in ["toolsListChanged", "promptsListChanged", "resourcesListChanged", "eventsListChanged"] {
+        if filter.get_view(field) is .Some(value) && value.as_bool().is_none() { fail jsonrpc.RpcError.invalid_params("Notification filter flag must be boolean") }
+    }
+    for field in ["resourceSubscriptions", "taskIds"] {
+        if filter.get_view(field) is .Some(value) {
+            let .List(items) = value else { fail jsonrpc.RpcError.invalid_params("Notification filter IDs must be an array") }
+            for i in 0..items.len() { if !items[i].is_str() { fail jsonrpc.RpcError.invalid_params("Notification filter IDs must be strings") } }
+        }
+    }
+}
+
+/// Validate fields owned by the pinned extension methods before invoking a host
+/// backend. Ownership, schema-bound arguments, and task input binding remain there.
+priv fn validate_extension_params(method: str, params: std.json.Value) fails { jsonrpc.RpcError } {
+    if method == "events/list" || method == "skills/list" || method == "resources/directory/read" { result_string_field(params, "cursor", false)? }
+    if method == "skills/get" || method == "resources/directory/read" { result_string_field(params, "uri", true)? }
+    if method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel" { result_string_field(params, "taskId", true)? }
+    if method == "tasks/update" && params.get_view("inputResponses").is_none() { fail jsonrpc.RpcError.invalid_params("Missing task inputResponses") }
+    if method == "events/poll" || method == "events/stream" {
+        result_string_field(params, "name", true)?
+        if params.get_view("arguments") is .Some(arguments) && !arguments.is_object() { fail jsonrpc.RpcError.invalid_params("Event arguments must be an object") }
+        if params.get_view("cursor") is .Some(cursor) && !cursor.is_null() && !cursor.is_str() { fail jsonrpc.RpcError.invalid_params("Event cursor must be a string or null") }
+        if method == "events/poll" && params.get_view("maxEvents") is .Some(limit) {
+            if duration_integer(limit.to_owned(), std.u64.MAX)? == 0 { fail jsonrpc.RpcError.invalid_params("maxEvents must be positive") }
+        }
+        validate_event_duration_params(params)?
+    }
+}
+
+/// Generic notification preflight, before route lookup, host callbacks or mutation.
+/// Only protocol-owned metadata/known fields are interpreted; other data is opaque.
+priv fn validate_notification_payload(method: str, params: std.json.Value) fails { jsonrpc.RpcError } {
+    result_object(params, "Notification params")?
+    let remaining: u64 = 32_768
+    core_payload_tree(params, 0, mut remaining)?
+    if params.get_view("_meta") is .Some(meta) {
+        validate_metadata_object(meta.to_owned())?
+        if meta.get_view("io.modelcontextprotocol/subscriptionId") is .Some(id) { let _ = boundary_id(id.to_owned())? }
+    }
+    if method == "notifications/subscriptions/acknowledged" { validate_subscription_filter(params)? }
+    if method == "notifications/resources/updated" { result_string_field(params, "uri", true)? }
+    if method == "notifications/cancelled" {
+        let .Some(id) = params.get_view("requestId") else { fail jsonrpc.RpcError.invalid_params("Missing cancellation requestId") }
+        let _ = boundary_id(id.to_owned())?
+        result_string_field(params, "reason", false)?
+    }
+    if method == "notifications/progress" {
+        let .Some(token) = params.get_view("progressToken") else { fail jsonrpc.RpcError.invalid_params("Missing progress token") }
+        let _ = boundary_id(token.to_owned())?
+        for field in ["progress", "total"] {
+            if params.get_view(field) is .Some(value) {
+                if !(value is .Number(_)) { fail jsonrpc.RpcError.invalid_params("Progress values must be numeric") }
+                let number = std.json.decode<f64>(value.encode()) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Invalid progress number") }
+                if !number.is_finite() { fail jsonrpc.RpcError.invalid_params("Progress values must be finite") }
+            } else if field == "progress" { fail jsonrpc.RpcError.invalid_params("Missing progress value") }
+        }
+        result_string_field(params, "message", false)?
+    }
+}
+
+/// Transport adapters must use the same raw preflight before releasing an ID.
+/// JSON-RPC envelope/direction validation remains the adapter's responsibility.
+pub fn validate_cancellation(params: std.json.Value) fails { jsonrpc.RpcError } {
+    validate_notification_payload("notifications/cancelled", params)?
+}
+
+priv fn validate_stream_result(value: std.json.Value, expected: Option<jsonrpc.Id>) fails { jsonrpc.RpcError } {
+    let .Some(meta) = value.get_view("_meta") else { fail jsonrpc.RpcError.invalid_params("Stream final result requires metadata") }
+    let .Some(raw) = meta.get_view("io.modelcontextprotocol/subscriptionId") else { fail jsonrpc.RpcError.invalid_params("Stream final result requires subscriptionId") }
+    let id = boundary_id(raw.to_owned())?
+    if expected is .Some(expected_id) && id != expected_id { fail jsonrpc.RpcError.invalid_params("Stream final result belongs to another request") }
+}
+
+priv fn validate_cache_payload(value: std.json.Value) fails { jsonrpc.RpcError } {
+    let .Some(ttl) = value.get_view("ttlMs") else { fail jsonrpc.RpcError.invalid_params("Missing cache ttlMs") }
+    let _ = Milliseconds.decode(ttl.to_owned())?
+    let .Some(scope) = value.get_view("cacheScope") else { fail jsonrpc.RpcError.invalid_params("Missing cacheScope") }
+    if scope.as_str() != .Some("private") && scope.as_str() != .Some("public") { fail jsonrpc.RpcError.invalid_params("Invalid cacheScope") }
+}
+
+priv fn validate_discovery_payload(value: std.json.Value) fails { jsonrpc.RpcError } {
+    validate_cache_payload(value)?
+    let .Some(versions) = value.get_view("supportedVersions") else { fail jsonrpc.RpcError.invalid_params("Missing supportedVersions") }
+    let .List(items) = versions else { fail jsonrpc.RpcError.invalid_params("supportedVersions must be an array") }
+    for i in 0..items.len() { if !items[i].is_str() { fail jsonrpc.RpcError.invalid_params("supportedVersions must contain strings") } }
+    result_string_field(value, "instructions", false)?
+    let .Some(capabilities) = value.get_view("capabilities") else { fail jsonrpc.RpcError.invalid_params("Missing discovery capabilities") }
+    validate_server_capabilities(capabilities.to_owned())?
+}
+
+/// Shared structural checks for the remaining non-HTTP result methods. Request-
+/// bound event schemas and task origins still require their existing context checks.
+priv fn validate_remaining_payload(method: str, value: std.json.Value) needs { schema.Native } fails { jsonrpc.RpcError } {
+    if method == "server/discover" || method == "events/list" || method == "events/poll" || method == "events/stream" || method == "subscriptions/listen" || method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel" || method == "skills/list" || method == "skills/get" {
+        let remaining: u64 = 32_768
+        core_payload_tree(value, 0, mut remaining)?
+    }
+    if method == "server/discover" { validate_discovery_payload(value)? }
+    if method == "skills/list" || method == "skills/get" { validate_cache_payload(value)? }
+    if method == "events/list" {
+        try {
+            let descriptors = decode_event_page(value)?
+            let _ = merge_event_types([], descriptors)?
+        } catch { jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.invalid_params(message) }
+    }
+    if method == "events/poll" {
+        validate_event_poll_shape(value) catch { jsonrpc.Error { message, .. } => fail jsonrpc.RpcError.invalid_params(message) }
+    }
+    if method == "events/stream" || method == "subscriptions/listen" { validate_stream_result(value, .None)? }
+}

@@ -1,0 +1,201 @@
+namespace mcp
+
+priv fn retry_original() -> std.json.Value {
+    let params = std.json.object()
+    params.push("name", .Str("tool"))
+    params.push("arguments", empty_object())
+    params.finish()
+}
+
+priv fn retry_input(method: str, params: std.json.Value) -> InputRequiredResult {
+    let request = std.json.object()
+    request.push("method", .Str(method.clone()))
+    request.push("params", params)
+    let requests = std.json.object()
+    requests.push("one", request.finish())
+    InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests.finish()), request_state: .Some("opaque:do-not-edit") }
+}
+
+priv fn retry_form_params() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"mode":"form","message":"Approve?","requestedSchema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"],"additionalProperties":false}}"#)?
+}
+
+/// Begin in the real post-MRTR state: original response consumed, no pending request.
+priv fn retry_ready(input: InputRequiredResult) -> Client needs { schema.Native } fails { jsonrpc.Error } {
+    let c = Client.new(Implementation { name: "retry-test", version: "1" })
+    c.set_capability("sampling", empty_object())?
+    c.set_capability("roots", empty_object())?
+    let elicitation = std.json.object()
+    elicitation.push("form", empty_object())
+    elicitation.push("url", empty_object())
+    c.set_capability("elicitation", elicitation.finish())?
+    let (id, _request) = c.request("tools/call", retry_original())?
+    let response = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+    c.receive<Empty>(response, id)?
+    c
+}
+
+priv fn assert_retry_result_rejected(input: InputRequiredResult, callback_result: std.json.Value)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error } {
+    let c = retry_ready(input)?
+    let calls: u64 = 0
+    let result = try c.retry("tools/call", retry_original(), input) { _method, _params =>
+        calls += 1
+        callback_result.clone()
+    }
+    assert calls == 1
+    assert result is .Err(error) && error.kind == .InvalidParams && error.code == 0
+    assert c.pending_count() == 0
+    // A control client has consumed exactly the same original MRTR request. The
+    // rejected callback must not consume an ID, even temporarily then cancel it.
+    let control = retry_ready(input)?
+    let (actual_id, actual_request) = c.list_tools()?
+    let (expected_id, expected_request) = control.list_tools()?
+    assert actual_id == expected_id
+    assert actual_request == expected_request
+    assert c.pending_count() == 1
+}
+
+test "MRTR retry rejects malformed sampling callback results before allocating a retry id" {
+    provide { schema.Native } {
+        let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16}"#)?)
+        for raw in [
+            "null", "false", "42", "[]", "{}",
+            r#"{"role":"assistant","content":{"type":"text","text":"missing model"}}"#,
+            r#"{"model":42,"role":"assistant","content":{"type":"text","text":"wrong model type"}}"#,
+            r#"{"model":"test","role":"system","content":{"type":"text","text":"wrong role"}}"#,
+            r#"{"model":"test","role":"assistant"}"#,
+            r#"{"model":"test","role":"assistant","content":{"type":"text","text":42}}"#,
+            r#"{"model":"test","role":"assistant","content":{"type":"image","data":"AA=="}}"#,
+            r#"{"model":"test","role":"assistant","content":[{"type":"tool_use","id":"one","name":"read"}]}"#,
+            r#"{"model":"test","role":"assistant","content":[{"type":"tool_result","toolUseId":"one","content":[{"type":"text","text":false}]}]}"#
+        ] {
+            assert_retry_result_rejected(input, std.json.Value.parse(raw)?)?
+        }
+    }
+}
+
+test "MRTR retry rejects malformed roots callback results before allocating a retry id" {
+    provide { schema.Native } {
+        let input = retry_input("roots/list", empty_object())
+        for raw in ["null", "[]", "{}", r#"{"roots":null}"#, r#"{"roots":"wrong"}"#,
+            r#"{"roots":[{}]}"#, r#"{"roots":[{"uri":42}]}"#,
+            r#"{"roots":[{"uri":"https://example.test/not-a-file-root"}]}"#,
+            r#"{"roots":[{"uri":"file:///work","name":42}]}"#] {
+            assert_retry_result_rejected(input, std.json.Value.parse(raw)?)?
+        }
+    }
+}
+
+test "MRTR retry rejects invalid form results and content on declined or cancelled elicitation" {
+    provide { schema.Native } {
+        let input = retry_input("elicitation/create", retry_form_params()?)
+        for raw in ["null", "[]", "{}", r#"{"action":"unknown"}"#,
+            r#"{"action":"accept"}"#, r#"{"action":"accept","content":[]}"#,
+            r#"{"action":"accept","content":{}}"#,
+            r#"{"action":"accept","content":{"approved":"not-a-boolean"}}"#,
+            r#"{"action":"accept","content":{"approved":true,"extra":false}}"#,
+            r#"{"action":"decline","content":{"approved":true}}"#,
+            r#"{"action":"decline","content":{}}"#,
+            r#"{"action":"cancel","content":{"approved":false}}"#,
+            r#"{"action":"cancel","content":{}}"#] {
+            assert_retry_result_rejected(input, std.json.Value.parse(raw)?)?
+        }
+    }
+}
+
+test "MRTR retry rejects content on URL mode elicitation responses" {
+    provide { schema.Native } {
+        let input = retry_input("elicitation/create", std.json.Value.parse(r#"{"mode":"url","message":"Continue in browser","url":"https://example.test/approval"}"#)?)
+        for raw in [r#"{"action":"accept","content":{}}"#,
+            r#"{"action":"decline","content":{}}"#, r#"{"action":"cancel","content":{}}"#] {
+            assert_retry_result_rejected(input, std.json.Value.parse(raw)?)?
+        }
+    }
+}
+
+test "MRTR retry validates an entire fulfilled batch before constructing a new request" {
+    provide { schema.Native } {
+        let requests = std.json.object()
+        requests.push("first", std.json.Value.parse(r#"{"method":"roots/list"}"#)?)
+        requests.push("second", std.json.Value.parse(r#"{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}}"#)?)
+        let input = InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests.finish()), request_state: .Some("opaque") }
+        let c = retry_ready(input)?
+        let calls: u64 = 0
+        let result = try c.retry("tools/call", retry_original(), input) { method, _params =>
+            calls += 1
+            if method == "roots/list" {
+                let roots = std.json.object()
+                roots.push("roots", .List(std.buf.new<std.json.Value>()))
+                roots.finish()
+            } else { std.json.Value.Null }
+        }
+        assert calls == 2
+        assert result is .Err(error) && error.kind == .InvalidParams
+        assert c.pending_count() == 0
+        let control = retry_ready(input)?
+        let (actual, _request) = c.list_tools()?
+        let (expected, _expected_request) = control.list_tools()?
+        assert actual == expected
+    }
+}
+
+test "MRTR retry accepts valid sampling roots form and URL results with exact state replay" {
+    provide { schema.Native } {
+        let requests = std.json.Value.parse(r#"{
+            "form":{"method":"elicitation/create","params":{"message":"Approve?","requestedSchema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"]}}},
+            "sample":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}},
+            "roots":{"method":"roots/list"},
+            "url":{"method":"elicitation/create","params":{"mode":"url","message":"Continue","url":"https://example.test/approval"}}
+        }"#)?
+        let input = InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests), request_state: .Some("opaque:do-not-edit") }
+        let c = retry_ready(input)?
+        let calls: u64 = 0
+        let (id, raw) = c.retry("tools/call", retry_original(), input) { method, params =>
+            calls += 1
+            let response = if method == "roots/list" {
+                r#"{"roots":[{"uri":"file:///work","name":"workspace"}]}"#
+            } else if method == "sampling/createMessage" {
+                r#"{"model":"test","role":"assistant","content":[{"type":"text","text":"OK"},{"type":"tool_use","id":"one","name":"read","input":{}},{"type":"tool_result","toolUseId":"one","content":[{"type":"text","text":"result"}]}]}"#
+            } else if params.get_view("mode") is .Some(mode) && mode.as_str() == .Some("url") {
+                r#"{"action":"accept"}"#
+            } else { r#"{"action":"accept","content":{"approved":true}}"# }
+            std.json.Value.parse(response) catch {
+                std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidParams, message: "Invalid test callback fixture" },
+            }
+        }?
+        assert calls == 4
+        assert c.pending_count() == 1
+        let .Request(request) = jsonrpc.parse_message(raw)? else {
+            fail jsonrpc.Error { kind: .InvalidRequest, message: "Expected a retried request" }
+        }
+        assert request.id == id
+        let params = request.decode_params<std.json.Value>()?
+        assert params.get("requestState")?.as_str() == .Some("opaque:do-not-edit")
+        let responses = params.get("inputResponses")?
+        assert responses.len() == 4
+        assert responses.get("form")?.get("content")?.get("approved")?.as_bool() == .Some(true)
+        assert responses.get("url")?.get_view("content").is_none()
+        assert responses.get("sample")?.get("model")?.as_str() == .Some("test")
+        assert responses.get("roots")?.get("roots")?.len() == 1
+        let control = retry_ready(input)?
+        let (expected, _request) = control.list_tools()?
+        assert id == expected
+    }
+}
+
+test "MRTR retry preserves valid elicitation decline and cancellation without form content" {
+    provide { schema.Native } {
+        for action in ["decline", "cancel"] {
+            let input = retry_input("elicitation/create", retry_form_params()?)
+            let c = retry_ready(input)?
+            let (_id, raw) = c.retry("tools/call", retry_original(), input) { _method, _params =>
+                let response = std.json.object()
+                response.push("action", .Str(action.clone()))
+                response.finish()
+            }?
+            assert raw.contains(action)
+            assert c.pending_count() == 1
+        }
+    }
+}

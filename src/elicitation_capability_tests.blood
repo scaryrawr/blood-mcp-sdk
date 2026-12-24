@@ -1,0 +1,180 @@
+namespace mcp
+
+priv fn elicitation_caps(settings: std.json.Value) -> std.json.Value {
+    let capabilities = std.json.object()
+    capabilities.push("elicitation", settings)
+    capabilities.finish()
+}
+
+priv fn elicitation_form_input(explicit_mode: bool) -> InputRequiredResult {
+    let params = std.json.object()
+    if explicit_mode { params.push("mode", .Str("form")) }
+    params.push("message", .Str("Confirm?"))
+    let schema = std.json.object()
+    schema.push("type", .Str("object"))
+    schema.push("properties", empty_object())
+    params.push("requestedSchema", schema.finish())
+    retry_input("elicitation/create", params.finish())
+}
+
+priv fn elicitation_url_input() -> InputRequiredResult {
+    let params = std.json.object()
+    params.push("mode", .Str("url"))
+    params.push("message", .Str("Continue in browser"))
+    params.push("url", .Str("https://example.test/approval"))
+    retry_input("elicitation/create", params.finish())
+}
+
+priv fn elicitation_retry_ready(settings: std.json.Value, input: InputRequiredResult) -> Client needs { schema.Native } fails { jsonrpc.Error } {
+    let c = Client.new(Implementation { name: "mode-test", version: "1" })
+    // Receive against a genuinely supported request, then exercise the separate
+    // current-capability fulfillment check after a host configuration change.
+    let both = std.json.object()
+    both.push("form", empty_object())
+    both.push("url", empty_object())
+    c.set_capability("elicitation", both.finish())?
+    let (id, _request) = c.request("tools/call", retry_original())?
+    let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), input))?
+    c.receive<Empty>(raw, id)?
+    // Test the independent retry boundary even for internally corrupted settings;
+    // malformed declarations can no longer be installed through public setters.
+    c.capabilities = elicitation_caps(settings)
+    c
+}
+
+priv fn elicitation_result(params: std.json.Value) -> std.json.Value {
+    let response = std.json.object()
+    response.push("action", .Str("accept"))
+    let url = if params.get_view("mode") is .Some(mode) { mode.as_str() == .Some("url") } else { false }
+    if !url { response.push("content", empty_object()) }
+    response.finish()
+}
+
+priv fn assert_elicitation_mode_rejected(settings: std.json.Value, input: InputRequiredResult, mode: str)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error } {
+    let c = elicitation_retry_ready(settings, input)?
+    let calls: u64 = 0
+    let result = try c.retry("tools/call", retry_original(), input) { _method, params =>
+        calls += 1
+        elicitation_result(params)
+    }
+    assert result is .Err(error) && error.kind == .InvalidResponse && error.code == 0 && error.message.contains(mode)
+    assert calls == 0
+    assert c.pending_count() == 0
+    let control = elicitation_retry_ready(settings, input)?
+    // Restore valid declarations before comparing subsequent ID allocation;
+    // public request emission now also refuses intentionally corrupted state.
+    c.capabilities = empty_object()
+    control.capabilities = empty_object()
+    let (actual, actual_raw) = c.list_tools()?
+    let (expected, expected_raw) = control.list_tools()?
+    assert actual == expected
+    assert actual_raw == expected_raw
+}
+
+priv fn assert_elicitation_mode_allowed(settings: std.json.Value, input: InputRequiredResult)
+    needs { schema.Native, std.r#test.Asserts } fails { jsonrpc.Error } {
+    let c = elicitation_retry_ready(settings, input)?
+    let calls: u64 = 0
+    let (_id, raw) = c.retry("tools/call", retry_original(), input) { _method, params =>
+        calls += 1
+        elicitation_result(params)
+    }?
+    assert calls == 1
+    assert c.pending_count() == 1
+    assert raw.contains("inputResponses")
+}
+
+test "URL only elicitation rejects explicit and default form mode before fulfillment or retry ids" {
+    provide { schema.Native } {
+        let url = std.json.object()
+        url.push("url", empty_object())
+        let settings = url.finish()
+        assert_elicitation_mode_rejected(settings, elicitation_form_input(true), "form")?
+        assert_elicitation_mode_rejected(settings, elicitation_form_input(false), "form")?
+        assert_elicitation_mode_allowed(settings, elicitation_url_input())?
+    }
+}
+
+test "form only elicitation rejects URL mode before fulfillment or retry ids" {
+    provide { schema.Native } {
+        let form = std.json.object()
+        form.push("form", empty_object())
+        let settings = form.finish()
+        assert_elicitation_mode_rejected(settings, elicitation_url_input(), "url")?
+        assert_elicitation_mode_allowed(settings, elicitation_form_input(true))?
+        assert_elicitation_mode_allowed(settings, elicitation_form_input(false))?
+    }
+}
+
+test "empty legacy elicitation capability permits only form with explicit or omitted mode" {
+    provide { schema.Native } {
+        assert_elicitation_mode_allowed(empty_object(), elicitation_form_input(true))?
+        assert_elicitation_mode_allowed(empty_object(), elicitation_form_input(false))?
+        assert_elicitation_mode_rejected(empty_object(), elicitation_url_input(), "url")?
+    }
+}
+
+test "declaring both elicitation modes permits each and malformed subsettings never grant support" {
+    provide { schema.Native } {
+        let both = std.json.object()
+        both.push("form", empty_object())
+        both.push("url", empty_object())
+        let both = both.finish()
+        assert_elicitation_mode_allowed(both, elicitation_form_input(true))?
+        assert_elicitation_mode_allowed(both, elicitation_form_input(false))?
+        assert_elicitation_mode_allowed(both, elicitation_url_input())?
+        for value in [std.json.Value.Null, std.json.Value.Bool(false), std.json.Value.from_i64(1), std.json.Value.Str("true"), std.json.Value.List(std.buf.new<std.json.Value>())] {
+            let form = std.json.object()
+            form.push("form", value)
+            let form = form.finish()
+            assert_elicitation_mode_rejected(form, elicitation_form_input(true), "form")?
+            assert_elicitation_mode_rejected(form, elicitation_form_input(false), "form")?
+            let url = std.json.object()
+            url.push("url", value)
+            assert_elicitation_mode_rejected(url.finish(), elicitation_url_input(), "url")?
+        }
+        let unknown = std.json.object()
+        unknown.push("unknown-mode", empty_object())
+        assert_elicitation_mode_rejected(unknown.finish(), elicitation_form_input(false), "form")?
+    }
+}
+
+test "shared elicitation validator preflights every mode before invoking any callback in a batch" {
+    provide { schema.Native } {
+        let first = elicitation_form_input(true).input_requests.clone().unwrap_or(empty_object())
+        let second = elicitation_url_input().input_requests.clone().unwrap_or(empty_object())
+        let requests = std.json.object()
+        requests.push("supported-first", first.get("one")?)
+        requests.push("unsupported-second", second.get("one")?)
+        let input = InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests.finish()) }
+        let form = std.json.object()
+        form.push("form", empty_object())
+        assert_elicitation_mode_rejected(form.finish(), input, "url")?
+    }
+}
+
+test "server rejects unsupported elicitation modes with mode specific required capabilities" {
+    provide { schema.Native } {
+        for mode in ["form", "url"] {
+            let settings = std.json.object()
+            settings.push(if mode == "form" { "url" } else { "form" }, empty_object())
+            let capabilities = elicitation_caps(settings.finish())
+            let request = test_request("tools/call", r#"{"name":"strict","arguments":{"text":"ok"}}"#)?
+            let marker = r#""io.modelcontextprotocol/clientCapabilities":{}"#
+            let replacement = r#""io.modelcontextprotocol/clientCapabilities":"#
+            replacement.push(capabilities.encode())
+            let request = request.replace(marker, replacement)
+            let input = if mode == "form" { elicitation_form_input(false) } else { elicitation_url_input() }
+            let server = strict_server()
+            let raw = server.handle_with(request) { _handler, _context => .Ok(OperationResult.InputRequired(input.clone())) } ?? std.bytes.Bytes.new()
+            let response = jsonrpc.parse_response_bytes(raw)?
+            let .Some(error) = response.error() else { fail jsonrpc.RpcError.internal_error("Expected a capability error") }
+            assert error.code == -32021
+            let .Some(data) = error.decode_data<MissingCapabilities>()? else { fail jsonrpc.RpcError.internal_error("Missing required capabilities data") }
+            let elicitation = data.required_capabilities.get("elicitation")?
+            assert elicitation.len() == 1
+            assert elicitation.get(mode)?.is_object()
+        }
+    }
+}

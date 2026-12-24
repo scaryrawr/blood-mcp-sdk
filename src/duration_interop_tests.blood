@@ -1,0 +1,265 @@
+namespace mcp
+
+priv fn duration_task(ttl: str, interval: str) -> std.json.Value fails { std.json.Bad } {
+    let task = task_get_fixture("working")
+    task = control_field(task, "ttlMs", .Some(std.json.Value.parse(ttl)?))
+    control_field(task, "pollIntervalMs", .Some(std.json.Value.parse(interval)?))
+}
+
+test "task duration codecs accept exact integer decimal exponent and negative zero spellings" {
+    provide { schema.Native } {
+        for raw in ["1000.0", "1e3", "10E+2", "10000e-1", "1.000e3", "0.01e5"] {
+            let value = duration_task(raw, raw)?
+            let task = std.json.decode<tasks.Task>(value.encode())?
+            assert task.ttl_ms == .Some(1000) && task.poll_interval_ms == .Some(1000)
+            assert tasks.decode_detailed(value)?.ttl_ms == .Some(1000)
+            assert tasks.decode_creation(value)?.poll_interval_ms == .Some(1000)
+        }
+        for raw in ["-0", "-0.0", "0e999999999999999999999", "-0e-999999999999999999999"] {
+            let task = tasks.decode_detailed(duration_task(raw, raw)?)?
+            assert task.ttl_ms == .Some(0) && task.poll_interval_ms == .Some(0)
+        }
+    }
+}
+
+test "task duration decoding is exact at safe integer boundaries and rejects fractional lookalikes" {
+    provide { schema.Native } {
+        for raw in ["9007199254740991.0", "90071992547409910e-1", "9.007199254740991e15"] {
+            let task = tasks.decode_detailed(duration_task(raw, raw)?)?
+            assert task.ttl_ms == .Some(9007199254740991) && task.poll_interval_ms == .Some(9007199254740991)
+        }
+        for raw in ["-1", "-1e-999", "0.5", "1.00000000000000000001", "9007199254740991.00000000001", "9007199254740992.0", "9.007199254740992e15", "1e999999999999999999999", "1e-999999999999999999999", r#""1000""#, "true", "[]", "{}"] {
+            let value = duration_task(raw, raw)?
+            assert (try tasks.decode_detailed(value)).is_err()
+            assert (try tasks.decode_creation(value)).is_err()
+            assert (try std.json.decode<tasks.Task>(value.encode())).is_err()
+        }
+    }
+}
+
+test "task creation and get client receipt accept noncanonical integer durations across decoders" {
+    provide { schema.Native } {
+        for method in ["tools/call", "resources/read", "prompts/get", "tasks/get"] {
+            let c = task_get_client()?
+            let value = duration_task("1e3", "250.00")?
+            if method != "tasks/get" { value = control_field(value, "resultType", .Some(.Str("task"))) }
+            let params = if method == "tasks/get" { task_get_params() } else { retry_original() }
+            let (id, _request) = c.request(method, params)?
+            let received = c.receive<tasks.Task>(envelope_wire(id, value)?, id)?
+            if method == "tasks/get" { assert received is .Complete(task) && task.ttl_ms == .Some(1000) && task.poll_interval_ms == .Some(250) }
+            else { assert received is .Task(task) && task.ttl_ms == .Some(1000) && task.poll_interval_ms == .Some(250) }
+            let (id, _request) = c.request(method, params)?
+            let received = c.receive<std.json.Value>(envelope_wire(id, value)?, id)?
+            if method == "tasks/get" { assert received is .Complete(raw) && raw == value }
+            else { assert received is .Task(task) && task.ttl_ms == .Some(1000) }
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "cache duration codecs accept integer numeric spellings without losing u64 precision" {
+    let pairs: Vec<(str, u64)> = [("1e3", 1000), ("1000.0", 1000), ("-0", 0), ("18446744073709551615.0", std.u64.MAX)]
+    for pair in pairs {
+        let (raw, expected) = pair
+        let value = control_field(empty_object(), "ttlMs", .Some(std.json.Value.parse(raw)?))
+        let cache = std.json.decode<CacheInfo>(value.encode())?
+        assert cache.ttl_ms.as_integer() == .Some(expected)
+    }
+    for raw in ["-1", "-0.01", "-1e-10000", "18446744073709551616.0", "18446744073709551615.00001", "1e99999", "null", r#""1000""#] {
+        let value = control_field(empty_object(), "ttlMs", .Some(std.json.Value.parse(raw)?))
+        assert (try std.json.decode<CacheInfo>(value.encode())).is_err()
+    }
+}
+
+test "flattened cache duration decoding accepts numeric variants while raw results stay unchanged" {
+    provide { schema.Native } {
+        let c = test_client()
+        let base = control_field(envelope_tools()?, "ttlMs", .Some(std.json.Value.parse("1e3")?))
+        let (id, _request) = c.list_tools()?
+        assert c.receive<ListToolsResult>(envelope_wire(id, base)?, id)? is .Complete(result) && result.cache.ttl_ms.as_integer() == .Some(1000)
+        let (id, _request) = c.list_tools()?
+        assert c.receive<std.json.Value>(envelope_wire(id, base)?, id)? is .Complete(result) && result == base
+        let (id, _request) = c.discover()?
+        let result = control_field(declaration_discovery(empty_object())?, "ttlMs", .Some(std.json.Value.parse("1e3")?))
+        assert c.receive<DiscoverResult>(envelope_wire(id, result)?, id)? is .Complete(value) && value.cache.ttl_ms.as_integer() == .Some(1000)
+        assert c.pending_count() == 0
+    }
+}
+
+test "event poll duration codecs accept equivalent integer encodings" {
+    let value = std.json.Value.parse(r#"{"name":"changed","maxAgeMs":1e3,"cursor":"start"}"#)?
+    let params = std.json.decode<events.PollParams>(value.encode())?
+    assert params.max_age_ms == .Some(1000)
+    let result = std.json.decode<events.PollResult>(r#"{"events":[],"cursor":null,"truncated":false,"hasMore":false,"nextPollMs":1e3}"#)?
+    assert result.next_poll_ms.as_integer() == .Some(1000)
+    for raw in ["-1", "0.5", "18446744073709551616.0", "null"] {
+        let invalid = control_field(value, "maxAgeMs", .Some(std.json.Value.parse(raw)?))
+        assert (try std.json.decode<events.PollParams>(invalid.encode())).is_err()
+    }
+}
+
+test "invalid raw cache durations are rejected with matched cleanup rather than exposed through Empty" {
+    provide { schema.Native } {
+        let c = test_client()
+        for raw in ["-1", "-0.000000000000000001", "18446744073709551616.0", "null", r#""1000""#] {
+            let (id, _request) = c.request("tools/list", run_failure_params("duration-progress"))?
+            let body = control_field(envelope_tools()?, "ttlMs", .Some(std.json.Value.parse(raw)?))
+            let result = try c.receive<Empty>(envelope_wire(id, body)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0 && c.routes.watches.is_empty()
+        }
+    }
+}
+
+test "task notifications accept valid duration variants and invalid values preserve subscription isolation" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let s = task_delivery_server()?
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some(["get-task"]) } })?
+        c.receive_notification(s.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("other-duration-progress"))?
+        for _i in 0..256 {
+            let bad = termination_note("notifications/tasks", listen, duration_task("9007199254740991.0001", "1000")?)?
+            assert (try c.receive_notification(bad)).is_err()
+            assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        }
+        let note = termination_note("notifications/tasks", listen, duration_task("1e3", "1000.0")?)?
+        let .Some(received) = c.receive_notification(note)? else { fail jsonrpc.RpcError.internal_error("Missing task notification") }
+        let task = received.decode_params<tasks.Task>()?
+        assert task.ttl_ms == .Some(1000) && task.poll_interval_ms == .Some(1000)
+        assert c.receive_notification(run_failure_progress("other-duration-progress")?)?.is_some()
+        assert c.cancel(other, "done")?.is_some() && c.cancel(listen, "done")?.is_some()
+        assert c.pending_count() == 0
+    }
+}
+
+test "all built in cacheable result codecs normalize integer durations but keep canonical wire names" {
+    let tools = control_field(envelope_tools()?, "ttlMs", .Some(std.json.Value.parse("1e3")?))
+    let result = std.json.decode<ListToolsResult>(tools.encode())?
+    assert result.cache.ttl_ms.as_integer() == .Some(1000) && std.json.encode(result).contains(r#""ttlMs":1000"#)
+    let resources = control_field(tools, "resources", .Some(std.json.Value.parse("[]")?))
+    assert std.json.decode<ListResourcesResult>(resources.encode())?.cache.ttl_ms.as_integer() == .Some(1000)
+    let templates = control_field(tools, "resourceTemplates", .Some(std.json.Value.parse("[]")?))
+    assert std.json.decode<ListResourceTemplatesResult>(templates.encode())?.cache.ttl_ms.as_integer() == .Some(1000)
+    let prompts = control_field(tools, "prompts", .Some(std.json.Value.parse("[]")?))
+    assert std.json.decode<ListPromptsResult>(prompts.encode())?.cache.ttl_ms.as_integer() == .Some(1000)
+    let contents = control_field(tools, "contents", .Some(std.json.Value.parse("[]")?))
+    assert std.json.decode<ReadResourceResult>(contents.encode())?.cache.ttl_ms.as_integer() == .Some(1000)
+    let policy = std.json.Value.parse(std.json.encode(result.cache))?
+    assert policy.get("ttlMs")?.as_u64() == .Some(1000) && policy.get("cacheScope")?.as_str() == .Some("private")
+}
+
+test "exact duration decoding bounds exponent work and accepts large cancelling coefficients" {
+    for pair in [("1e9223372036854775807", false), ("1e-9223372036854775808", false), ("0e9223372036854775807", true), ("-0e-9223372036854775808", true)] {
+        let (raw, zero) = pair
+        let result = try duration_integer(std.json.Value.parse(raw)?, std.u64.MAX)
+        if zero { assert result is .Ok(value) && value == 0 }
+        else { assert result.is_err() }
+    }
+    let coefficient = "1"
+    for _i in 0..4096 { coefficient.push("0") }
+    coefficient.push("e-4096")
+    assert duration_integer(std.json.Value.parse(coefficient)?, std.u64.MAX)? == 1
+    for raw in ["", "foo", "1e", "01", "1.2.3", "-", "true", "null", r#""1""#] {
+        let invalid = std.json.Value.Number(std.json.Number { text: raw.clone() })
+        assert (try duration_integer(invalid, std.u64.MAX)).is_err()
+    }
+}
+
+test "duration adapters reject duplicate fields and retain the enclosing JSON depth budget" {
+    let base = duration_task("1e3", "1000.0")?
+    let duplicate = duplicate_control_field(base, "ttlMs")?
+    assert (try std.json.decode<tasks.Task>(duplicate.encode())).is_err()
+    let nested = control_field(base, "future", .Some(empty_object()))
+    let at: u64 = 0
+    let result = try std.Json.from_json_at<tasks.Task>(std.bytes.of_str(nested.encode()), mut at, 127)
+    assert result.is_err()
+    let cache = std.json.Value.parse(r#"{"ttlMs":1e3,"cacheScope":"private","future":{}}"#)?
+    let at: u64 = 0
+    let result = try std.Json.from_json_at<CacheInfo>(std.bytes.of_str(cache.encode()), mut at, 127)
+    assert result.is_err()
+}
+
+test "task duration variants survive durable reload without modifying disk and still enforce safe boundaries" {
+    provide { std.sys.MemFs, schema.Native } {
+        let store = tasks.Store.new()
+        let task = store.create("alice", 0, "2026-12-24T00:00:00Z", .Some(1000))?
+        store.save("/duration-tasks.json")?
+        let snapshot = std.sys.Fs.read_text("/duration-tasks.json")?
+        let alternate = snapshot.replace(r#""ttlMs":1000"#, r#""ttlMs":1e3"#).replace(r#""pollIntervalMs":1000"#, r#""pollIntervalMs":1000.0"#)
+        std.sys.write_text("/duration-tasks.json", alternate)?
+        let restored = tasks.Store.load("/duration-tasks.json")?
+        assert restored.get("alice", task.task_id, 0)?.ttl_ms == .Some(1000)
+        assert restored.get("alice", task.task_id, 0)?.poll_interval_ms == .Some(1000)
+        assert std.sys.Fs.read_text("/duration-tasks.json")? == alternate
+        let invalid = alternate.replace("1e3", "9007199254740991.00001")
+        std.sys.write_text("/duration-tasks.json", invalid)?
+        let failed: Option<tasks.Store> = try tasks.Store.load("/duration-tasks.json")
+        assert failed.is_none()
+        assert std.sys.Fs.read_text("/duration-tasks.json")? == invalid
+        assert restored.get("alice", task.task_id, 0)?.ttl_ms == .Some(1000)
+    }
+}
+
+test "event request duration validation precedes ID allocation and does not disturb existing streams" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let control = payload_client()?
+        let params = control_field(termination_params("valid-duration-progress"), "maxAgeMs", .Some(std.json.Value.parse("1e3")?))
+        let (stream, _request) = c.request("events/stream", params)?
+        let (_stream, _request) = control.request("events/stream", params)?
+        c.receive_notification(termination_active(stream)?)?
+        for field in ["maxAgeMs", "heartbeatMs"] {
+            for raw in ["-1", "0.5", "18446744073709551616.0", "null"] {
+                let invalid = control_field(termination_params("invalid-duration-progress"), field, .Some(std.json.Value.parse(raw)?))
+                let result = try c.request("events/stream", invalid)
+                assert result is .Err(error) && error.kind == .InvalidParams
+                assert c.pending_count() == 1 && c.event_cursor(stream) == .Some("start")
+            }
+        }
+        let (actual, _request) = c.list_tools()?
+        let (expected, _request) = control.list_tools()?
+        assert actual == expected
+        assert c.receive_notification(termination_heartbeat(stream)?)?.is_some()
+    }
+}
+
+test "server event duration params and generic cache results validate before callback or emission" {
+    provide { schema.Native } {
+        let s = test_server()
+        s.enable_extension(events.ID, empty_object())?
+        s.enable_extension(skills.ID, std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
+        let capabilities = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{},"io.modelcontextprotocol/skills":{}}}"#)?
+        let calls: u64 = 0
+        let params = std.json.Value.parse(r#"{"name":"changed","maxAgeMs":1.000000000001}"#)?
+        let request = declaration_request(jsonrpc.Id.int(50), "events/poll", capabilities, params)?
+        let .Some(raw) = s.handle_with(request) { _h, _context =>
+            calls += 1
+            .Ok(OperationResult.Extension(empty_object()))
+        } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert jsonrpc.parse_response_bytes(raw)?.error() is .Some(error) && error.code == -32602
+        assert calls == 0
+        let request = declaration_request(jsonrpc.Id.int(51), "resources/directory/read", capabilities, to_value(ReadResourceParams { uri: "skill://root" })?)?
+        for spelling in ["-1", "-0.5", "18446744073709551616.0"] {
+            let body = control_field(list_payload_page("resources/list", list_payload_descriptor("resources/list")?)?, "ttlMs", .Some(std.json.Value.parse(spelling)?))
+            let .Some(raw) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(raw)?.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+
+test "typed and raw event poll replies use exact duration bounds without losing numeric spelling" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let body = std.json.Value.parse(r#"{"resultType":"complete","events":[],"cursor":null,"truncated":false,"hasMore":false,"nextPollMs":1e3}"#)?
+        let (id, _request) = c.request("events/poll", termination_params("poll-duration-progress"))?
+        assert c.receive<events.PollResult>(envelope_wire(id, body)?, id)? is .Complete(result) && result.next_poll_ms.as_integer() == .Some(1000)
+        let (id, _request) = c.request("events/poll", termination_params("poll-duration-progress"))?
+        assert c.receive<std.json.Value>(envelope_wire(id, body)?, id)? is .Complete(result) && result == body
+        let invalid = control_field(body, "nextPollMs", .Some(std.json.Value.parse("18446744073709551616.0")?))
+        let (id, _request) = c.request("events/poll", termination_params("poll-duration-progress"))?
+        assert (try c.receive<Empty>(envelope_wire(id, invalid)?, id)).is_err()
+        assert c.pending_count() == 0 && c.routes.watches.is_empty()
+    }
+}

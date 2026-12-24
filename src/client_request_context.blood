@@ -1,0 +1,29 @@
+namespace mcp
+
+priv fn request_capabilities(router: NotificationRouter, id: jsonrpc.Id) -> Option<std.json.Value> {
+    for watch in router.watches { if watch.id == id { return .Some(watch.client_capabilities.clone()) } }
+    .None
+}
+
+priv fn require_received_task_extension(capabilities: std.json.Value) fails { jsonrpc.Error } {
+    if capabilities.get_view("extensions") is .Some(extensions) && extensions.is_object() {
+        if extensions.get_view(tasks.ID) is .Some(settings) && settings.is_object() { return }
+    }
+    fail notification_error("Tasks extension was not declared on the originating request")
+}
+
+/// Apply the same full-batch shape and sub-capability rules as server emission,
+/// but report invalid peer data as a local response error, never a peer RPC code.
+priv fn validate_received_input(input: InputRequiredResult, capabilities: std.json.Value) needs { schema.Native } fails { jsonrpc.Error } {
+    validate_input_required(input, RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: capabilities.clone() }) catch {
+        jsonrpc.RpcError { message, .. } => fail notification_error(message),
+    }
+}
+
+priv fn validate_received_task_inputs(task: tasks.Task, capabilities: std.json.Value) needs { schema.Native } fails { jsonrpc.Error } {
+    // Creation/get/publication can carry a known inputRequests field in any status;
+    // changing status must not bypass checks of data actually exposed to the host.
+    if task.input_requests is .Some(requests) {
+        validate_received_input(InputRequiredResult { result_type: .InputRequired, input_requests: .Some(requests.clone()) }, capabilities)?
+    }
+}

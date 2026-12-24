@@ -1,0 +1,49 @@
+namespace mcp.inputs
+
+// Request definitions from the same pinned MCP 2026-07-28 schema.ts/schema.json
+// as RESPONSE_SCHEMAS. JSONValue restores normative fractional numbers and null;
+// maxTokens uses normative TypeScript number rather than generator-default integer.
+priv const REQUEST_SCHEMAS: str = r###"{
+"BooleanSchema":{"properties":{"default":{"type":"boolean"},"title":{"type":"string"},"type":{"const":"boolean","type":"string"}},"required":["type"],"type":"object"},
+"CreateMessageRequest":{"properties":{"method":{"const":"sampling/createMessage","type":"string"},"params":{"$ref":"#/$defs/CreateMessageRequestParams"}},"required":["method","params"],"type":"object"},
+"CreateMessageRequestParams":{"properties":{"includeContext":{"enum":["allServers","none","thisServer"],"type":"string"},"maxTokens":{"type":"number"},"messages":{"items":{"$ref":"#/$defs/SamplingMessage"},"type":"array"},"metadata":{"$ref":"#/$defs/JSONObject"},"modelPreferences":{"$ref":"#/$defs/ModelPreferences"},"stopSequences":{"items":{"type":"string"},"type":"array"},"systemPrompt":{"type":"string"},"temperature":{"type":"number"},"toolChoice":{"$ref":"#/$defs/ToolChoice"},"tools":{"items":{"$ref":"#/$defs/Tool"},"type":"array"}},"required":["maxTokens","messages"],"type":"object"},
+"ElicitRequest":{"properties":{"method":{"const":"elicitation/create","type":"string"},"params":{"$ref":"#/$defs/ElicitRequestParams"}},"required":["method","params"],"type":"object"},
+"ElicitRequestFormParams":{"properties":{"message":{"type":"string"},"mode":{"const":"form","type":"string"},"requestedSchema":{"properties":{"$schema":{"type":"string"},"properties":{"additionalProperties":{"$ref":"#/$defs/PrimitiveSchemaDefinition"},"type":"object"},"required":{"items":{"type":"string"},"type":"array"},"type":{"const":"object","type":"string"}},"required":["properties","type"],"type":"object"}},"required":["message","requestedSchema"],"type":"object"},
+"ElicitRequestParams":{"anyOf":[{"$ref":"#/$defs/ElicitRequestFormParams"},{"$ref":"#/$defs/ElicitRequestURLParams"}]},
+"ElicitRequestURLParams":{"properties":{"message":{"type":"string"},"mode":{"const":"url","type":"string"},"url":{"format":"uri","type":"string"}},"required":["message","mode","url"],"type":"object"},
+"InputRequest":{"anyOf":[{"$ref":"#/$defs/CreateMessageRequest"},{"$ref":"#/$defs/ListRootsRequest"},{"$ref":"#/$defs/ElicitRequest"}]},
+"JSONObject":{"additionalProperties":{"$ref":"#/$defs/JSONValue"},"type":"object"},
+"JSONValue":{"anyOf":[{"$ref":"#/$defs/JSONObject"},{"items":{"$ref":"#/$defs/JSONValue"},"type":"array"},{"type":["string","number","boolean","null"]}]},
+"LegacyTitledEnumSchema":{"properties":{"default":{"type":"string"},"enum":{"items":{"type":"string"},"type":"array"},"enumNames":{"items":{"type":"string"},"type":"array"},"title":{"type":"string"},"type":{"const":"string","type":"string"}},"required":["enum","type"],"type":"object"},
+"ListRootsRequest":{"properties":{"method":{"const":"roots/list","type":"string"},"params":{"properties":{"_meta":{"$ref":"#/$defs/MetaObject"}},"type":"object"}},"required":["method"],"type":"object"},
+"ModelHint":{"properties":{"name":{"type":"string"}},"type":"object"},
+"ModelPreferences":{"properties":{"costPriority":{"maximum":1,"minimum":0,"type":"number"},"hints":{"items":{"$ref":"#/$defs/ModelHint"},"type":"array"},"intelligencePriority":{"maximum":1,"minimum":0,"type":"number"},"speedPriority":{"maximum":1,"minimum":0,"type":"number"}},"type":"object"},
+"NumberSchema":{"properties":{"default":{"type":"number"},"maximum":{"type":"number"},"minimum":{"type":"number"},"title":{"type":"string"},"type":{"enum":["integer","number"],"type":"string"}},"required":["type"],"type":"object"},
+"PrimitiveSchemaDefinition":{"anyOf":[{"$ref":"#/$defs/StringSchema"},{"$ref":"#/$defs/NumberSchema"},{"$ref":"#/$defs/BooleanSchema"},{"$ref":"#/$defs/UntitledSingleSelectEnumSchema"},{"$ref":"#/$defs/TitledSingleSelectEnumSchema"},{"$ref":"#/$defs/UntitledMultiSelectEnumSchema"},{"$ref":"#/$defs/TitledMultiSelectEnumSchema"},{"$ref":"#/$defs/LegacyTitledEnumSchema"}]},
+"SamplingMessage":{"properties":{"_meta":{"$ref":"#/$defs/MetaObject"},"content":{"anyOf":[{"$ref":"#/$defs/TextContent"},{"$ref":"#/$defs/ImageContent"},{"$ref":"#/$defs/AudioContent"},{"$ref":"#/$defs/ToolUseContent"},{"$ref":"#/$defs/ToolResultContent"},{"items":{"$ref":"#/$defs/SamplingMessageContentBlock"},"type":"array"}]},"role":{"$ref":"#/$defs/Role"}},"required":["content","role"],"type":"object"},
+"StringSchema":{"properties":{"default":{"type":"string"},"format":{"enum":["date","date-time","email","uri"],"type":"string"},"maxLength":{"type":"integer"},"minLength":{"type":"integer"},"title":{"type":"string"},"type":{"const":"string","type":"string"}},"required":["type"],"type":"object"},
+"TitledMultiSelectEnumSchema":{"properties":{"default":{"items":{"type":"string"},"type":"array"},"items":{"properties":{"anyOf":{"items":{"properties":{"const":{"type":"string"},"title":{"type":"string"}},"required":["const","title"],"type":"object"},"type":"array"}},"required":["anyOf"],"type":"object"},"maxItems":{"type":"integer"},"minItems":{"type":"integer"},"title":{"type":"string"},"type":{"const":"array","type":"string"}},"required":["items","type"],"type":"object"},
+"TitledSingleSelectEnumSchema":{"properties":{"default":{"type":"string"},"oneOf":{"items":{"properties":{"const":{"type":"string"},"title":{"type":"string"}},"required":["const","title"],"type":"object"},"type":"array"},"title":{"type":"string"},"type":{"const":"string","type":"string"}},"required":["oneOf","type"],"type":"object"},
+"Tool":{"properties":{"_meta":{"$ref":"#/$defs/MetaObject"},"annotations":{"$ref":"#/$defs/ToolAnnotations"},"icons":{"items":{"$ref":"#/$defs/Icon"},"type":"array"},"inputSchema":{"additionalProperties":{},"properties":{"$schema":{"type":"string"},"type":{"const":"object","type":"string"}},"required":["type"],"type":"object"},"name":{"type":"string"},"outputSchema":{"additionalProperties":{},"properties":{"$schema":{"type":"string"}},"type":"object"},"title":{"type":"string"}},"required":["inputSchema","name"],"type":"object"},
+"ToolAnnotations":{"properties":{"destructiveHint":{"type":"boolean"},"idempotentHint":{"type":"boolean"},"openWorldHint":{"type":"boolean"},"readOnlyHint":{"type":"boolean"},"title":{"type":"string"}},"type":"object"},
+"ToolChoice":{"properties":{"mode":{"enum":["auto","none","required"],"type":"string"}},"type":"object"},
+"UntitledMultiSelectEnumSchema":{"properties":{"default":{"items":{"type":"string"},"type":"array"},"items":{"properties":{"enum":{"items":{"type":"string"},"type":"array"},"type":{"const":"string","type":"string"}},"required":["enum","type"],"type":"object"},"maxItems":{"type":"integer"},"minItems":{"type":"integer"},"title":{"type":"string"},"type":{"const":"array","type":"string"}},"required":["items","type"],"type":"object"},
+"UntitledSingleSelectEnumSchema":{"properties":{"default":{"type":"string"},"enum":{"items":{"type":"string"},"type":"array"},"title":{"type":"string"},"type":{"const":"string","type":"string"}},"required":["enum","type"],"type":"object"}
+}"###
+
+priv fn input_request_schema() -> std.json.Value fails { jsonrpc.RpcError } {
+    let responses = std.json.Value.parse(RESPONSE_SCHEMAS) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("Invalid bundled response schemas") }
+    let requests = std.json.Value.parse(REQUEST_SCHEMAS) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("Invalid bundled request schemas") }
+    let definitions = std.json.object()
+    let base = responses.get(r"$defs") catch { NotFound => fail jsonrpc.RpcError.internal_error("Missing bundled definitions") }
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() { definitions.push(keys[i], values[i]) }
+    }
+    if requests is .Object { keys, values } {
+        for i in 0..keys.len() { definitions.push(keys[i], values[i]) }
+    }
+    let document = std.json.object()
+    document.push(r"$defs", definitions.finish())
+    document.push(r"$ref", .Str(r"#/$defs/InputRequest"))
+    document.finish()
+}

@@ -1,0 +1,71 @@
+namespace mcp.stdio
+
+test "line decoder handles arbitrary chunk boundaries and CRLF" {
+    let lines = Lines.new(100)?
+    let received: Vec<str> = []
+    lines.feed(b"one\ntw") { line => received.push(std.text.from_utf8_slice(line)?) }?
+    assert lines.buffered_len() == 2
+    lines.feed(b"o\r\nthree\n") { line => received.push(std.text.from_utf8_slice(line)?) }?
+    assert received.len() == 3
+    assert received[0] == "one"
+    assert received[1] == "two"
+    assert received[2] == "three"
+    lines.finish()?
+}
+
+test "line decoder preserves split UTF-8 bytes" {
+    let lines = Lines.new(100)?
+    let received: Vec<str> = []
+    let bytes = std.bytes.of_str("世界\n")
+    for i in 0..bytes.len() {
+        lines.feed(bytes[i..i + 1]) { line => received.push(std.text.from_utf8_slice(line)?) }?
+    }
+    assert received.len() == 1
+    assert received[0] == "世界"
+    lines.finish()?
+}
+
+test "line decoder bounds complete and partial frames" {
+    let lines = Lines.new(3)?
+    let count: u64 = 0
+    lines.feed(b"abc\n") { _line => count += 1 }?
+    assert count == 1
+    assert (try lines.feed(b"abcd\n") { _line => count += 1 }).is_err()
+    let partial = Lines.new(3)?
+    partial.feed(b"ab") { _line => count += 1 }?
+    assert (try partial.feed(b"cd") { _line => count += 1 }).is_err()
+    assert count == 1
+}
+
+test "line decoder refuses truncated EOF and zero limits" {
+    assert (try Lines.new(0)).is_err()
+    let lines = Lines.new(100)?
+    lines.finish()?
+    lines.feed(b"unfinished") { _line => assert false }?
+    assert (try lines.finish()).is_err()
+}
+
+test "empty lines are delivered for protocol-level rejection" {
+    let lines = Lines.new(10)?
+    let count: u64 = 0
+    lines.feed(b"\n\r\n") { line =>
+        assert line.len() == 0
+        count += 1
+    }?
+    assert count == 2
+}
+
+test "line decoder works at every two-chunk split position" {
+    let bytes = std.bytes.of_str("one\n世界\r\nlast\n")
+    for split in 0..=bytes.len() {
+        let lines = Lines.new(100)?
+        let received: Vec<str> = []
+        lines.feed(bytes[..split]) { line => received.push(std.text.from_utf8_slice(line)?) }?
+        lines.feed(bytes[split..]) { line => received.push(std.text.from_utf8_slice(line)?) }?
+        lines.finish()?
+        assert received.len() == 3
+        assert received[0] == "one"
+        assert received[1] == "世界"
+        assert received[2] == "last"
+    }
+}

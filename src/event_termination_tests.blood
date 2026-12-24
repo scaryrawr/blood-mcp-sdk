@@ -1,0 +1,213 @@
+namespace mcp
+
+priv fn event_test_descriptor() -> events.EventType {
+    events.EventType { name: "changed", description: "test event", input_schema: object_schema(), payload_schema: empty_object() }
+}
+
+priv fn event_test_router() -> NotificationRouter needs { schema.Native } fails { jsonrpc.Error } {
+    let router = NotificationRouter.new()
+    router.set_event_types([event_test_descriptor()])?
+    router
+}
+
+priv fn termination_client() -> Client needs { schema.Native } fails { jsonrpc.Error } {
+    let c = Client.new(Implementation { name: "termination-test", version: "1" })
+    let (id, _request) = c.discover()?
+    let extensions = std.json.object()
+    extensions.push(events.ID, empty_object())
+    let result = DiscoverResult {
+        result: ResultInfo {}, cache: CacheInfo {}, supported_versions: [PROTOCOL_VERSION],
+        capabilities: Capabilities { extensions: .Some(extensions.finish()) },
+    }
+    let raw = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), result))?
+    c.receive<DiscoverResult>(raw, id)?
+    c.enable_extension(events.ID)?
+    c.set_event_types([event_test_descriptor()])?
+    c
+}
+
+priv fn termination_params(token: str) -> std.json.Value {
+    let params = std.json.object()
+    params.push("name", .Str("changed"))
+    let meta = std.json.object()
+    meta.push("progressToken", .Str(token.clone()))
+    params.push("_meta", meta.finish())
+    params.finish()
+}
+
+priv fn termination_note(method: str, id: jsonrpc.Id, fields: std.json.Value) -> str fails { jsonrpc.Error } {
+    let params = std.json.object()
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() { params.push(keys[i], values[i]) }
+    }
+    let meta = std.json.object()
+    let value = std.json.Value.parse(std.json.encode(id)) catch {
+        std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidData, message: "Invalid test subscription ID" },
+    }
+    meta.push("io.modelcontextprotocol/subscriptionId", value)
+    params.push("_meta", meta.finish())
+    jsonrpc.encode_notification(jsonrpc.Notification.with_params(method.clone(), params.finish())?)?
+}
+
+priv fn termination_active(id: jsonrpc.Id) -> str fails { jsonrpc.Error } {
+    let fields = std.json.object()
+    fields.push("cursor", .Str("start"))
+    fields.push("truncated", .Bool(false))
+    fields.push("heartbeatMs", std.json.Value.from_u64(1000))
+    termination_note("notifications/events/active", id, fields.finish())?
+}
+
+priv fn termination_error(id: jsonrpc.Id, method: str) -> str fails { jsonrpc.Error } {
+    let error = std.json.object()
+    error.push("code", std.json.Value.from_i64(-32024))
+    error.push("message", .Str("Forbidden"))
+    let data = std.json.object()
+    data.push("reason", .Str("Access revoked"))
+    error.push("data", data.finish())
+    let fields = std.json.object()
+    fields.push("error", error.finish())
+    termination_note(method, id, fields.finish())?
+}
+
+priv fn termination_event(id: jsonrpc.Id) -> str fails { jsonrpc.Error } {
+    let fields = std.json.object()
+    fields.push("eventId", .Str("one"))
+    fields.push("name", .Str("changed"))
+    fields.push("timestamp", .Str("2026-12-24T00:00:00Z"))
+    fields.push("data", empty_object())
+    fields.push("cursor", .Str("next"))
+    termination_note("notifications/events/event", id, fields.finish())?
+}
+
+priv fn termination_heartbeat(id: jsonrpc.Id) -> str fails { jsonrpc.Error } {
+    let fields = std.json.object()
+    fields.push("cursor", .Str("checked"))
+    termination_note("notifications/events/heartbeat", id, fields.finish())?
+}
+
+test "standalone notification router removes a terminated string id stream and rejects late frames" {
+    provide { schema.Native } {
+    let router = event_test_router()?
+    let id = jsonrpc.Id.str("stream")
+    router.register(id, "events/stream", termination_params("stream-progress"))?
+    router.receive(termination_active(id)?)?
+    router.receive(termination_event(id)?)?
+    assert router.cursor(id) == .Some("next")
+    let terminated = termination_error(id, "notifications/events/terminated")?
+    assert router.receive(terminated)?.is_some()
+    assert router.method(id).is_none()
+    assert router.cursor(id).is_none()
+    for late in [termination_active(id)?, termination_event(id)?, termination_heartbeat(id)?,
+        termination_error(id, "notifications/events/error")?, terminated.clone(), run_failure_progress("stream-progress")?] {
+        assert (try router.receive(late)).is_err()
+    }
+    }
+}
+
+test "client stream termination releases pending RPC and returns the original terminal notification" {
+    provide { schema.Native } {
+    let c = termination_client()?
+    let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+    c.receive_notification(termination_active(id)?)?
+    c.receive_notification(termination_event(id)?)?
+    assert c.pending_count() == 1
+    let raw = termination_error(id, "notifications/events/terminated")?
+    let .Some(note) = c.receive_notification(raw)? else {
+        fail jsonrpc.Error { kind: .InvalidResponse, message: "Terminal notification must be delivered to the host" }
+    }
+    assert note.method == "notifications/events/terminated"
+    let .Some(params) = note.params else { fail jsonrpc.Error { kind: .InvalidResponse, message: "Missing terminal params" } }
+    let fields = std.json.Value.parse(params)?
+    assert fields.get("error")?.get("code")?.as_i64() == .Some(-32024)
+    assert fields.get("error")?.get("data")?.get("reason")?.as_str() == .Some("Access revoked")
+    assert c.pending_count() == 0
+    assert c.event_cursor(id).is_none()
+    assert c.cancel(id, "already terminated")?.is_none()
+    for late in [termination_active(id)?, termination_event(id)?, termination_heartbeat(id)?,
+        termination_error(id, "notifications/events/error")?, raw.clone(), run_failure_progress("stream-progress")?] {
+        assert (try c.receive_notification(late)).is_err()
+        assert c.pending_count() == 0
+    }
+    let response = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), Empty {}))?
+    assert (try c.receive<Empty>(response, id)).is_err()
+    }
+}
+
+test "client survives more terminated event streams than its pending and route limits" {
+    provide { schema.Native } {
+    let c = termination_client()?
+    for _i in 0..256 {
+        let (id, _request) = c.extension_request("events/stream", termination_params("reusable-progress"))?
+        assert c.pending_count() == 1
+        c.receive_notification(termination_active(id)?)?
+        assert c.receive_notification(termination_error(id, "notifications/events/terminated")?)?.is_some()
+        assert c.pending_count() == 0
+    }
+    let (id, _request) = c.extension_request("events/stream", termination_params("reusable-progress"))?
+    c.receive_notification(termination_active(id)?)?
+    assert c.receive_notification(termination_event(id)?)?.is_some()
+    assert c.event_cursor(id) == .Some("next")
+    c.receive_notification(termination_error(id, "notifications/events/terminated")?)?
+    let (ordinary, _request) = c.list_tools()?
+    let response = jsonrpc.encode_response(jsonrpc.Response.ok(ordinary.clone(), envelope_tools()?))?
+    assert c.receive<Empty>(response, ordinary)? is .Complete(_)
+    assert c.pending_count() == 0
+    }
+}
+
+test "terminating one event stream preserves other streams ordinary requests and recoverable errors" {
+    provide { schema.Native } {
+    let c = termination_client()?
+    let (first, _request) = c.extension_request("events/stream", termination_params("first-progress"))?
+    let (second, _request) = c.extension_request("events/stream", termination_params("second-progress"))?
+    let (ordinary, _request) = c.request("tools/list", run_failure_params("ordinary-progress"))?
+    c.receive_notification(termination_active(first)?)?
+    c.receive_notification(termination_active(second)?)?
+    assert c.receive_notification(termination_error(first, "notifications/events/error")?)?.is_some()
+    assert c.pending_count() == 3
+    assert c.receive_notification(termination_event(first)?)?.is_some()
+    c.receive_notification(termination_error(first, "notifications/events/terminated")?)?
+    assert c.pending_count() == 2
+    assert c.receive_notification(termination_heartbeat(second)?)?.is_some()
+    assert c.receive_notification(termination_event(second)?)?.is_some()
+    assert c.receive_notification(run_failure_progress("ordinary-progress")?)?.is_some()
+    assert (try c.receive_notification(termination_event(first)?)).is_err()
+    let response = jsonrpc.encode_response(jsonrpc.Response.ok(ordinary.clone(), envelope_tools()?))?
+    assert c.receive<Empty>(response, ordinary)? is .Complete(_)
+    assert c.pending_count() == 1
+    c.receive_notification(termination_error(second, "notifications/events/terminated")?)?
+    assert c.pending_count() == 0
+    }
+}
+
+test "invalid unknown and unacknowledged event termination cannot remove pending client requests" {
+    provide { schema.Native } {
+    let c = termination_client()?
+    let (stream, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
+    let (ordinary, _request) = c.list_tools()?
+    assert (try c.receive_notification(termination_error(stream, "notifications/events/terminated")?)).is_err()
+    assert c.pending_count() == 2
+    c.receive_notification(termination_active(stream)?)?
+    for id in [jsonrpc.Id.int(99999), jsonrpc.Id.str(std.json.encode(stream)), ordinary.clone()] {
+        let note = termination_error(id, "notifications/events/terminated")?
+        assert (try c.receive_notification(note)).is_err()
+        assert c.pending_count() == 2
+    }
+    for raw in ["{}", r#"{"error":null}"#, r#"{"error":{"code":"wrong","message":"bad"}}"#,
+        r#"{"error":{"code":-32024}}"#, r#"{"error":{"code":-32024,"message":false}}"#,
+        r#"{"error":{"code":-32024,"message":"bad","data":[]}}"#,
+        r#"{"error":{"code":-32024,"message":"bad","data":null}}"#] {
+        let note = termination_note("notifications/events/terminated", stream, std.json.Value.parse(raw)?)?
+        assert (try c.receive_notification(note)).is_err()
+        assert c.pending_count() == 2
+        assert c.receive_notification(termination_heartbeat(stream)?)?.is_some()
+    }
+    assert (try c.receive_notification(r#"{"jsonrpc":"2.0","method":"notifications/events/terminated","params":{"error":{"code":-32024,"message":"bad"},"_meta":{"io.modelcontextprotocol/subscriptionId":null}}}"#)).is_err()
+    assert c.pending_count() == 2
+    c.receive_notification(termination_error(stream, "notifications/events/terminated")?)?
+    assert c.pending_count() == 1
+    let response = jsonrpc.encode_response(jsonrpc.Response.ok(ordinary.clone(), envelope_tools()?))?
+    c.receive<Empty>(response, ordinary)?
+    assert c.pending_count() == 0
+    }
+}

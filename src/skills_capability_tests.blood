@@ -1,0 +1,120 @@
+namespace mcp
+
+/// Exercise the real discovery path, rather than directly mutating client capability state.
+priv fn directory_client(settings: std.json.Value) -> Client needs { schema.Native } fails { jsonrpc.Error } {
+    let c = Client.new(Implementation { name: "directory-test", version: "1" })
+    let (id, _request) = c.discover()?
+    let extensions = std.json.object()
+    extensions.push(skills.ID, settings)
+    let result = DiscoverResult {
+        result: ResultInfo {}, cache: CacheInfo {}, supported_versions: [PROTOCOL_VERSION],
+        capabilities: Capabilities {
+            resources: .Some(ResourceCapability {}), extensions: .Some(extensions.finish()),
+        },
+    }
+    let response = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), result))?
+    c.receive<DiscoverResult>(response, id)?
+    c.enable_extension(skills.ID)?
+    c
+}
+
+priv fn assert_directory_blocked(mut c: Client) needs { std.r#test.Asserts, schema.Native } {
+    assert c.extension_enabled(skills.ID)
+    let before = c.pending_count()
+    let direct = try c.request("resources/directory/read", ReadResourceParams { uri: "skill://review" })
+    assert direct is .Err(error) && error.kind == .InvalidParams && error.message.contains("directoryRead")
+    assert c.pending_count() == before
+    let extension = try c.extension_request("resources/directory/read", ReadResourceParams { uri: "skill://review" })
+    assert extension is .Err(error) && error.kind == .InvalidParams && error.message.contains("directoryRead")
+    assert c.pending_count() == before
+}
+
+test "skills directoryRead absent blocks both client request APIs without allocating ids" {
+    provide { schema.Native } {
+    let c = directory_client(empty_object())?
+    assert_directory_blocked(mut c)
+    assert c.pending_count() == 0
+    // Compare with a control client: rejected requests must not even consume an ID.
+    let control = directory_client(empty_object())?
+    let (actual, _request) = c.extension_request("skills/list", Empty {})?
+    let (expected, _control_request) = control.extension_request("skills/list", Empty {})?
+    assert actual == expected
+    c.extension_request("skills/get", ReadResourceParams { uri: "skill://review/SKILL.md" })?
+    c.read_resource("skill://review/SKILL.md")?
+    assert c.pending_count() == 3
+    }
+}
+
+test "skills directoryRead false blocks directory reads but preserves other skills methods" {
+    provide { schema.Native } {
+    let settings = std.json.object()
+    settings.push("directoryRead", .Bool(false))
+    let settings = settings.finish()
+    let c = directory_client(settings)?
+    assert_directory_blocked(mut c)
+    let control = directory_client(settings)?
+    let (actual, _request) = c.extension_request("skills/list", Empty {})?
+    let (expected, _control_request) = control.extension_request("skills/list", Empty {})?
+    assert actual == expected
+    assert c.pending_count() == 1
+    }
+}
+
+test "skills directoryRead true permits direct and extension requests with unchanged parameters" {
+    provide { schema.Native } {
+    let settings = std.json.object()
+    settings.push("directoryRead", .Bool(true))
+    let c = directory_client(settings.finish())?
+    let (direct_id, direct) = c.request("resources/directory/read", ReadResourceParams { uri: "skill://review" })?
+    let (extension_id, extension) = c.extension_request("resources/directory/read", ReadResourceParams { uri: "skill://review/references" })?
+    assert direct_id != extension_id
+    let .Request(direct) = jsonrpc.parse_message(direct)? else {
+        fail jsonrpc.Error { kind: .InvalidRequest, message: "Expected a directory-read request" }
+    }
+    let .Request(extension) = jsonrpc.parse_message(extension)? else {
+        fail jsonrpc.Error { kind: .InvalidRequest, message: "Expected a directory-read request" }
+    }
+    assert direct.method == "resources/directory/read"
+    assert extension.method == "resources/directory/read"
+    assert direct.decode_params<ReadResourceParams>()?.uri == "skill://review"
+    assert extension.decode_params<ReadResourceParams>()?.uri == "skill://review/references"
+    assert direct.params is .Some(params) && params.contains(skills.ID)
+    assert c.pending_count() == 2
+    }
+}
+
+test "skills directoryRead non boolean values never authorize directory reads" {
+    provide { schema.Native } {
+    for value in [std.json.Value.Null, std.json.Value.Str("true"), std.json.Value.from_i64(1), empty_object()] {
+        let settings = std.json.object()
+        settings.push("directoryRead", value)
+        // The malformed advertisement is now refused during discovery itself,
+        // before any directory request or extension enablement can occur.
+        let result = try directory_client(settings.finish())
+        assert result is .Err(error) && error.kind == .InvalidResponse
+    }
+    }
+}
+
+test "skills directoryRead follows refreshed discovery rather than previous enablement" {
+    provide { schema.Native } {
+    let settings = std.json.object()
+    settings.push("directoryRead", .Bool(true))
+    let c = directory_client(settings.finish())?
+    let (directory_id, _directory) = c.request("resources/directory/read", ReadResourceParams { uri: "skill://review" })?
+    c.cancel(directory_id, "test completed")?
+    let (id, _discover) = c.discover()?
+    let extensions = std.json.object()
+    let disabled = std.json.object()
+    disabled.push("directoryRead", .Bool(false))
+    extensions.push(skills.ID, disabled.finish())
+    let result = DiscoverResult {
+        result: ResultInfo {}, cache: CacheInfo {}, supported_versions: [PROTOCOL_VERSION],
+        capabilities: Capabilities { resources: .Some(ResourceCapability {}), extensions: .Some(extensions.finish()) },
+    }
+    let response = jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), result))?
+    c.receive<DiscoverResult>(response, id)?
+    assert_directory_blocked(mut c)
+    assert c.pending_count() == 0
+    }
+}

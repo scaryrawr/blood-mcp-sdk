@@ -1,0 +1,118 @@
+namespace mcp
+
+priv const MAX_CLIENT_TOOLS: u64 = 1024
+priv const MAX_CLIENT_TOOL_BYTES: u64 = 4_194_304
+
+/// Atomically replaces the descriptors used for future calls. Existing requests
+/// keep immutable snapshots. A catalog is validation context, not authorization.
+pub fn Client.set_tools(mut c: Client, descriptors: Vec<Tool>) needs { schema.Native } fails { jsonrpc.Error } {
+    c.tool_catalog = merge_tools([], descriptors)?
+}
+
+priv fn tool_catalog_page(descriptors: Vec<std.json.Value>) -> std.json.Value {
+    let page = std.json.object()
+    page.push("resultType", .Str("complete"))
+    page.push("ttlMs", std.json.Value.from_u64(0))
+    page.push("cacheScope", .Str("private"))
+    page.push("tools", .List(descriptors.items.clone()))
+    page.finish()
+}
+
+priv fn validate_tool_batch(descriptors: Vec<std.json.Value>) needs { schema.Native } fails { jsonrpc.Error } {
+    validate_core_payload("tools/list", tool_catalog_page(descriptors)) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+}
+
+// Validate structural definitions once per bounded batch, not once per tool.
+// Retain the native engine's 1-MiB/32768-node/depth-64 instance limits even when
+// an explicit local catalog is larger than one wire page.
+priv fn validate_tool_updates(updates: Vec<Tool>) needs { schema.Native } fails { jsonrpc.Error } {
+    let overhead = tool_catalog_page([]).encode().len()
+    let batch: Vec<std.json.Value> = []
+    let bytes = overhead
+    let nodes: u64 = 5
+    for descriptor in updates {
+        let value = to_value(descriptor) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+        let remaining: u64 = 32_763
+        core_payload_tree(value, 2, mut remaining) catch {
+            jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+        }
+        let count = 32_763 - remaining
+        let size = value.encode().len()
+        if size > 1_048_576 - overhead { fail jsonrpc.Error { kind: .InvalidParams, message: "Tool descriptor exceeds instance byte limit" } }
+        if !batch.is_empty() && (size + 1 > 1_048_576 - bytes || count > 32_768 - nodes) {
+            validate_tool_batch(batch)?
+            batch.clear()
+            bytes = overhead
+            nodes = 5
+        }
+        bytes += size + if batch.is_empty() { 0 } else { 1 }
+        nodes += count
+        batch.push(value)
+    }
+    if !batch.is_empty() { validate_tool_batch(batch)? }
+}
+
+priv fn merge_tools(current: Vec<Tool>, updates: Vec<Tool>) -> Vec<Tool> needs { schema.Native } fails { jsonrpc.Error } {
+    if updates.len() > MAX_CLIENT_TOOLS { fail jsonrpc.Error { kind: .InvalidParams, message: "Tool descriptor limit reached" } }
+    let names: Vec<str> = []
+    for descriptor in updates { names.push(descriptor.name.clone()) }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { fail jsonrpc.Error { kind: .InvalidParams, message: "Ambiguous duplicate tool descriptor name" } }
+    }
+    validate_tool_updates(updates)?
+    let next = current.clone()
+    for descriptor in updates {
+        let found = for i in 0..next.len() {
+            if next[i].name == descriptor.name {
+                next[i] = descriptor.clone()
+                break true
+            }
+        } else { false }
+        if !found {
+            if next.len() >= MAX_CLIENT_TOOLS { fail jsonrpc.Error { kind: .InvalidParams, message: "Tool descriptor limit reached" } }
+            next.push(descriptor.clone())
+        }
+    }
+    let value = to_value(next) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+    if value.encode().len() > MAX_CLIENT_TOOL_BYTES { fail jsonrpc.Error { kind: .InvalidParams, message: "Tool catalog exceeds byte limit" } }
+    next
+}
+
+priv fn decode_tool_page(value: std.json.Value) -> Vec<Tool> fails { jsonrpc.Error } {
+    let .Some(list) = value.get_view("tools") else { fail notification_error("Missing tools list") }
+    let .List(items) = list else { fail notification_error("Tools list must be an array") }
+    if items.len() > MAX_CLIENT_TOOLS { fail notification_error("Tool descriptor limit reached") }
+    let descriptors: Vec<Tool> = []
+    for i in 0..items.len() {
+        let descriptor = std.json.decode<Tool>(items[i].encode()) catch { std.json.Bad { .. } => fail notification_error("Malformed tool descriptor") }
+        descriptors.push(descriptor)
+    }
+    descriptors
+}
+
+priv fn bind_tool_request(catalog: Vec<Tool>, method: str, params: std.json.Value) -> Option<Tool> {
+    if method != "tools/call" { return .None }
+    let .Some(name) = params.get_view("name") else { return .None }
+    let .Some(name) = name.as_str() else { return .None }
+    for descriptor in catalog { if descriptor.name == name { return .Some(descriptor.clone()) } }
+    .None
+}
+
+priv fn bound_tool_descriptor(router: NotificationRouter, id: jsonrpc.Id) -> Option<Tool> {
+    for watch in router.watches { if watch.id == id { return watch.tool_descriptor.clone() } }
+    .None
+}
+
+priv fn validate_bound_tool_result(descriptor: Tool, value: std.json.Value) needs { schema.Native } fails { jsonrpc.Error } {
+    // Match the server's successful-output policy. Tool execution errors may omit
+    // structured results, but have already passed the complete payload validator.
+    if value.get_view("isError") is .Some(error) && error.as_bool() == .Some(true) { return }
+    if descriptor.output_schema is .Some(output) {
+        let .Some(structured) = value.get_view("structuredContent") else { fail notification_error("Tool omitted structuredContent required by request-time outputSchema") }
+        let valid = schema.validate(output, structured.to_owned()) catch { schema.Error { message } => fail notification_error(message) }
+        if !valid { fail notification_error("Tool output does not satisfy request-time outputSchema") }
+    }
+}

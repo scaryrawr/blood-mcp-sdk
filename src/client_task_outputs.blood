@@ -1,0 +1,144 @@
+namespace mcp
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TaskOrigin {
+    priv task_id: str,
+    priv created_at: str,
+    priv method: str,
+    priv tool_name: Option<str>,
+    priv descriptor: Option<Tool>,
+}
+
+/// Host-retained original tool context for resuming task validation with a fresh
+/// Client. Store this alongside the task ID in trusted, peer/auth-scoped storage.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolTaskContext {
+    pub task_id: str,
+    pub created_at: str,
+    pub descriptor: Tool,
+}
+
+/// Host-retained origin for resource/prompt tasks; method must be resources/read
+/// or prompts/get. This is validation context, not a peer authorization claim.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MethodTaskContext {
+    pub task_id: str,
+    pub created_at: str,
+    pub method: str,
+}
+
+priv fn task_origin(origins: Vec<TaskOrigin>, id: str) -> Option<TaskOrigin> {
+    for origin in origins { if origin.task_id == id { return .Some(origin.clone()) } }
+    .None
+}
+
+priv fn requested_task_id(router: NotificationRouter, id: jsonrpc.Id) -> Option<str> {
+    for watch in router.watches { if watch.id == id { return watch.task_id.clone() } }
+    .None
+}
+priv fn requested_tool_name(router: NotificationRouter, id: jsonrpc.Id) -> Option<str> {
+    for watch in router.watches { if watch.id == id { return watch.tool_name.clone() } }
+    .None
+}
+
+priv fn same_task_contract(first: TaskOrigin, second: TaskOrigin) -> bool {
+    if first.created_at != second.created_at || first.method != second.method || first.tool_name != second.tool_name { return false }
+    match (first.descriptor, second.descriptor) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a.name == b.name && a.output_schema == b.output_schema,
+        _ => false,
+    }
+}
+
+priv fn validate_task_origin_result(origin: TaskOrigin, task: tasks.Task) needs { schema.Native } fails { jsonrpc.Error } {
+    if origin.task_id != task.task_id || origin.created_at != task.created_at { fail notification_error("Task identity differs from its originating handle") }
+    // Resource/prompt result shapes are determined by the originating method.
+    // Unknown tool descriptors remain generic; never infer context from live
+    // catalogs, task status, or result/metadata fields supplied by the peer.
+    let known_method = origin.method == "resources/read" || origin.method == "prompts/get" || origin.descriptor.is_some()
+    if known_method && task.result is .Some(result) {
+        let kind = validate_result_envelope(result, true) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+        if kind != "complete" { fail notification_error("Task result must be a completed originating operation result") }
+        validate_result_durations(origin.method, result) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+        validate_core_payload(origin.method, result) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+        if origin.descriptor is .Some(descriptor) { validate_bound_tool_result(descriptor, result)? }
+    }
+}
+
+priv fn retain_task_origin(mut router: NotificationRouter, task: tasks.Task, method: str, name: Option<str>, descriptor: Option<Tool>) needs { schema.Native } fails { jsonrpc.Error } {
+    let origin = TaskOrigin { task_id: task.task_id.clone(), created_at: task.created_at.clone(), method: method.clone(), tool_name: name.clone(), descriptor: descriptor.clone() }
+    if task_origin(router.task_origins, task.task_id) is .Some(existing) {
+        if !same_task_contract(existing, origin) { fail notification_error("Task ID cannot be rebound to a different originating contract") }
+        validate_task_origin_result(existing, task)?
+        return
+    }
+    validate_task_origin_result(origin, task)?
+    if router.task_origins.len() >= 1024 { fail notification_error("Task origin limit reached; explicitly release unused task contexts") }
+    let value = to_value(origin) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+    let extra = value.encode().len() + if router.task_origins.is_empty() { 0 } else { 1 }
+    if extra > 8_388_608 - router.task_origin_bytes { fail notification_error("Task origins exceed byte limit") }
+    // All fallible checks precede mutation; account for the encoded array without
+    // repeatedly cloning/serializing every retained descriptor on each creation.
+    router.task_origins.push(origin)
+    router.task_origin_bytes += extra
+}
+
+/// Returns an owned snapshot; changing it cannot alter the live task binding.
+pub fn Client.task_tool_context(c: Client, task_id: str) -> Option<ToolTaskContext> {
+    if task_origin(c.routes.task_origins, task_id) is .Some(origin) && origin.descriptor is .Some(descriptor) {
+        return .Some(ToolTaskContext { task_id: origin.task_id.clone(), created_at: origin.created_at.clone(), descriptor: descriptor.clone() })
+    }
+    .None
+}
+
+/// Restores a host-retained original descriptor, not one inferred from the live
+/// catalog or self-reported task fields. Existing bindings cannot be weakened.
+pub fn Client.restore_task_tool_context(mut c: Client, context: ToolTaskContext) needs { schema.Native } fails { jsonrpc.Error } {
+    let descriptor = to_value(context.descriptor) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+    validate_listed_tool(descriptor) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+    let task = tasks.Task { task_id: context.task_id.clone(), status: .Working, created_at: context.created_at.clone(), last_updated_at: context.created_at.clone(), ttl_ms: .None }
+    tasks.validate_creation(task) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+    retain_task_origin(mut c.routes, task, "tools/call", .Some(context.descriptor.name.clone()), .Some(context.descriptor.clone())) catch {
+        jsonrpc.Error { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+}
+
+pub fn Client.task_method_context(c: Client, task_id: str) -> Option<MethodTaskContext> {
+    if task_origin(c.routes.task_origins, task_id) is .Some(origin) && (origin.method == "resources/read" || origin.method == "prompts/get") {
+        return .Some(MethodTaskContext { task_id: origin.task_id.clone(), created_at: origin.created_at.clone(), method: origin.method.clone() })
+    }
+    .None
+}
+
+/// Restore only an original method saved by the trusted host. A current catalog
+/// or a method claimed inside a remote result cannot establish an old origin.
+pub fn Client.restore_task_method_context(mut c: Client, context: MethodTaskContext) needs { schema.Native } fails { jsonrpc.Error } {
+    if context.method != "resources/read" && context.method != "prompts/get" { fail jsonrpc.Error { kind: .InvalidParams, message: "Unsupported task result method" } }
+    let task = tasks.Task { task_id: context.task_id.clone(), status: .Working, created_at: context.created_at.clone(), last_updated_at: context.created_at.clone(), ttl_ms: .None }
+    tasks.validate_creation(task) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+    retain_task_origin(mut c.routes, task, context.method, .None, .None) catch {
+        jsonrpc.Error { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+}
+
+/// Explicitly ends local lifetime validation for a task the host will no longer
+/// use. Active task operations/listeners and potentially creating RPCs prevent
+/// release; unrelated subscriptions remain untouched. Reuse requires restoration.
+pub fn Client.forget_task_origin(mut c: Client, task_id: str) -> bool fails { jsonrpc.Error } {
+    for watch in c.routes.watches {
+        let creating = watch.method == "tools/call" || watch.method == "resources/read" || watch.method == "prompts/get"
+        let listening = if watch.filter is .Some(filter) && filter.task_ids is .Some(ids) { ids.contains(task_id) } else { false }
+        if creating || watch.task_id == .Some(task_id.clone()) || listening {
+            fail jsonrpc.Error { kind: .InvalidParams, message: "Task context is still referenced by an active request or subscription" }
+        }
+    }
+    let .Some(origin) = task_origin(c.routes.task_origins, task_id) else { return false }
+    let value = to_value(origin) catch { jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message } }
+    let removed = value.encode().len() + if c.routes.task_origins.len() > 1 { 1 } else { 0 }
+    c.routes.task_origins.retain { origin => origin.task_id != task_id }
+    c.routes.task_origin_bytes -= removed
+    true
+}

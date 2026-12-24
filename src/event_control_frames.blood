@@ -1,0 +1,120 @@
+namespace mcp
+
+/// A fully checked control frame. Applying this plan must not perform more parsing
+/// or validation after acknowledgment/cursor mutation has begun.
+priv struct EventControl {
+    priv id: jsonrpc.Id,
+    priv active: bool,
+    priv updates_cursor: bool,
+    priv cursor: Option<str>,
+}
+
+priv fn event_frame_object(value: std.json.Value, label: str) fails { jsonrpc.Error } {
+    if !value.is_object() { fail notification_error("$label must be an object") }
+    if value is .Object { keys, .. } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+        names.sort()
+        for i in 1..names.len() {
+            if names[i - 1] == names[i] { fail notification_error("Duplicate $label field") }
+        }
+    }
+}
+
+/// Shared by control and occurrence frames: validate the entire header before routing.
+priv fn event_stream_id(params: std.json.Value) -> jsonrpc.Id fails { jsonrpc.Error } {
+    event_frame_object(params, "Event frame params")?
+    let .Some(meta) = params.get_view("_meta") else { fail notification_error("Missing event stream metadata") }
+    event_frame_object(meta, "Event stream metadata")?
+    let .Some(value) = meta.get_view("io.modelcontextprotocol/subscriptionId") else { fail notification_error("Missing subscription ID") }
+    let id = jsonrpc.parse_id(value.encode()) catch { jsonrpc.Error { .. } => fail notification_error("Invalid subscription ID") }
+    if id.is_null() { fail notification_error("Subscription ID cannot be null") }
+    id
+}
+
+priv fn event_control_cursor(params: std.json.Value) -> Option<str> fails { jsonrpc.Error } {
+    let .Some(value) = params.get_view("cursor") else { fail notification_error("Missing event control cursor") }
+    if value.is_null() { return .None }
+    let .Some(cursor) = value.as_str() else { fail notification_error("Event control cursor must be a string or null") }
+    .Some(cursor)
+}
+
+// The pinned Events prose defines identical recoverable/terminal error shapes:
+// code: integer, message: string, data?: object. Its generated Error schema is
+// less restrictive about data; retain the normative prose/object restriction here.
+priv fn validate_event_control_error(params: std.json.Value) fails { jsonrpc.Error } {
+    let .Some(error) = params.get_view("error") else { fail notification_error("Missing event control error") }
+    event_frame_object(error, "Event control error")?
+    let .Some(code) = error.get_view("code") else { fail notification_error("Missing event control error code") }
+    if !event_integer(code, false) { fail notification_error("Event control error code must be an integer") }
+    let .Some(message) = error.get_view("message") else { fail notification_error("Missing event control error message") }
+    if !message.is_str() { fail notification_error("Event control error message must be a string") }
+    if error.get_view("data") is .Some(data) {
+        if !data.is_object() { fail notification_error("Event control error data must be an object") }
+    }
+}
+
+// JSON Schema's integer includes equivalent decimal/exponent spellings. Inspect
+// exact digits instead of rounding through f64 (which could accept 1.000...001).
+// A nonzero coefficient is integral iff its exponent cancels every
+// nonzero fractional place. No large powers or clock-duration allocation occurs.
+priv fn event_integer(value: std.json.Value, positive: bool) -> bool {
+    let .Number(number) = value else { return false }
+    let negative = number.text.starts_with("-")
+    if positive && negative { return false }
+    let unsigned = if negative { number.text[1..].clone() } else { number.text.clone() }
+    let parts = unsigned.replace("E", "e").split("e")
+    let mantissa = parts[0].split(".")
+    let digits = mantissa[0].clone()
+    let fractional: i64 = 0
+    if mantissa.len() > 1 {
+        digits.push(mantissa[1])
+        fractional = mantissa[1].len().to_i64()
+    }
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == '0' { end -= 1 }
+    if end == 0 { return !positive }
+    let required = fractional - (digits.len() - end).to_i64()
+    let exponent: i64 = 0
+    if parts.len() > 1 {
+        let spelling = if parts[1].starts_with("+") { parts[1][1..].clone() } else { parts[1].clone() }
+        exponent = std.num.parse_i64(spelling) catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return !spelling.starts_with("-"),
+        }
+    }
+    exponent >= required
+}
+
+priv fn positive_event_integer(value: std.json.Value) -> bool { event_integer(value, true) }
+
+priv fn nonnegative_event_integer(value: std.json.Value) -> bool {
+    if !event_integer(value, false) { return false }
+    let .Number(number) = value else { return false }
+    if !number.text.starts_with("-") { return true }
+    let unsigned = number.text[1..].clone()
+    let parts = unsigned.replace("E", "e").split("e")
+    let coefficient = parts[0].replace(".", "").replace("0", "")
+    coefficient.is_empty()
+}
+
+priv fn decode_event_control(method: str, params: std.json.Value) -> EventControl fails { jsonrpc.Error } {
+    let id = event_stream_id(params)?
+    if method == "notifications/events/error" {
+        validate_event_control_error(params)?
+        return EventControl { id, active: false, updates_cursor: false, cursor: .None }
+    }
+    let cursor = event_control_cursor(params)?
+    if method == "notifications/events/active" {
+        let .Some(truncated) = params.get_view("truncated") else { fail notification_error("Missing event active truncated flag") }
+        if truncated.as_bool().is_none() { fail notification_error("Event active truncated must be a boolean") }
+        let .Some(heartbeat) = params.get_view("heartbeatMs") else { fail notification_error("Missing event heartbeat grant") }
+        let interval = Milliseconds.decode(heartbeat.to_owned()) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+        if !interval.at_least(1) { fail notification_error("Event heartbeat grant must be at least one millisecond") }
+        return EventControl { id, active: true, updates_cursor: true, cursor }
+    }
+    if method == "notifications/events/heartbeat" {
+        return EventControl { id, active: false, updates_cursor: true, cursor }
+    }
+    fail notification_error("Unexpected event control method")
+}

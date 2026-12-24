@@ -1,0 +1,131 @@
+namespace mcp
+
+/// Atomically replaces descriptors for future event requests. Existing requests
+/// keep their own immutable descriptor, independent of later registry refreshes.
+pub fn NotificationRouter.set_event_types(mut router: NotificationRouter, descriptors: Vec<events.EventType>) needs { schema.Native } fails { jsonrpc.Error } {
+    router.event_types = merge_event_types([], descriptors)?
+}
+
+pub fn Client.set_event_types(mut c: Client, descriptors: Vec<events.EventType>) needs { schema.Native } fails { jsonrpc.Error } {
+    c.routes.set_event_types(descriptors)?
+}
+
+priv fn merge_event_types(current: Vec<events.EventType>, updates: Vec<events.EventType>) -> Vec<events.EventType> needs { schema.Native } fails { jsonrpc.Error } {
+    if updates.len() > 1024 { fail jsonrpc.Error { kind: .InvalidParams, message: "Event descriptor limit reached" } }
+    let names: Vec<str> = []
+    for descriptor in updates { names.push(descriptor.name.clone()) }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { fail jsonrpc.Error { kind: .InvalidParams, message: "Duplicate event descriptor name" } }
+    }
+    for descriptor in updates {
+        events.validate_type(descriptor) catch {
+            jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+        }
+    }
+    let next = current.clone()
+    for descriptor in updates {
+        let found = for i in 0..next.len() {
+            if next[i].name == descriptor.name {
+                next[i] = descriptor.clone()
+                break true
+            }
+        } else { false }
+        if !found {
+            if next.len() >= 1024 { fail jsonrpc.Error { kind: .InvalidParams, message: "Event descriptor limit reached" } }
+            next.push(descriptor.clone())
+        }
+    }
+    next
+}
+
+priv fn decode_event_page(value: std.json.Value) -> Vec<events.EventType> fails { jsonrpc.Error } {
+    event_frame_object(value, "Events list result")?
+    if value.get_view("nextCursor") is .Some(cursor) {
+        if !cursor.is_str() { fail notification_error("Events list nextCursor must be a string") }
+    }
+    let .Some(list) = value.get_view("events") else { fail notification_error("Missing events list") }
+    let .List(items) = list else { fail notification_error("Events list must be an array") }
+    if items.len() > 1024 { fail notification_error("Event descriptor limit reached") }
+    let descriptors: Vec<events.EventType> = []
+    for i in 0..items.len() {
+        event_frame_object(items[i], "Event descriptor")?
+        // EventType has a constructor default, but delivery is required on the wire.
+        if items[i].get_view("delivery").is_none() { fail notification_error("Event descriptor must contain delivery") }
+        if items[i].get_view("title") is .Some(title) {
+            if !title.is_str() { fail notification_error("Event descriptor title must be a string") }
+        }
+        if items[i].get_view("_meta") is .Some(meta) { event_frame_object(meta, "Event descriptor metadata")? }
+        let descriptor = std.json.decode<events.EventType>(items[i].encode()) catch {
+            std.json.Bad { .. } => fail notification_error("Malformed event descriptor"),
+        }
+        descriptors.push(descriptor)
+    }
+    descriptors
+}
+
+priv fn bind_event_request(router: NotificationRouter, method: str, params: std.json.Value) -> Option<events.EventType> needs { schema.Native } fails { jsonrpc.Error } {
+    if method != "events/stream" && method != "events/poll" { return .None }
+    event_frame_object(params, "Event request params") catch {
+        jsonrpc.Error { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+    validate_event_duration_params(params) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+    let name = string_argument(params, "name") catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+    let descriptor = for event in router.event_types {
+        if event.name == name { break event.clone() }
+    } else { fail jsonrpc.Error { kind: .InvalidParams, message: "Event descriptor is not registered: $name" } }
+    let delivery = if method == "events/stream" { "push" } else { "poll" }
+    if !descriptor.delivery.contains(delivery) { fail jsonrpc.Error { kind: .InvalidParams, message: "Event does not support $delivery delivery" } }
+    let arguments = if params.get_view("arguments") is .Some(value) {
+        if !value.is_object() { fail jsonrpc.Error { kind: .InvalidParams, message: "Event arguments must be an object" } }
+        value.to_owned()
+    } else { empty_object() }
+    let valid = schema.validate(descriptor.input_schema, arguments) catch {
+        schema.Error { message } => fail jsonrpc.Error { kind: .InvalidParams, message },
+    }
+    if !valid { fail jsonrpc.Error { kind: .InvalidParams, message: "Event arguments violate inputSchema" } }
+    .Some(descriptor)
+}
+
+priv fn bound_event_descriptor(router: NotificationRouter, id: jsonrpc.Id) -> Option<events.EventType> {
+    for watch in router.watches { if watch.id == id { return watch.event_descriptor.clone() } }
+    .None
+}
+
+priv fn validate_bound_event(descriptor: events.EventType, event: events.Occurrence) needs { schema.Native } fails { jsonrpc.Error } {
+    if descriptor.name != event.name { fail notification_error("Occurrence belongs to another event type") }
+    // The empty object imposes no constraints; shape validation already requires
+    // object data. Avoid redundant native compilations for this common descriptor.
+    if descriptor.payload_schema.len() == 0 { return }
+    let valid = schema.validate(descriptor.payload_schema, event.data) catch {
+        schema.Error { message } => fail notification_error(message),
+    }
+    if !valid { fail notification_error("Event payload violates bound payloadSchema") }
+}
+
+priv fn validate_event_poll_shape(value: std.json.Value) fails { jsonrpc.Error } {
+    event_frame_object(value, "Events poll result")?
+    let _ = event_control_cursor(value)?
+    for name in ["truncated", "hasMore"] {
+        let .Some(field) = value.get_view(name) else { fail notification_error("Missing events poll $name") }
+        if field.as_bool().is_none() { fail notification_error("Events poll $name must be a boolean") }
+    }
+    let .Some(interval) = value.get_view("nextPollMs") else { fail notification_error("Missing events poll nextPollMs") }
+    Milliseconds.decode(interval.to_owned()) catch { jsonrpc.RpcError { message, .. } => fail notification_error(message) }
+    let .Some(list) = value.get_view("events") else { fail notification_error("Missing polled events") }
+    let .List(items) = list else { fail notification_error("Polled events must be an array") }
+    for i in 0..items.len() {
+        let _ = decode_event_data(items[i])?
+    }
+}
+
+priv fn validate_event_poll(value: std.json.Value, descriptor: events.EventType) needs { schema.Native } fails { jsonrpc.Error } {
+    validate_event_poll_shape(value)?
+    if value.get_view("events") is .Some(list) && list is .List(items) {
+        for i in 0..items.len() { validate_bound_event(descriptor, decode_event_data(items[i])?)? }
+    }
+}

@@ -1,0 +1,69 @@
+namespace mcp.tasks
+
+priv fn terminal_task(result: Option<std.json.Value>) -> Task {
+    Task { task_id: "completed", status: .Completed,
+        created_at: "2026-12-24T00:00:00Z", last_updated_at: "2026-12-24T00:00:00Z",
+        ttl_ms: .None, result: result.clone() }
+}
+
+test "completed task validation rejects missing null scalar and array results" {
+    provide { mcp.schema.Native } {
+    let missing = try validate(terminal_task(.None))
+    assert missing is .Err(error) && error.code == -32602
+    for raw in ["null", r#""not-an-object""#, "[]", "[{}]", "true", "42", "0.5"] {
+        let task = terminal_task(.Some(std.json.Value.parse(raw)?))
+        let result = try validate(task)
+        assert result is .Err(error) && error.code == -32602 && error.message.contains("result")
+    }
+    }
+}
+
+test "completed task validation accepts empty objects and arbitrary nested JSON inside objects" {
+    provide { mcp.schema.Native } {
+    validate(terminal_task(.Some(mcp.empty_object())))?
+    let object = std.json.Value.parse(r#"{"resultType":"complete","content":[],"structuredContent":null,"nested":{"number":0.5,"array":[true,null,"value"]}}"#)?
+    validate(terminal_task(.Some(object.clone())))?
+    assert std.json.decode<Task>(std.json.encode(terminal_task(.Some(object.clone()))))?.result == .Some(object)
+    }
+}
+
+test "task store load rejects malformed completed result snapshots without modifying files or live state" {
+    provide { std.sys.MemFs, mcp.schema.Native } {
+        let store = Store.new()
+        let first = store.create("alice", 0, "2026-12-24T00:00:00Z", .None)?
+        store.complete("alice", first.task_id, 0, "2026-12-24T00:00:00Z", std.json.Value.parse(r#"{"marker":"keep"}"#)?)?
+        let second = store.create("alice", 0, "2026-12-24T00:00:00Z", .None)?
+        store.complete("alice", second.task_id, 0, "2026-12-24T00:00:00Z", std.json.Value.parse(r#"{"marker":"replace-only"}"#)?)?
+        store.save("/good-tasks.json")?
+        let canonical = std.json.encode(store)
+        let marker = r#""result":{"marker":"replace-only"}"#
+        assert canonical.contains(marker)
+        for raw in [r#""wrong""#, "[]", "[{}]", "null", "false", "42", "0.5", "__missing__"] {
+            let corrupted = if raw == "__missing__" {
+                let remove = ","
+                remove.push(marker)
+                assert canonical.contains(remove)
+                canonical.replace(remove, "")
+            } else {
+                let replacement = r#""result":"#
+                replacement.push(raw)
+                canonical.replace(marker, replacement)
+            }
+            std.sys.write_text("/bad-tasks.json", corrupted)?
+            let rejected = try {
+                Store.load("/bad-tasks.json")?
+                false
+            } catch {
+                jsonrpc.RpcError { code, message, .. } => code == -32602 && message.contains("result"),
+                _ => ?,
+            }
+            assert rejected
+            assert std.sys.Fs.read_text("/bad-tasks.json")? == corrupted
+            assert std.json.encode(store) == canonical
+        }
+        let restored = Store.load("/good-tasks.json")?
+        assert restored.get("alice", first.task_id, 0)?.status == .Completed
+        assert restored.get("alice", second.task_id, 0)?.status == .Completed
+        assert restored.get("alice", second.task_id, 0)?.result is .Some(value) && value.is_object()
+    }
+}

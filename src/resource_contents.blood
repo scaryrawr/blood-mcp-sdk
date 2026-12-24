@@ -1,0 +1,157 @@
+namespace mcp
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TextResourceContents {
+    pub uri: str,
+    pub text: str,
+    @std.Json(omit_empty)
+    pub mime_type: str = "",
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct BlobResourceContents {
+    pub uri: str,
+    /// Strict standard RFC 4648 base64, not decoded bytes.
+    pub blob: str,
+    @std.Json(omit_empty)
+    pub mime_type: str = "",
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: Option<std.json.Value> = .None,
+}
+
+/// Typed resource data with an untagged MCP wire object: no synthetic type/tag
+/// property is introduced. Exactly one text/blob representation is retained.
+@derive(Eq)
+pub enum ResourceContents {
+    Text { contents: TextResourceContents },
+    Blob { contents: BlobResourceContents },
+}
+
+pub fn ResourceContents.from_text(uri: str, text: str, mime_type: str) -> ResourceContents {
+    .Text(TextResourceContents { uri: uri.clone(), text: text.clone(), mime_type: mime_type.clone() })
+}
+
+pub fn ResourceContents.from_bytes(uri: str, bytes: [u8], mime_type: str) -> ResourceContents {
+    .Blob(BlobResourceContents { uri: uri.clone(), blob: std.enc.base64_str(bytes, .Standard), mime_type: mime_type.clone() })
+}
+
+pub fn ResourceContents.as_text(content: ResourceContents) -> Option<str> {
+    if content is .Text(value) { .Some(value.text.clone()) } else { .None }
+}
+
+/// Returns encoded base64; use bytes() for decoded binary data.
+pub fn ResourceContents.as_blob(content: ResourceContents) -> Option<str> {
+    if content is .Blob(value) { .Some(value.blob.clone()) } else { .None }
+}
+
+pub fn ResourceContents.uri(content: ResourceContents) -> str {
+    match content { .Text(value) => value.uri.clone(), .Blob(value) => value.uri.clone() }
+}
+
+pub fn ResourceContents.bytes(content: ResourceContents) -> Vec<u8> fails { std.Malformed } {
+    match content {
+        .Text(value) => std.bytes.of_str(value.text),
+        .Blob(value) => std.enc.base64_decode_vec(value.blob, .Standard)?,
+    }
+}
+
+priv fn resource_object(value: std.json.Value, label: str) fails { jsonrpc.RpcError } {
+    if !value.is_object() { fail jsonrpc.RpcError.invalid_params("$label must be an object") }
+    if value is .Object { keys, .. } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+        names.sort()
+        for i in 1..names.len() {
+            if names[i - 1] == names[i] { fail jsonrpc.RpcError.invalid_params("Duplicate $label field") }
+        }
+    }
+}
+
+pub fn ResourceContents.validate(content: ResourceContents) fails { jsonrpc.RpcError } {
+    let uri = content.uri()
+    if uri.is_empty() { fail jsonrpc.RpcError.invalid_params("Resource contents URI must not be empty") }
+    let meta = match content { .Text(value) => value.meta.clone(), .Blob(value) => value.meta.clone() }
+    if meta is .Some(value) { resource_object(value, "Resource metadata")? }
+    if content is .Blob(value) {
+        let _ = std.enc.base64_decode_vec(value.blob, .Standard) catch {
+            std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("Resource blob must be strict standard base64"),
+        }
+    }
+}
+
+pub fn ReadResourceResult.validate(result: ReadResourceResult) fails { jsonrpc.RpcError } {
+    for content in result.contents { content.validate()? }
+}
+
+priv fn decode_resource_content(value: std.json.Value) -> ResourceContents fails { jsonrpc.RpcError } {
+    resource_object(value, "Resource contents")?
+    let text = value.get_view("text")
+    let blob = value.get_view("blob")
+    if text.is_some() == blob.is_some() { fail jsonrpc.RpcError.invalid_params("Resource contents must contain exactly one of text or blob") }
+    if value.get_view("_meta") is .Some(meta) { resource_object(meta, "Resource metadata")? }
+    let content: ResourceContents = if text is .Some(field) {
+        if !field.is_str() { fail jsonrpc.RpcError.invalid_params("Resource text must be a string") }
+        let decoded = std.json.decode<TextResourceContents>(value.encode()) catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Malformed text resource fields"),
+        }
+        .Text(decoded)
+    } else {
+        let .Some(field) = blob else { fail jsonrpc.RpcError.invalid_params("Missing resource blob") }
+        if !field.is_str() { fail jsonrpc.RpcError.invalid_params("Resource blob must be a string") }
+        let decoded = std.json.decode<BlobResourceContents>(value.encode()) catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Malformed blob resource fields"),
+        }
+        .Blob(decoded)
+    }
+    content.validate()?
+    content
+}
+
+/// Resource-body validation is method-level, not dependent on the caller's choice
+/// of typed versus raw response decoder. Common result-envelope policy is separate.
+priv fn validate_read_resource(value: std.json.Value) fails { jsonrpc.RpcError } {
+    resource_object(value, "Read resource result")?
+    let .Some(ttl) = value.get_view("ttlMs") else { fail jsonrpc.RpcError.invalid_params("Missing resource result ttlMs") }
+    let _ = Milliseconds.decode(ttl.to_owned())?
+    let .Some(scope) = value.get_view("cacheScope") else { fail jsonrpc.RpcError.invalid_params("Missing resource result cacheScope") }
+    if scope.as_str() != .Some("private") && scope.as_str() != .Some("public") { fail jsonrpc.RpcError.invalid_params("Invalid resource result cacheScope") }
+    let .Some(contents) = value.get_view("contents") else { fail jsonrpc.RpcError.invalid_params("Missing resource contents") }
+    let .List(items) = contents else { fail jsonrpc.RpcError.invalid_params("Resource contents must be an array") }
+    for i in 0..items.len() {
+        let _ = decode_resource_content(items[i])?
+        core_payload_metadata(items[i])?
+    }
+}
+
+priv fn read_resource_content(bytes: [u8], mut at: u64, depth: u64) -> ResourceContents from {} fails { std.json.Bad } {
+    let start = at
+    // raw_value_at checks the complete value against the enclosing depth budget,
+    // including unknown fields, before the owned untagged representation is built.
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let value = std.json.Value.parse(raw)?
+    decode_resource_content(value) catch {
+        jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other },
+    }
+}
+
+impl std.Json for ResourceContents {
+    fn to_json(content: Self, mut out: [u8], mut at: u64) {
+        match content {
+            .Text(value) => std.Json.to_json(value, mut out, mut at),
+            .Blob(value) => std.Json.to_json(value, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        read_resource_content(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        read_resource_content(bytes, mut at, depth)?
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ResourceContents", found: .Missing }
+    }
+}

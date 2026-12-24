@@ -1,0 +1,61 @@
+namespace mcp
+
+priv struct Cached {
+    priv origin: str,
+    priv principal: str,
+    priv method: str,
+    priv params: str,
+    priv value: std.json.Value,
+    priv inserted_ms: u64,
+    priv policy: CacheInfo,
+    priv bytes: u64,
+}
+
+/// Bounded, origin/auth-context-isolated cache. It never trusts clientInfo as an identity.
+pub struct Cache {
+    priv entries: Vec<Cached> = [],
+    priv bytes: u64 = 0,
+}
+
+pub fn Cache.new() -> Cache { Cache {} }
+
+pub fn Cache.get(cache: Cache, origin: str, auth_context: str, method: str, params: std.json.Value, now_ms: u64) -> Option<std.json.Value> {
+    let key = params.encode()
+    for entry in cache.entries {
+        if entry.origin != origin || entry.method != method || entry.params != key { continue }
+        if entry.policy.cache_scope == .Private && entry.principal != auth_context { continue }
+        if now_ms < entry.inserted_ms || entry.policy.ttl_ms.elapsed(now_ms - entry.inserted_ms) { continue }
+        return .Some(entry.value.clone())
+    }
+    .None
+}
+
+pub fn Cache.put(mut cache: Cache, origin: str, auth_context: str, method: str, params: std.json.Value,
+    value: std.json.Value, policy: CacheInfo, now_ms: u64,
+) fails { jsonrpc.RpcError } {
+    if origin.is_empty() { fail jsonrpc.RpcError.invalid_params("Cache requires a host-assigned origin") }
+    if policy.ttl_ms.is_zero() {
+        cache.invalidate(origin, method)
+        return
+    }
+    let encoded = value.encode()
+    let key = params.encode()
+    let bytes = encoded.len() + key.len() + origin.len() + auth_context.len() + method.len()
+    if bytes > 8_388_608 { fail jsonrpc.RpcError.invalid_params("Cache item exceeds byte limit") }
+    cache.invalidate(origin, method)
+    while cache.entries.len() >= 128 || cache.bytes + bytes > 8_388_608 {
+        let entry = cache.entries.swap_remove(0) catch { NotFound => fail jsonrpc.RpcError.internal_error("Invalid cache accounting") }
+        cache.bytes -= entry.bytes
+    }
+    cache.entries.push(Cached { origin: origin.clone(), principal: auth_context.clone(), method: method.clone(),
+        params: key, value: value.clone(), inserted_ms: now_ms, policy: policy.clone(), bytes })
+    cache.bytes += bytes
+}
+
+/// Call when a list-changed/resource-updated notification invalidates a cached method.
+pub fn Cache.invalidate(mut cache: Cache, origin: str, method: str) {
+    cache.entries.retain { entry => entry.origin != origin || entry.method != method }
+    let bytes: u64 = 0
+    for entry in cache.entries { bytes += entry.bytes }
+    cache.bytes = bytes
+}

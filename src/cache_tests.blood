@@ -1,0 +1,18 @@
+namespace mcp
+
+test "cache respects origin private authorization context TTL and invalidation" {
+    let cache = Cache.new()
+    cache.put("server-a", "alice-role-1", "tools/list", empty_object(), std.json.Value.Str("private"),
+        CacheInfo { ttl_ms: Milliseconds.from_u64(100) }, 10)?
+    assert cache.get("server-a", "alice-role-1", "tools/list", empty_object(), 50).is_some()
+    assert cache.get("server-a", "bob", "tools/list", empty_object(), 50).is_none()
+    assert cache.get("server-b", "alice-role-1", "tools/list", empty_object(), 50).is_none()
+    assert cache.get("server-a", "alice-role-1", "tools/list", empty_object(), 110).is_none()
+    cache.invalidate("server-a", "tools/list")
+    assert cache.get("server-a", "alice-role-1", "tools/list", empty_object(), 50).is_none()
+    cache.put("server-a", "alice", "tools/list", empty_object(), std.json.Value.Str("public"),
+        CacheInfo { ttl_ms: Milliseconds.from_u64(100), cache_scope: .Public }, 10)?
+    assert cache.get("server-a", "bob", "tools/list", empty_object(), 50).is_some()
+    cache.put("server-a", "alice", "tools/list", empty_object(), std.json.Value.Str("stale"), CacheInfo {}, 60)?
+    assert cache.get("server-a", "bob", "tools/list", empty_object(), 60).is_none()
+}

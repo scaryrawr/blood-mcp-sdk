@@ -1,0 +1,36 @@
+namespace mcp
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolResultFields {
+    @std.Json(flatten)
+    priv result: ResultInfo,
+    priv content: Vec<Content>,
+    priv is_error: bool = false,
+    @std.Json(omit_empty)
+    priv structured_content: Option<std.json.Value> = .None,
+}
+
+priv fn read_tool_result(bytes: [u8], mut at: u64, depth: u64) -> CallToolResult from {} fails { std.json.Bad } {
+    let start = at
+    // Validate the full raw value at the enclosing JSON depth before decoding a
+    // record in isolation. The shared method validator handles payload semantics.
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let value = std.json.Value.parse(raw)?
+    result_object(value, "Tool result") catch {
+        jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other },
+    }
+    let fields = std.json.decode<ToolResultFields>(raw)?
+    let structured: Option<std.json.Value> = if value.get_view("structuredContent") is .Some(present) { .Some(present.to_owned()) } else { .None }
+    CallToolResult { result: fields.result.clone(), content: fields.content.clone(), is_error: fields.is_error, structured_content: structured }
+}
+
+impl std.Json for CallToolResult {
+    fn to_json(result: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(ToolResultFields { result: result.result.clone(), content: result.content.clone(), is_error: result.is_error,
+            structured_content: result.structured_content.clone() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_tool_result(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_tool_result(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "CallToolResult", found: .Missing } }
+}

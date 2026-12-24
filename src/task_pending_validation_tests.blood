@@ -1,0 +1,161 @@
+namespace mcp
+
+priv fn valid_pending_requests() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{
+        "form":{"method":"elicitation/create","params":{"message":"Confirm?","requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean"}},"required":["confirm"]}}},
+        "url":{"method":"elicitation/create","params":{"mode":"url","message":"Continue","url":"https://example.test/approval"}},
+        "sample":{"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"Hello"}}],"maxTokens":16,"temperature":0.5,"metadata":{"fraction":0.5,"optional":null,"nested":[null,{"value":true}]}}},
+        "roots":{"method":"roots/list"}
+    }"#)?
+}
+
+priv fn malformed_pending_requests() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let values: Vec<std.json.Value> = []
+    for raw in [
+        "null", r#""not-a-map""#, "[]", "[{}]", "true", "42", "{}",
+        r#"{"one":null}"#, r#"{"one":[]}"#, r#"{"one":"not-a-request"}"#,
+        r#"{"one":{}}"#, r#"{"one":{"method":1}}"#, r#"{"one":{"method":"unknown/method"}}"#,
+        r#"{"one":{"method":"roots/list"},"one":{"method":"roots/list"}}"#,
+        r#"{"one":{"method":"elicitation/create"}}"#,
+        r#"{"one":{"method":"elicitation/create","params":[]}}"#,
+        r#"{"one":{"method":"elicitation/create","params":{"requestedSchema":{"type":"object","properties":{}}}}}"#,
+        r#"{"one":{"method":"elicitation/create","params":{"message":"Missing schema"}}}"#,
+        r#"{"one":{"method":"elicitation/create","params":{"message":"Wrong properties","requestedSchema":{"type":"object","properties":[]}}}}"#,
+        r#"{"one":{"method":"elicitation/create","params":{"message":"Bad schema","requestedSchema":{"type":"object","properties":{},"minProperties":-1}}}}"#,
+        r#"{"one":{"method":"elicitation/create","params":{"mode":"invalid","message":"Wrong mode","requestedSchema":{"type":"object","properties":{}}}}}"#,
+        r#"{"one":{"method":"elicitation/create","params":{"mode":"url","message":"Missing URL"}}}"#,
+        r#"{"one":{"method":"elicitation/create","params":{"mode":"url","message":"Wrong URL type","url":42}}}"#,
+        r#"{"one":{"method":"sampling/createMessage"}}"#,
+        r#"{"one":{"method":"sampling/createMessage","params":{}}}"#,
+        r#"{"one":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":"16"}}}"#,
+        r#"{"one":{"method":"sampling/createMessage","params":{"messages":"not-an-array","maxTokens":16}}}"#,
+        r#"{"one":{"method":"sampling/createMessage","params":{"messages":[{}],"maxTokens":16}}}"#,
+        r#"{"one":{"method":"sampling/createMessage","params":{"messages":[{"role":"system","content":{"type":"text","text":"Wrong role"}}],"maxTokens":16}}}"#,
+        r#"{"one":{"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":42}}],"maxTokens":16}}}"#,
+        r#"{"one":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16,"stopSequences":[42]}}}"#,
+        r#"{"one":{"method":"roots/list","params":[]}}"#,
+        r#"{"one":{"method":"roots/list","params":{"_meta":false}}}"#
+    ] { values.push(std.json.Value.parse(raw)?) }
+    let oversized = std.json.object()
+    for i in 0..33 {
+        let request = std.json.object()
+        request.push("method", .Str("roots/list"))
+        oversized.push("request-$i", request.finish())
+    }
+    values.push(oversized.finish())
+    values
+}
+
+priv fn pending_validation_task(requests: std.json.Value) -> tasks.Task {
+    tasks.Task { task_id: "pending-validation", status: .InputRequired,
+        created_at: "2026-12-24T00:00:00Z", last_updated_at: "2026-12-24T00:00:00Z",
+        ttl_ms: .None, input_requests: .Some(requests.clone()) }
+}
+
+test "input required tasks reject malformed pending maps and method specific request shapes" {
+    provide { schema.Native } {
+        for requests in malformed_pending_requests()? {
+            let result = try tasks.validate(pending_validation_task(requests))
+            assert result is .Err(error) && error.code == -32602
+        }
+        let missing = pending_validation_task(empty_object())
+        missing.input_requests = .None
+        assert (try tasks.validate(missing)).is_err()
+    }
+}
+
+test "pending task snapshots reject malformed request maps without modifying files or live state" {
+    provide { schema.Native, std.sys.MemFs } {
+        let store = tasks.Store.new()
+        let task = store.create("alice", 0, "2026-12-24T00:00:00Z", .None)?
+        let requests = valid_pending_requests()?
+        store.request_input("alice", task.task_id, 0, "2026-12-24T00:00:00Z", requests)?
+        store.save("/good-pending.json")?
+        let canonical = std.json.encode(store)
+        let marker = r#""inputRequests":"#
+        marker.push(requests.encode())
+        assert canonical.contains(marker)
+        for malformed in malformed_pending_requests()? {
+            let replacement = r#""inputRequests":"#
+            replacement.push(malformed.encode())
+            let corrupted = canonical.replace(marker, replacement)
+            std.sys.write_text("/bad-pending.json", corrupted)?
+            let rejected = try {
+                tasks.Store.load("/bad-pending.json")?
+                false
+            } catch {
+                jsonrpc.RpcError { code, .. } => code == -32602,
+                _ => ?,
+            }
+            assert rejected
+            assert std.sys.Fs.read_text("/bad-pending.json")? == corrupted
+            assert std.json.encode(store) == canonical
+        }
+        let restored = tasks.Store.load("/good-pending.json")?
+        assert restored.get("alice", task.task_id, 0)?.input_requests == .Some(requests)
+    }
+}
+
+test "incoming malformed pending task notifications cannot close or poison subscriptions" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        let c = test_client()
+        let (discovery, request) = c.discover()?
+        c.receive<DiscoverResult>(server.handle_str(request) ?? "", discovery)?
+        c.enable_extension(tasks.ID)?
+        let both = std.json.object()
+        both.push("form", empty_object())
+        both.push("url", empty_object())
+        c.set_capability("elicitation", both.finish())?
+        c.set_capability("sampling", empty_object())?
+        c.set_capability("roots", empty_object())?
+        let good = pending_validation_task(valid_pending_requests()?)
+        let (id, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some([good.task_id.clone()]) } })?
+        c.receive_notification(server.handle_str(request) ?? "")?
+        for requests in malformed_pending_requests()? {
+            let malformed = pending_validation_task(requests)
+            let notification = termination_note("notifications/tasks", id, to_value(malformed)?)?
+            let result = try c.receive_notification(notification)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 1
+            assert server.subscription_count() == 1
+        }
+        let delivered = server.publish(Change.Task(good))?
+        assert delivered.len() == 1
+        assert c.receive_notification(delivered[0])?.is_some()
+        for raw in server.close_subscriptions() { c.receive<Empty>(raw, id)? }
+        assert c.pending_count() == 0
+    }
+}
+
+test "malformed pending task publication preserves matching and unrelated subscriptions" {
+    provide { schema.Native } {
+        let server = task_delivery_server()?
+        task_delivery_listen(mut server, jsonrpc.Id.int(1), NotificationFilter { task_ids: .Some(["pending-validation"]) }, .None)?
+        task_delivery_listen(mut server, jsonrpc.Id.int(2), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
+        for requests in malformed_pending_requests()? {
+            let result = try server.publish(Change.Task(pending_validation_task(requests)))
+            assert result is .Err(error) && error.code == -32602
+            assert server.subscription_count() == 2
+        }
+        let good = pending_validation_task(empty_object())
+        good.status = .Working
+        good.input_requests = .None
+        assert server.publish(Change.Task(good))?.len() == 1
+        assert server.publish(.Tools)?.len() == 1
+        assert server.subscription_count() == 2
+    }
+}
+
+test "pending task validation accepts all supported request variants and the bounded request limit" {
+    provide { schema.Native } {
+        tasks.validate(pending_validation_task(valid_pending_requests()?))?
+        let maximum = std.json.object()
+        for i in 0..32 {
+            let request = std.json.object()
+            request.push("method", .Str("roots/list"))
+            maximum.push("request-$i", request.finish())
+        }
+        tasks.validate(pending_validation_task(maximum.finish()))?
+    }
+}

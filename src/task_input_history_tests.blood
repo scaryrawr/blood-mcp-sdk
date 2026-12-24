@@ -1,0 +1,370 @@
+namespace mcp.tasks
+
+priv const HISTORY_TIME: str = "2026-12-24T00:00:00Z"
+priv const HISTORY_LATER: str = "2026-12-24T00:00:01Z"
+
+priv fn history_requests(method: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(if method == "roots/list" { r#"{"one":{"method":"roots/list"}}"# }
+        else { r#"{"one":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}}}"# })?
+}
+
+priv fn history_store() -> (Store, Task) needs { mcp.schema.Native } fails { jsonrpc.RpcError, std.json.Bad } {
+    let store = Store.new()
+    let task = store.create("alice", 0, HISTORY_TIME, .None)?
+    store.request_input("alice", task.task_id, 0, HISTORY_TIME, history_requests("roots/list")?)?
+    (store, task)
+}
+
+priv fn answer_history_key(mut store: Store, task: Task) needs { mcp.schema.Native } fails { jsonrpc.RpcError, std.json.Bad } {
+    store.update("alice", task.task_id, 1, HISTORY_LATER, std.json.Value.parse(r#"{"one":{"roots":[]}}"#)?)?
+}
+
+test "task answered input keys cannot be reused even for the identical request" {
+    provide { mcp.schema.Native } {
+        let (store, task) = history_store()?
+        answer_history_key(mut store, task)?
+        let before = std.json.encode(store)
+        for method in ["roots/list", "sampling/createMessage"] {
+            let result = try store.request_input("alice", task.task_id, 2, HISTORY_TIME, history_requests(method)?)
+            assert result is .Err(error) && error.code == -32602
+            assert std.json.encode(store) == before
+            assert store.get("alice", task.task_id, 2)?.status == .Working
+            assert store.inputs("alice", task.task_id, 2)?.get_view("one").is_some()
+        }
+    }
+}
+
+test "task pending input keys cannot be rebound to a different method or request body" {
+    provide { mcp.schema.Native } {
+        let (store, task) = history_store()?
+        let before = std.json.encode(store)
+        for requests in [history_requests("sampling/createMessage")?,
+            std.json.Value.parse(r#"{"one":{"method":"roots/list","params":{"_meta":{"example.test/purpose":"different"}}}}"#)?] {
+            let result = try store.request_input("alice", task.task_id, 2, HISTORY_LATER, requests)
+            assert result is .Err(error) && error.code == -32602
+            assert std.json.encode(store) == before
+        }
+        answer_history_key(mut store, task)?
+        assert store.get("alice", task.task_id, 2)?.status == .Working
+    }
+}
+
+test "task history collision rejects the entire new request batch without reserving fresh keys" {
+    provide { mcp.schema.Native } {
+        let (store, task) = history_store()?
+        let before = std.json.encode(store)
+        let batch = std.json.Value.parse(r#"{
+            "new-first":{"method":"roots/list"},
+            "one":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}}
+        }"#)?
+        assert (try store.request_input("alice", task.task_id, 2, HISTORY_LATER, batch)).is_err()
+        assert std.json.encode(store) == before
+        // A failed batch must not bind its earlier fresh ID, either.
+        let fresh = std.json.Value.parse(r#"{"new-first":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":32}}}"#)?
+        store.request_input("alice", task.task_id, 2, HISTORY_LATER, fresh)?
+        assert store.get("alice", task.task_id, 2)?.input_requests == .Some(fresh)
+        // A withdrawn key is retained in history, not made available for rebinding.
+        let before_withdrawn = std.json.encode(store)
+        assert (try store.request_input("alice", task.task_id, 3, HISTORY_TIME, history_requests("roots/list")?)).is_err()
+        assert std.json.encode(store) == before_withdrawn
+    }
+}
+
+test "task input history survives reload and rejects collisions without persisting transaction edits" {
+    provide { mcp.schema.Native, std.sys.MemFs } {
+        for answered in [false, true] {
+            let (store, task) = history_store()?
+            if answered { answer_history_key(mut store, task)? }
+            store.save("/tasks.json")?
+            let restored = Store.load("/tasks.json")?
+            let before = std.json.encode(restored)
+            let saved = std.sys.Fs.read_text("/tasks.json")?
+            let batch = std.json.Value.parse(r#"{
+                "new-first":{"method":"roots/list"},
+                "one":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}}
+            }"#)?
+            let rejected = try {
+                restored.transact("/tasks.json") { next =>
+                    next.request_input("alice", task.task_id, 2, HISTORY_TIME, batch)?
+                }?
+                false
+            } catch {
+                jsonrpc.RpcError { code, .. } => code == -32602,
+                _ => ?,
+            }
+            assert rejected
+            assert std.json.encode(restored) == before
+            assert std.sys.Fs.read_text("/tasks.json")? == saved
+            assert std.json.encode(Store.load("/tasks.json")?) == before
+            let fresh = std.json.Value.parse(r#"{"next":{"method":"roots/list"}}"#)?
+            restored.transact("/tasks.json") { next =>
+                next.request_input("alice", task.task_id, 2, HISTORY_LATER, fresh)?
+            }?
+            assert Store.load("/tasks.json")?.get("alice", task.task_id, 2)?.input_requests == .Some(fresh)
+        }
+    }
+}
+
+test "unchanged pending requests can be repeated after reload with reordered members and numeric spelling" {
+    provide { mcp.schema.Native, std.sys.MemFs } {
+        let store = Store.new()
+        let task = store.create("alice", 0, HISTORY_TIME, .None)?
+        let original = std.json.Value.parse(r#"{"one":{"method":"roots/list","params":{"_meta":{"example.test/n":1,"example.test/label":"same"}}}}"#)?
+        store.request_input("alice", task.task_id, 0, HISTORY_TIME, original)?
+        store.save("/tasks.json")?
+        let restored = Store.load("/tasks.json")?
+        let reordered = std.json.Value.parse(r#"{"one":{"params":{"_meta":{"example.test/label":"same","example.test/n":1.0}},"method":"roots/list"}}"#)?
+        restored.request_input("alice", task.task_id, 1, HISTORY_LATER, reordered)?
+        answer_history_key(mut restored, task)?
+        restored.save("/tasks.json")?
+        let answered = Store.load("/tasks.json")?
+        let before = std.json.encode(answered)
+        assert (try answered.request_input("alice", task.task_id, 2, HISTORY_TIME, original)).is_err()
+        assert std.json.encode(answered) == before
+    }
+}
+
+test "task input history is isolated per task and owner" {
+    provide { mcp.schema.Native } {
+        let (store, task) = history_store()?
+        answer_history_key(mut store, task)?
+        let second = store.create("alice", 0, HISTORY_TIME, .None)?
+        let other_owner = store.create("bob", 0, HISTORY_TIME, .None)?
+        store.request_input("alice", second.task_id, 1, HISTORY_LATER, history_requests("sampling/createMessage")?)?
+        store.request_input("bob", other_owner.task_id, 1, HISTORY_LATER, history_requests("roots/list")?)?
+        assert store.get("alice", task.task_id, 1)?.status == .Working
+        assert store.get("alice", second.task_id, 1)?.status == .InputRequired
+        assert store.get("bob", other_owner.task_id, 1)?.status == .InputRequired
+        let before = std.json.encode(store)
+        assert (try store.request_input("bob", task.task_id, 1, HISTORY_LATER, history_requests("roots/list")?)).is_err()
+        assert std.json.encode(store) == before
+    }
+}
+
+test "failed durable task publication does not reserve input keys or alter the saved store" {
+    provide { mcp.schema.Native, std.sys.MemFs } {
+        let (store, task) = history_store()?
+        store.save("/tasks.json")?
+        let before = std.json.encode(store)
+        let saved = std.sys.Fs.read_text("/tasks.json")?
+        std.sys.Fs.make_dir_all("/blocked")?
+        let fresh = std.json.Value.parse(r#"{"next":{"method":"roots/list"}}"#)?
+        let rejected = try {
+            store.transact("/blocked") { next =>
+                next.request_input("alice", task.task_id, 2, HISTORY_LATER, fresh)?
+            }?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert std.json.encode(store) == before
+        assert std.sys.Fs.read_text("/tasks.json")? == saved
+        let different = std.json.Value.parse(r#"{"next":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}}}"#)?
+        store.transact("/tasks.json") { next =>
+            next.request_input("alice", task.task_id, 2, HISTORY_LATER, different)?
+        }?
+        assert Store.load("/tasks.json")?.get("alice", task.task_id, 2)?.input_requests == .Some(different)
+    }
+}
+
+test "task reload rejects malformed missing duplicate and inconsistent key history without rewriting the snapshot" {
+    provide { mcp.schema.Native, std.sys.MemFs } {
+        for answered in [false, true] {
+            let (store, task) = history_store()?
+            if answered { answer_history_key(mut store, task)? }
+            let canonical = std.json.encode(store)
+            let marker = r#""input_history":{"one":{"method":"roots/list"}}"#
+            assert canonical.contains(marker)
+            for raw in ["null", "[]", r#""invalid""#, "{}",
+                r#"{"unknown":{"method":"roots/list"}}"#,
+                r#"{"one":{"method":"unknown/method"}}"#,
+                r#"{"one":{"method":"roots/list"},"one":{"method":"roots/list"}}"#,
+                r#"{"one":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}}}"#,
+                "__missing__"] {
+                let corrupted = if raw == "__missing__" {
+                    let remove = ","
+                    remove.push(marker)
+                    assert canonical.contains(remove)
+                    canonical.replace(remove, "")
+                } else {
+                    let replacement = r#""input_history":"#
+                    replacement.push(raw)
+                    canonical.replace(marker, replacement)
+                }
+                std.sys.write_text("/bad-history.json", corrupted)?
+                let rejected = try {
+                    Store.load("/bad-history.json")?
+                    false
+                } catch {
+                    jsonrpc.RpcError { code, .. } => code == -32602 || code == -32603,
+                    _ => ?,
+                }
+                assert rejected
+                assert std.sys.Fs.read_text("/bad-history.json")? == corrupted
+                assert std.json.encode(store) == canonical
+            }
+        }
+    }
+}
+
+test "task reload rejects duplicate orphan malformed and still pending collected input responses" {
+    provide { mcp.schema.Native, std.sys.MemFs } {
+        let (store, task) = history_store()?
+        answer_history_key(mut store, task)?
+        let canonical = std.json.encode(store)
+        let marker = r#""inputs":{"one":{"roots":[]}}"#
+        assert canonical.contains(marker)
+        for raw in ["null", "[]", r#"{"unknown":{"roots":[]}}"#,
+            r#"{"one":{"roots":[]},"one":{"roots":[]}}"#, r#"{"one":{"roots":false}}"#] {
+            let replacement = r#""inputs":"#
+            replacement.push(raw)
+            std.sys.write_text("/bad-inputs.json", canonical.replace(marker, replacement))?
+            let rejected = try {
+                Store.load("/bad-inputs.json")?
+                false
+            } catch {
+                jsonrpc.RpcError { .. } => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+        let (pending, _task) = history_store()?
+        let corrupted = std.json.encode(pending).replace(r#""inputs":{}"#, marker)
+        std.sys.write_text("/bad-inputs.json", corrupted)?
+        let rejected = try {
+            Store.load("/bad-inputs.json")?
+            false
+        } catch {
+            jsonrpc.RpcError { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "task lifetime input key limit rejects growth without evicting old bindings" {
+    provide { mcp.schema.Native, std.sys.MemFs } {
+        let store = Store.new()
+        let task = store.create("alice", 0, HISTORY_TIME, .None)?
+        // Build a near-limit fixture directly to avoid thousands of redundant schema evaluations.
+        let history = std.json.object()
+        let roots = std.json.Value.parse(r#"{"method":"roots/list"}"#)?
+        for i in 0..MAX_INPUT_KEYS - 1 { history.push("retired-$i", roots) }
+        store.records[0].input_history = history.finish()
+        let last = std.json.Value.parse(r#"{"last":{"method":"roots/list"}}"#)?
+        store.request_input("alice", task.task_id, 1, HISTORY_LATER, last)?
+        assert store.records[0].input_history.len() == MAX_INPUT_KEYS
+        store.request_input("alice", task.task_id, 1, HISTORY_LATER, last)?
+        let before = std.json.encode(store)
+        let fresh = std.json.Value.parse(r#"{"excess":{"method":"roots/list"}}"#)?
+        let result = try store.request_input("alice", task.task_id, 2, HISTORY_TIME, fresh)
+        assert result is .Err(error) && error.code == -32602
+        assert std.json.encode(store) == before
+        assert (try store.request_input("alice", task.task_id, 2, HISTORY_TIME,
+            std.json.Value.parse(r#"{"retired-0":{"method":"roots/list"}}"#)?)).is_err()
+        let too_many = std.json.object()
+        if store.records[0].input_history is .Object { keys, values } {
+            for i in 0..keys.len() { too_many.push(keys[i], values[i]) }
+        }
+        too_many.push("excess", roots)
+        store.records[0].input_history = too_many.finish()
+        store.save("/excess-history.json")?
+        let rejected = try {
+            Store.load("/excess-history.json")?
+            false
+        } catch {
+            jsonrpc.RpcError { code, .. } => code == -32602,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "pending key rebinding compares exact JSON numbers without floating point rounding" {
+    provide { mcp.schema.Native } {
+        for pair in [
+            ["9007199254740992", "9007199254740993.0"],
+            ["0.1", "0.1000000000000000000001"]
+        ] {
+            let store = Store.new()
+            let task = store.create("alice", 0, HISTORY_TIME, .None)?
+            let original = std.json.Value.parse(r#"{"one":{"method":"roots/list","params":{"_meta":{"example.test/n":0}}}}"#.replace(":0}", ":${pair[0]}}"))?
+            let different = std.json.Value.parse(r#"{"one":{"method":"roots/list","params":{"_meta":{"example.test/n":0}}}}"#.replace(":0}", ":${pair[1]}}"))?
+            store.request_input("alice", task.task_id, 0, HISTORY_TIME, original)?
+            let before = std.json.encode(store)
+            let result = try store.request_input("alice", task.task_id, 1, HISTORY_LATER, different)
+            assert result is .Err(error) && error.code == -32602
+            assert std.json.encode(store) == before
+        }
+    }
+}
+
+test "task request bindings use exact decimal equivalence and preserve JSON structure" {
+    for pair in [["1", "1.0"], ["100", "1E+2"], ["0.0010", "10e-4"], ["-0.0", "0e123456789012345678901234567890"],
+        ["1e9223372036854775807", "10e9223372036854775806"],
+        ["1e-9223372036854775808", "0.1e-9223372036854775807"],
+        [r#"{"a":[1,null,true],"b":{"n":-0}}"#, r#"{"b":{"n":0.0},"a":[1.0,null,true]}"#]] {
+        assert same_input_request(std.json.Value.parse(pair[0])?, std.json.Value.parse(pair[1])?)?
+    }
+    for pair in [["1", "-1"], ["0", "0.01"], ["1", "true"], ["1", r#""1""#], ["[1,2]", "[2,1]"],
+        [r#"{"a":1}"#, r#"{"b":1}"#], [r#"{"a":1}"#, r#"{"a":1,"b":null}"#],
+        [r#"{"a":1,"a":2}"#, r#"{"a":2,"a":1}"#],
+        ["1e9223372036854775808", "1E9223372036854775808"],
+        ["10e9223372036854775807", "1e9223372036854775807"],
+        ["0.1e-9223372036854775808", "1e-9223372036854775808"]] {
+        assert !same_input_request(std.json.Value.parse(pair[0])?, std.json.Value.parse(pair[1])?)?
+    }
+}
+
+test "task request binding comparison enforces depth and work budgets without schema size limits" {
+    let left = std.json.Value.from_i64(1)
+    let right = std.json.Value.parse("1.0")?
+    for _i in 0..64 {
+        left = .List(std.buf.one(left.clone()))
+        right = .List(std.buf.one(right.clone()))
+    }
+    assert same_input_request(left, right)?
+    left = .List(std.buf.one(left.clone()))
+    right = .List(std.buf.one(right.clone()))
+    assert (try same_input_request(left, right)).is_err()
+    let original = std.json.Value.parse(r#"{"a":1,"b":2}"#)?
+    let reordered = std.json.Value.parse(r#"{"b":2,"a":1}"#)?
+    let remaining: u64 = 1
+    assert (try equal_input_value(original, reordered, 0, mut remaining)).is_err()
+    let many = std.buf.new<std.json.Value>()
+    for _i in 0..5000 { many.push(.Null) }
+    let first = std.json.object()
+    first.push("a", .List(many.clone()))
+    first.push("b", .Bool(true))
+    let second = std.json.object()
+    second.push("b", .Bool(true))
+    second.push("a", .List(many.clone()))
+    assert same_input_request(first.finish(), second.finish())?
+}
+
+test "task partial answers remain reserved while unchanged pending keys and new rounds proceed" {
+    provide { mcp.schema.Native, std.sys.MemFs } {
+        let (store, task) = history_store()?
+        let both = std.json.Value.parse(r#"{"one":{"method":"roots/list"},"two":{"method":"roots/list"}}"#)?
+        store.request_input("alice", task.task_id, 0, HISTORY_TIME, both)?
+        answer_history_key(mut store, task)?
+        assert store.get("alice", task.task_id, 1)?.status == .InputRequired
+        store.save("/tasks.json")?
+        let restored = Store.load("/tasks.json")?
+        let before = std.json.encode(restored)
+        assert (try restored.request_input("alice", task.task_id, 1, HISTORY_LATER, both)).is_err()
+        assert std.json.encode(restored) == before
+        let next = std.json.Value.parse(r#"{"two":{"method":"roots/list"},"three":{"method":"roots/list"}}"#)?
+        restored.request_input("alice", task.task_id, 1, HISTORY_LATER, next)?
+        restored.update("alice", task.task_id, 1, HISTORY_LATER,
+            std.json.Value.parse(r#"{"one":false,"two":{"roots":[]},"three":{"roots":[]}}"#)?)?
+        assert restored.get("alice", task.task_id, 1)?.status == .Working
+        assert restored.inputs("alice", task.task_id, 1)?.len() == 3
+        restored.save("/tasks.json")?
+        let complete = Store.load("/tasks.json")?
+        assert complete.inputs("alice", task.task_id, 1)?.len() == 3
+        assert complete.records[0].input_history.len() == 3
+    }
+}

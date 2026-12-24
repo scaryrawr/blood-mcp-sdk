@@ -1,0 +1,46 @@
+namespace mcp.tasks
+
+priv const MAX_WIRE_DURATION: u64 = 9007199254740991
+
+/// Common raw field checks, without imposing either creation or detailed semantics.
+priv fn decode_task_fields(value: std.json.Value) -> Task fails { jsonrpc.RpcError } {
+    if !value.is_object() { fail jsonrpc.RpcError.invalid_params("Task must be an object") }
+    if value is .Object { keys, .. } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+        names.sort()
+        for i in 1..names.len() {
+            if names[i - 1] == names[i] { fail jsonrpc.RpcError.invalid_params("Duplicate task field") }
+        }
+    }
+    let .Some(ttl) = value.get_view("ttlMs") else { fail jsonrpc.RpcError.invalid_params("Task must contain ttlMs") }
+    if !ttl.is_null() {
+        let _ = mcp.duration_integer(ttl.to_owned(), MAX_WIRE_DURATION)?
+    }
+    if value.get_view("pollIntervalMs") is .Some(field) {
+        let _ = mcp.duration_integer(field.to_owned(), MAX_WIRE_DURATION)?
+    }
+    if value.get_view("statusMessage") is .Some(field) {
+        if !field.is_str() { fail jsonrpc.RpcError.invalid_params("Task statusMessage must be a string") }
+    }
+    if value.get_view("inputRequests") is .Some(field) {
+        if !field.is_object() { fail jsonrpc.RpcError.invalid_params("Task inputRequests must be an object") }
+    }
+    std.json.decode<Task>(value.encode()) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("Malformed task fields"),
+    }
+}
+
+/// Decodes an untrusted DetailedTask (tasks/get), not a creation handle. Raw checks
+/// prevent nullable/defaulted fields from hiding malformed data; semantic checks
+/// are shared with persistence/publication. Envelope validation remains the caller's.
+pub fn decode_detailed(value: std.json.Value) -> Task needs { mcp.schema.Native } fails { jsonrpc.RpcError } {
+    let task = decode_task_fields(value)?
+    validate(task)?
+    // Do not let an extra inputRequests field bypass validation on another status.
+    // Empty maps there retain the existing core MRTR compatibility behavior.
+    if task.status != .InputRequired && task.input_requests is .Some(requests) && requests.len() > 0 {
+        mcp.inputs.validate_requests(requests)?
+    }
+    task
+}

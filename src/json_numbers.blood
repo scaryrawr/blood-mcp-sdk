@@ -1,0 +1,31 @@
+namespace mcp
+
+/// A syntax-checked JSON numeric token, preserved without f64/u64 conversion.
+/// This represents wire data, not arithmetic: equality compares token spelling.
+@derive(Eq)
+pub struct JsonNumber {
+    priv spelling: str,
+}
+
+pub fn JsonNumber.parse(text: str) -> JsonNumber fails { std.json.Bad } {
+    let value = std.json.Value.parse(text)?
+    let .Number(number) = value else { fail std.json.Bad { at: 0, expected: "JSON number", found: .Other } }
+    JsonNumber { spelling: number.text.clone() }
+}
+pub fn JsonNumber.from_u64(value: u64) -> JsonNumber { JsonNumber { spelling: std.json.encode(value) } }
+pub fn JsonNumber.from_i64(value: i64) -> JsonNumber { JsonNumber { spelling: std.json.encode(value) } }
+pub fn JsonNumber.text(value: JsonNumber) -> str { value.spelling.clone() }
+
+priv fn read_json_number(bytes: [u8], mut at: u64, depth: u64) -> JsonNumber from {} fails { std.json.Bad } {
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    JsonNumber.parse(raw)?
+}
+
+impl std.Json for JsonNumber {
+    fn to_json(value: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(std.json.Value.Number(std.json.Number { text: value.spelling.clone() }), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_json_number(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_json_number(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "JSON number", found: .Missing } }
+}

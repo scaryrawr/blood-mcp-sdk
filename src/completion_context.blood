@@ -1,0 +1,93 @@
+namespace mcp
+
+priv fn validate_completion_context(value: std.json.Value) fails { jsonrpc.RpcError } {
+    result_object(value, "Completion context")?
+    let remaining: u64 = 32_768
+    core_payload_tree(value, 0, mut remaining)?
+    if value.encode().len() > 1_048_576 { fail jsonrpc.RpcError.invalid_params("Completion context exceeds byte limit") }
+    if value.get_view("arguments") is .Some(arguments) {
+        result_object(arguments.to_owned(), "Completion context arguments")?
+        if arguments is .Object { values, .. } {
+            for i in 0..values.len() {
+                if !values[i].is_str() { fail jsonrpc.RpcError.invalid_params("Completion context argument values must be strings") }
+            }
+        }
+    }
+}
+
+priv fn validate_completion_params_context(params: std.json.Value) fails { jsonrpc.RpcError } {
+    result_object(params, "Completion parameters")?
+    if params.get_view("context") is .Some(context) { validate_completion_context(context.to_owned())? }
+}
+
+priv fn completion_context_value(context: CompletionContext) -> std.json.Value {
+    let value = std.json.object()
+    if context.arguments is .Some(bindings) {
+        let arguments = std.json.object()
+        for binding in bindings { arguments.push(binding.name, .Str(binding.value.clone())) }
+        value.push("arguments", arguments.finish())
+    }
+    value.finish()
+}
+
+pub fn CompletionContext.get_argument(context: CompletionContext, name: str) -> Option<str> {
+    if context.arguments is .Some(bindings) {
+        for binding in bindings { if binding.name == name { return .Some(binding.value.clone()) } }
+    }
+    .None
+}
+
+pub fn CompletionContext.validate(context: CompletionContext) fails { jsonrpc.RpcError } {
+    validate_completion_context(completion_context_value(context))?
+}
+
+priv fn read_completion_context(bytes: [u8], mut at: u64, depth: u64) -> CompletionContext from {} fails { std.json.Bad } {
+    let start = at
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let value = std.json.Value.parse(raw)?
+    validate_completion_context(value) catch { jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other } }
+    let arguments: Option<Vec<CompletionArgument>> = .None
+    if value.get_view("arguments") is .Some(map) && map is .Object { keys, values } {
+        let bindings: Vec<CompletionArgument> = []
+        for i in 0..keys.len() {
+            let .Some(text) = values[i].as_str() else { fail std.json.Bad { at: start, expected: "string completion binding", found: .Other } }
+            bindings.push(CompletionArgument { name: keys[i].clone(), value: text })
+        }
+        arguments = .Some(bindings)
+    }
+    CompletionContext { arguments }
+}
+
+impl std.Json for CompletionContext {
+    fn to_json(context: Self, mut out: [u8], mut at: u64) { std.Json.to_json(completion_context_value(context), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_completion_context(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_completion_context(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { CompletionContext {} }
+}
+
+@derive(std.Json)
+priv struct CompleteParamsFields {
+    @std.Json(rename: "ref")
+    priv reference: CompletionReference,
+    priv argument: CompletionArgument,
+    @std.Json(omit_empty)
+    priv context: Option<CompletionContext> = .None,
+}
+
+priv fn read_complete_params(bytes: [u8], mut at: u64, depth: u64) -> CompleteParams from {} fails { std.json.Bad } {
+    let start = at
+    let raw = std.json.raw_value_at(bytes, mut at, depth)?
+    let value = std.json.Value.parse(raw)?
+    validate_completion_params_context(value) catch { jsonrpc.RpcError { message, .. } => fail std.json.Bad { at: start, expected: message, found: .Other } }
+    let fields = std.json.decode<CompleteParamsFields>(raw)?
+    CompleteParams { reference: fields.reference.clone(), argument: fields.argument.clone(), context: fields.context.clone() }
+}
+
+impl std.Json for CompleteParams {
+    fn to_json(params: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(CompleteParamsFields { reference: params.reference.clone(), argument: params.argument.clone(), context: params.context.clone() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { read_complete_params(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { read_complete_params(bytes, mut at, depth)? }
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "CompleteParams", found: .Missing } }
+}

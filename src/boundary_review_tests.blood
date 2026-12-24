@@ -1,0 +1,300 @@
+namespace mcp
+
+priv fn boundary_server() -> Server<TestHandler> fails { jsonrpc.RpcError } {
+    let s = Server.new(Implementation { name: "boundaries", version: "1" }, Features { resources: true, tools: true, subscriptions: true }, TestHandler {})
+    s.enable_extension(events.ID, empty_object())?
+    s.enable_extension(tasks.ID, empty_object())?
+    s.enable_extension(skills.ID, std.json.Value.parse(r#"{"directoryRead":true}"#) catch { std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("fixture") })?
+    s
+}
+priv fn boundary_request(method: str, params: std.json.Value) -> str fails { jsonrpc.Error, jsonrpc.RpcError } {
+    let extensions = std.json.object()
+    extensions.push(events.ID, empty_object())
+    extensions.push(tasks.ID, empty_object())
+    extensions.push(skills.ID, empty_object())
+    let caps = control_field(empty_object(), "extensions", .Some(extensions.finish()))
+    let meta = to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: caps })?
+    jsonrpc.encode_request(jsonrpc.Request.with_params(jsonrpc.Id.int(31), method.clone(), control_field(params, "_meta", .Some(meta)))?)?
+}
+priv fn boundary_poll() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"resultType":"complete","events":[],"cursor":null,"truncated":false,"hasMore":false,"nextPollMs":0.5}"#)?
+}
+
+test "directory results cannot bypass resource page validation through raw or Empty decoders" {
+    provide { schema.Native } {
+        let c = directory_client(std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
+        for body in bad_list_payloads("resources/list")? {
+            let (id, _request) = c.request("resources/directory/read", ReadResourceParams { uri: "skill://root" })?
+            assert (try c.receive<std.json.Value>(envelope_wire(id, body)?, id)).is_err()
+            assert c.pending_count() == 0
+            let (id, _request) = c.request("resources/directory/read", ReadResourceParams { uri: "skill://root" })?
+            assert (try c.receive<Empty>(envelope_wire(id, body)?, id)).is_err()
+            assert c.pending_count() == 0
+        }
+    }
+}
+test "generic directory and event list backends cannot emit malformed method payloads" {
+    provide { schema.Native } {
+        let s = boundary_server()?
+        for method in ["resources/directory/read", "events/list"] {
+            let params = if method == "events/list" { empty_object() } else { to_value(ReadResourceParams { uri: "skill://root" })? }
+            let request = boundary_request(method, params)?
+            for raw in [r#"{"resultType":"complete"}"#, r#"{"resultType":"complete","resources":[],"events":[],"nextCursor":null}"#] {
+                let body = std.json.Value.parse(raw)?
+                let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+                    else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+                assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32603
+            }
+        }
+    }
+}
+test "generic event poll backend validates required fields occurrences and requested event name" {
+    provide { schema.Native } {
+        let s = boundary_server()?
+        let request = boundary_request("events/poll", to_value(events.PollParams { name: "changed" })?)?
+        let bodies: Vec<std.json.Value> = [control_field(boundary_poll()?, "truncated", .None),
+            control_field(boundary_poll()?, "events", .Some(std.json.Value.parse(r#"[{"eventId":"x","name":"other","timestamp":"2026-12-24T00:00:00Z","data":{}}]"#)?)),
+            control_field(boundary_poll()?, "events", .Some(std.json.Value.parse(r#"[{"eventId":"x","name":"changed","timestamp":"not a date","data":{}}]"#)?))]
+        for body in bodies {
+            let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+test "generic event stream acknowledgments must be valid active frames for the originating request" {
+    provide { schema.Native } {
+        let s = boundary_server()?
+        let request = boundary_request("events/stream", termination_params("stream"))?
+        let frames: Vec<str> = [control_note("notifications/anything", empty_object()), termination_active(jsonrpc.Id.int(99))?,
+            control_note("notifications/events/active", std.json.Value.parse(r#"{"_meta":{"io.modelcontextprotocol/subscriptionId":31},"cursor":null,"truncated":false}"#)?)]
+        for frame in frames {
+            let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Stream(frame.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+test "invalid progress optional fields metadata and duplicates do not advance a watch" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (id, _request) = c.request("tools/list", run_failure_params("boundary-progress"))?
+        for raw in [r#"{"total":null}"#, r#"{"total":1e10000}"#, r#"{"message":null}"#,
+            r#"{"_meta":null}"#, r#"{"_meta":{"bad key":true}}"#, r#"{"future":{"x":1,"x":2}}"#,
+            r#"{"_meta":{"io.modelcontextprotocol/subscriptionId":999}}"#] {
+            let body = std.json.Value.parse(raw)?
+            let body = control_field(control_field(body, "progressToken", .Some(.Str("boundary-progress"))), "progress", .Some(std.json.Value.from_u64(1)))
+            assert (try c.receive_notification(control_note("notifications/progress", body))).is_err()
+            assert c.routes.watches[0].last_progress.is_none() && c.pending_count() == 1
+        }
+        assert c.receive_notification(run_failure_progress("boundary-progress")?)?.is_some()
+        assert c.cancel(id, "done")?.is_some()
+    }
+}
+test "subscription acknowledgments reject duplicate filters null flags and invalid metadata atomically" {
+    provide { schema.Native } {
+        let router = NotificationRouter.new()
+        let params = std.json.Value.parse(r#"{"notifications":{"toolsListChanged":true}}"#)?
+        router.register(jsonrpc.Id.int(31), "subscriptions/listen", params)?
+        for raw in [r#"{"toolsListChanged":null}"#, r#"{"toolsListChanged":true,"toolsListChanged":false}"#,
+            r#"{"future":{"x":1,"x":2}}"#] {
+            let body = control_field(empty_object(), "notifications", .Some(std.json.Value.parse(raw)?))
+            let note = termination_note("notifications/subscriptions/acknowledged", jsonrpc.Id.int(31), body)?
+            assert (try router.receive(note)).is_err()
+            assert !router.watches[0].acknowledged
+        }
+        let note = termination_note("notifications/subscriptions/acknowledged", jsonrpc.Id.int(31), params)?
+        assert router.receive(note)?.is_some()
+        let meta = std.json.Value.parse(r#"{"io.modelcontextprotocol/subscriptionId":31,"bad key":true}"#)?
+        let body = control_field(empty_object(), "_meta", .Some(meta))
+        assert (try router.receive(control_note("notifications/tools/list_changed", body))).is_err()
+        assert router.watches[0].acknowledged
+    }
+}
+test "request metadata and duplicate argument objects fail before operation callbacks" {
+    provide { schema.Native } {
+        let s = test_server()
+        let calls: u64 = 0
+        for raw in [r#"{"name":"echo","arguments":{"text":"first","text":"second"}}"#,
+            r#"{"name":"echo","arguments":{},"_meta":{"bad key":true}}"#] {
+            let params = std.json.Value.parse(raw)?
+            let request = if params.get_view("_meta").is_some() {
+                let meta = control_field(to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object() })?, "bad key", .Some(.Bool(true)))
+                jsonrpc.encode_request(jsonrpc.Request.with_params(jsonrpc.Id.int(1), "tools/call", control_field(params, "_meta", .Some(meta)))?)?
+            } else { test_request("tools/call", raw)? }
+            let .Some(reply) = s.handle_with(request) { _h, _context =>
+                calls += 1
+                .Ok(OperationResult.Tool(CallToolResult.text("bad")))
+            } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32602
+            assert calls == 0
+        }
+    }
+}
+test "stream final results require the exact originating subscription identity even with Empty decoders" {
+    provide { schema.Native } {
+        let c = termination_client()?
+        for method in ["events/stream", "subscriptions/listen"] {
+            let params = if method == "events/stream" { termination_params("stream") } else { to_value(ListenParams { notifications: NotificationFilter {} })? }
+            for raw in [r#"{"resultType":"complete"}"#, r#"{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":null}}"#,
+                r#"{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":"other"}}"#] {
+                let (id, _request) = c.request(method, params)?
+                assert (try c.receive<Empty>(envelope_wire(id, std.json.Value.parse(raw)?)?, id)).is_err()
+                assert c.pending_count() == 0
+            }
+        }
+    }
+}
+
+test "discovery requires complete cache fields and validates optional instructions for raw decoders" {
+    provide { schema.Native } {
+        let c = test_client()
+        let base = declaration_discovery(empty_object())?
+        let bodies: Vec<std.json.Value> = [control_field(base, "ttlMs", .None), control_field(base, "cacheScope", .None),
+            control_field(base, "instructions", .Some(.Null)), control_field(base, "instructions", .Some(.Bool(false)))]
+        for body in bodies {
+            let (id, _request) = c.discover()?
+            assert (try c.receive<Empty>(envelope_wire(id, body)?, id)).is_err()
+            assert c.pending_count() == 0
+        }
+    }
+}
+test "generic extension request shapes fail before backend effects" {
+    provide { schema.Native } {
+        let s = boundary_server()?
+        let calls: u64 = 0
+        for (method, raw) in [("events/poll", "{}"), ("events/stream", r#"{"name":"changed","arguments":null}"#),
+            ("events/poll", r#"{"name":"changed","maxEvents":0}"#), ("events/list", r#"{"cursor":null}"#),
+            ("skills/get", "{}"), ("resources/directory/read", r#"{"uri":"skill://root","cursor":null}"#),
+            ("tasks/get", "{}"), ("tasks/cancel", r#"{"taskId":null}"#), ("tasks/update", r#"{"taskId":"x"}"#)] {
+            let request = boundary_request(method, std.json.Value.parse(raw)?)?
+            let .Some(reply) = s.handle_with(request) { _h, _context =>
+                calls += 1
+                .Ok(OperationResult.Extension(control_field(empty_object(), "resultType", .Some(.Str("complete")))))
+            } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32602
+            assert calls == 0
+        }
+    }
+}
+test "directory read requires local advertised support before a generic backend callback" {
+    provide { schema.Native } {
+        let s = test_server()
+        s.enable_extension(skills.ID, empty_object())?
+        let calls: u64 = 0
+        let request = boundary_request("resources/directory/read", to_value(ReadResourceParams { uri: "skill://root" })?)?
+        let body = list_payload_page("resources/list", list_payload_descriptor("resources/list")?)?
+        let .Some(reply) = s.handle_with(request) { _h, _context =>
+            calls += 1
+            .Ok(OperationResult.Extension(body.clone()))
+        } else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32601
+        assert calls == 0
+    }
+}
+test "invalid cancellation is silent and cannot reach a host callback or close a live subscription" {
+    provide { schema.Native } {
+        let s = boundary_server()?
+        s.handle_str(test_request("subscriptions/listen", r#"{"notifications":{"toolsListChanged":true}}"#)?)
+        assert s.subscription_count() == 1
+        for raw in [r#"{"requestId":1,"reason":null}"#, r#"{"requestId":1,"reason":false}"#,
+            r#"{"requestId":1,"_meta":{"bad key":true}}"#, r#"{"requestId":1,"requestId":1}"#,
+            r#"{"requestId":1,"future":{"x":1,"x":2}}"#] {
+            assert s.handle_str(control_note("notifications/cancelled", std.json.Value.parse(raw)?)).is_none()
+            assert s.handler.notifications == 0 && s.subscription_count() == 1
+        }
+        assert s.handle_str(control_note("notifications/cancelled", std.json.Value.parse(r#"{"requestId":1,"reason":"done"}"#)?)).is_none()
+        assert s.handler.notifications == 1 && s.subscription_count() == 0
+    }
+}
+
+test "valid generic extension pages polls and active frames retain opaque fields and fractional intervals" {
+    provide { schema.Native } {
+        let s = boundary_server()?
+        let directory = directory_client(std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
+        let descriptor = std.json.Value.parse(r#"{"name":"entry","uri":"skill://root/entry","size":0.125,"annotations":{"priority":0.1234567890123456789012345}}"#)?
+        let body = control_field(list_payload_page("resources/list", descriptor)?, "future", .Some(.Null))
+        let (id, request) = directory.request("resources/directory/read", ReadResourceParams { uri: "skill://root" })?
+        let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        let .Complete(received) = directory.receive<std.json.Value>(reply, id)? else { fail jsonrpc.RpcError.internal_error("Missing page") }
+        assert received.get("resources")? == body.get("resources")? && received.get("future")?.is_null()
+        let c = termination_client()?
+        let (id, request) = c.request("events/list", Empty {})?
+        let descriptors: Vec<events.EventType> = [event_test_descriptor()]
+        let body = control_field(empty_object(), "events", .Some(to_value(descriptors)?))
+        let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        assert c.receive<events.ListResult>(reply, id)? is .Complete(_)
+        let (id, request) = c.request("events/poll", events.PollParams { name: "changed" })?
+        let body = boundary_poll()?
+        let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        let .Complete(received) = c.receive<events.PollResult>(reply, id)? else { fail jsonrpc.RpcError.internal_error("Missing poll") }
+        assert received.next_poll_ms.text == "0.5"
+        let (id, request) = c.request("events/stream", termination_params("valid-active"))?
+        let active = termination_active(id)?
+        let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Stream(active.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing active") }
+        assert c.receive_notification(reply)?.is_some()
+        let meta = control_field(empty_object(), "io.modelcontextprotocol/subscriptionId", .Some(to_value(id)?))
+        let final_body = control_field(control_field(empty_object(), "resultType", .Some(.Str("complete"))), "_meta", .Some(meta))
+        assert c.receive<Empty>(envelope_wire(id, final_body)?, id)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+test "repeated invalid notifications preserve unrelated acknowledged streams and progress slots" {
+    provide { schema.Native } {
+        let c = test_client()
+        let s = boundary_server()?
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(s.handle_str(request) ?? "")?
+        let (other, _request) = c.request("tools/list", run_failure_params("review-isolation"))?
+        let bad = control_note("notifications/progress", std.json.Value.parse(r#"{"progressToken":"review-isolation","progress":1,"message":null}"#)?)
+        for _i in 0..256 {
+            assert (try c.receive_notification(bad)).is_err()
+            assert c.pending_count() == 2 && s.subscription_count() == 1
+        }
+        assert c.receive_notification(run_failure_progress("review-isolation")?)?.is_some()
+        let frames = s.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        c.receive<Empty>(envelope_wire(other, envelope_tools()?)?, other)?
+        let frames = s.close_subscriptions()
+        assert frames.len() == 1 && c.receive<Empty>(frames[0], listen)? is .Complete(_)
+        assert c.pending_count() == 0 && c.routes.watches.is_empty()
+    }
+}
+
+test "skills generic results require cache policy and check nested metadata before raw exposure or emission" {
+    provide { schema.Native } {
+        let c = directory_client(std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
+        let s = boundary_server()?
+        let entry = std.json.Value.parse(r#"{"uri":"skill://review/SKILL.md","frontmatter":{"name":"review","description":"Review"},"resources":"dynamic","_meta":{"example.test/info":[null,0.5]}}"#)?
+        let decoded = skills.decode(entry)?
+        assert to_value(decoded)?.get("_meta")? == entry.get("_meta")?
+        for method in ["skills/list", "skills/get"] {
+            let params = if method == "skills/get" { to_value(ReadResourceParams { uri: "skill://review/SKILL.md" })? } else { empty_object() }
+            let base = std.json.Value.parse(r#"{"resultType":"complete","ttlMs":0,"cacheScope":"private"}"#)?
+            let make_body = if method == "skills/get" { control_field(base, "skill", .Some(entry.clone())) } else {
+                let entries: Vec<std.json.Value> = [entry.clone()]
+                control_field(base, "skills", .Some(.List(entries.items)))
+            }
+            let bad_entry = control_field(entry, "_meta", .Some(std.json.Value.parse(r#"{"bad key":true}"#)?))
+            let bad_metadata = if method == "skills/get" { control_field(make_body, "skill", .Some(bad_entry.clone())) } else {
+                let entries: Vec<std.json.Value> = [bad_entry.clone()]
+                control_field(make_body, "skills", .Some(.List(entries.items)))
+            }
+            let bodies: Vec<std.json.Value> = [control_field(make_body, "ttlMs", .None), control_field(make_body, "cacheScope", .None),
+                control_field(make_body, "cacheScope", .Some(.Null)), bad_metadata,
+                control_field(make_body, "future", .Some(std.json.Value.parse(r#"{"x":1,"x":2}"#)?))]
+            for body in bodies {
+                let (id, request) = c.request(method, params)?
+                assert (try c.receive<Empty>(envelope_wire(id, body)?, id)).is_err()
+                assert c.pending_count() == 0
+                let .Some(reply) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+                    else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+                assert jsonrpc.parse_response_bytes(reply)?.error() is .Some(error) && error.code == -32603
+            }
+        }
+    }
+}

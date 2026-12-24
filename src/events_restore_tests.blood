@@ -1,0 +1,281 @@
+namespace mcp.events
+
+priv fn restore_descriptor(name: str) -> EventType fails { std.json.Bad } {
+    EventType { name: name.clone(), description: "restoration fixture",
+        input_schema: std.json.Value.parse(r#"{"type":"object","properties":{"channel":{"type":"string"}},"additionalProperties":false}"#)?,
+        payload_schema: std.json.Value.parse(r#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}"#)? }
+}
+
+priv fn restore_event(name: str, id: str, value: u64) -> Occurrence {
+    let data = std.json.object()
+    data.push("value", std.json.Value.from_u64(value))
+    Occurrence { event_id: id.clone(), name: name.clone(), timestamp: "2026-12-24T00:00:00Z", data: data.finish() }
+}
+
+priv fn restore_fixture() -> Journal needs { mcp.schema.Native } fails { jsonrpc.RpcError, std.json.Bad } {
+    let journal = Journal.new(3)?
+    journal.register(restore_descriptor("changed")?)?
+    journal.append(restore_event("changed", "one", 1), 10)?
+    journal.append(restore_event("changed", "two", 2), 5)?
+    journal
+}
+
+priv fn assert_bad_journal(snapshot: str) needs { mcp.schema.Native, std.r#test.Asserts } {
+    let result = try Journal.restore(snapshot)
+    assert result is .Err(error) && error.code == -32602
+}
+
+priv fn snapshot_field(value: std.json.Value, name: str, replacement: Option<std.json.Value>) -> std.json.Value {
+    let fields = std.json.object()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != name { fields.push(keys[i], values[i]) } }
+    }
+    if replacement is .Some(field) { fields.push(name, field) }
+    fields.finish()
+}
+
+test "journal restore rejects invalid descriptor names input schemas and payload schemas" {
+    provide { mcp.schema.Native } {
+        let journal = restore_fixture()?
+        let bad = journal.clone()
+        bad.types[0].name = ""
+        assert_bad_journal(bad.snapshot())
+        for raw in ["null", "true", "[]", "{}", r#"{"type":"array"}"#,
+            r#"{"type":"object","properties":[]}"#, r#"{"type":"object","minProperties":-1}"#,
+            r#"{"$schema":"https://example.test/unsupported-dialect","type":"object"}"#] {
+            bad = journal.clone()
+            bad.types[0].input_schema = std.json.Value.parse(raw)?
+            assert_bad_journal(bad.snapshot())
+        }
+        for raw in ["null", "true", "false", "42", "[]", r#"{"type":42}"#,
+            r#"{"type":"object","required":"value"}"#, r#"{"$ref":"https://example.test/unavailable"}"#] {
+            bad = journal.clone()
+            bad.types[0].payload_schema = std.json.Value.parse(raw)?
+            assert_bad_journal(bad.snapshot())
+        }
+    }
+}
+
+test "journal restore rejects duplicate descriptor names empty duplicate and unsupported delivery modes" {
+    provide { mcp.schema.Native } {
+        let journal = restore_fixture()?
+        let bad = journal.clone()
+        bad.types.push(journal.types[0].clone())
+        assert_bad_journal(bad.snapshot())
+        for modes in [Vec.new<str>(), ["webhook"], ["unknown"], ["poll", "poll"], ["push", "poll", "push"]] {
+            bad = journal.clone()
+            bad.types[0].delivery = modes.clone()
+            assert_bad_journal(bad.snapshot())
+        }
+    }
+}
+
+test "journal restore rejects unknown event types empty IDs and payload schema mismatches" {
+    provide { mcp.schema.Native } {
+        let journal = restore_fixture()?
+        let bad = journal.clone()
+        bad.entries[0].event.name = "unknown"
+        assert_bad_journal(bad.snapshot())
+        bad = journal.clone()
+        bad.entries[0].event.event_id = ""
+        assert_bad_journal(bad.snapshot())
+        for raw in ["null", "[]", "42", r#""invalid""#, "{}", r#"{"value":"wrong"}"#,
+            r#"{"value":0.5}"#, r#"{"value":1,"extra":true}"#] {
+            bad = journal.clone()
+            bad.entries[0].event.data = std.json.Value.parse(raw)?
+            assert_bad_journal(bad.snapshot())
+        }
+    }
+}
+
+test "journal restore rejects duplicate retained event identities within an event type" {
+    provide { mcp.schema.Native } {
+        let journal = restore_fixture()?
+        let bad = journal.clone()
+        bad.entries[1].event.event_id = bad.entries[0].event.event_id.clone()
+        assert_bad_journal(bad.snapshot())
+    }
+}
+
+test "journal restore rejects zero duplicate reversed and gapped sequence positions" {
+    provide { mcp.schema.Native } {
+        let journal = restore_fixture()?
+        let cases: Vec<Vec<u64>> = [[0, 2], [1, 1], [2, 1], [1, 3], [3, 2]]
+        for sequences in cases {
+            let bad = journal.clone()
+            bad.entries[0].sequence = sequences[0]
+            bad.entries[1].sequence = sequences[1]
+            assert_bad_journal(bad.snapshot())
+        }
+        let gap = journal.clone()
+        gap.entries[0].sequence = 1
+        gap.entries[1].sequence = 3
+        gap.next_sequence = 4
+        assert_bad_journal(gap.snapshot())
+    }
+}
+
+test "journal restore rejects inconsistent next sequence counters and impossible empty history" {
+    provide { mcp.schema.Native } {
+        let journal = restore_fixture()?
+        let counters: Vec<u64> = [0, 1, 2, 4, std.u64.MAX]
+        for next in counters {
+            let bad = journal.clone()
+            bad.next_sequence = next
+            assert_bad_journal(bad.snapshot())
+        }
+        let bad = journal.clone()
+        bad.entries[1].sequence = std.u64.MAX
+        bad.next_sequence = std.u64.MAX
+        assert_bad_journal(bad.snapshot())
+        bad = journal.clone()
+        bad.entries.clear()
+        assert_bad_journal(bad.snapshot())
+    }
+}
+
+test "journal snapshots require explicit state and descriptor delivery fields instead of silent defaults" {
+    provide { mcp.schema.Native } {
+        let empty = Journal.new(3)?
+        let value = std.json.Value.parse(empty.snapshot())?
+        for name in ["types", "entries", "next_sequence", "capacity"] {
+            assert_bad_journal(snapshot_field(value, name, .None).encode())
+        }
+        assert_bad_journal("{}")
+        let journal = restore_fixture()?
+        let snapshot = std.json.Value.parse(journal.snapshot())?
+        let descriptor = snapshot_field(mcp.to_value(journal.types[0])?, "delivery", .None)
+        let replacement = std.json.Value.List(std.buf.one(descriptor))
+        assert_bad_journal(snapshot_field(snapshot, "types", .Some(replacement)).encode())
+        for raw in ["null", "true", "42", r#""poll""#, "{}", "[42]"] {
+            let descriptor = snapshot_field(mcp.to_value(journal.types[0])?, "delivery", .Some(std.json.Value.parse(raw)?))
+            let replacement = std.json.Value.List(std.buf.one(descriptor))
+            assert_bad_journal(snapshot_field(snapshot, "types", .Some(replacement)).encode())
+        }
+        let oversized = journal.clone()
+        oversized.capacity = 1
+        assert_bad_journal(oversized.snapshot())
+        oversized.capacity = 100001
+        assert_bad_journal(oversized.snapshot())
+    }
+}
+
+test "valid retained journal suffix restores unchanged and resumes poll push and appends" {
+    provide { mcp.schema.Native } {
+        let journal = Journal.new(2)?
+        journal.register(restore_descriptor("changed")?)?
+        let start = journal.poll(PollParams { name: "changed" }, 0) { _args, _event => true }?.cursor
+        for i in 0..4 { journal.append(restore_event("changed", "event-$i", i), 4 - i)? }
+        let canonical = journal.snapshot()
+        let restored = Journal.restore(canonical)?
+        assert restored.snapshot() == canonical
+        let replay = restored.poll(PollParams { name: "changed", cursor: start.clone() }, 10) { _args, _event => true }?
+        assert replay.truncated && replay.events.len() == 2 && !replay.has_more
+        assert replay.events[0].event_id == "event-2" && replay.events[1].event_id == "event-3"
+        let streams = Streams.new()
+        streams.open(restored, jsonrpc.Id.int(1), PollParams { name: "changed", cursor: start.clone() }, 10, 1000)?
+        assert streams.pump(restored, 10) { _args, _event => true }?.len() == 2
+        restored.append(restore_event("changed", "next", 4), 11)?
+        let following = restored.poll(PollParams { name: "changed", cursor: replay.cursor.clone() }, 11) { _args, _event => true }?
+        assert !following.truncated && following.events.len() == 1 && following.events[0].event_id == "next"
+        assert streams.pump(restored, 11) { _args, _event => true }?.len() == 1
+        assert restored.next_sequence == 6
+        assert journal.snapshot() == canonical
+    }
+}
+
+test "journal restoration accepts empty state independent event identities and exhausted counters safely" {
+    provide { mcp.schema.Native } {
+        let empty = Journal.new(2)?
+        assert Journal.restore(empty.snapshot())?.snapshot() == empty.snapshot()
+        let journal = Journal.new(2)?
+        let poll_only = restore_descriptor("poll-only")?
+        poll_only.delivery = ["poll"]
+        let push_only = restore_descriptor("push-only")?
+        push_only.delivery = ["push"]
+        journal.register(poll_only)?
+        journal.register(push_only)?
+        journal.append(restore_event("poll-only", "shared-upstream-id", 1), std.u64.MAX)?
+        journal.append(restore_event("push-only", "shared-upstream-id", 2), 0)?
+        assert Journal.restore(journal.snapshot())?.snapshot() == journal.snapshot()
+        journal.entries[0].sequence = std.u64.MAX - 2
+        journal.entries[1].sequence = std.u64.MAX - 1
+        journal.next_sequence = std.u64.MAX
+        let restored = Journal.restore(journal.snapshot())?
+        let before = restored.snapshot()
+        restored.append(restore_event("poll-only", "shared-upstream-id", 1), 0)?
+        assert restored.snapshot() == before
+        let result = try restored.append(restore_event("poll-only", "fresh", 3), 0)
+        assert result is .Err(error) && error.code == -32603
+        assert restored.snapshot() == before
+        let polled = restored.poll(PollParams { name: "poll-only" }, 0) { _args, _event => true }?
+        assert polled.events.is_empty() && polled.cursor.is_some()
+    }
+}
+
+test "failed journal restoration cannot replace live replay state or disrupt an existing push stream" {
+    provide { mcp.schema.Native } {
+        let journal = restore_fixture()?
+        let start = "0|{\"name\":\"changed\",\"arguments\":{}}"
+        let streams = Streams.new()
+        streams.open(journal, jsonrpc.Id.int(1), PollParams { name: "changed", cursor: .Some(start) }, 10, 1000)?
+        assert streams.pump(journal, 10) { _args, _event => true }?.len() == 2
+        let canonical = journal.snapshot()
+        let corrupt = journal.clone()
+        corrupt.entries[1].event.data = std.json.Value.parse(r#"{"value":"invalid"}"#)?
+        let rejected = try {
+            journal = Journal.restore(corrupt.snapshot())?
+            false
+        } catch { jsonrpc.RpcError { code, .. } => code == -32602 }
+        assert rejected
+        assert journal.snapshot() == canonical
+        assert streams.pump(journal, 11) { _args, _event => true }?.is_empty()
+        journal.append(restore_event("changed", "after-rejection", 3), 12)?
+        let messages = streams.pump(journal, 12) { _args, _event => true }?
+        assert messages.len() == 1 && messages[0].contains("after-rejection")
+    }
+}
+
+test "journal restore rejects malformed state field kinds and registry count overflow" {
+    provide { mcp.schema.Native } {
+        let empty = Journal.new(3)?
+        let root = std.json.Value.parse(empty.snapshot())?
+        for name in ["types", "entries", "next_sequence", "capacity"] {
+            for raw in ["null", "true", r#""invalid""#, "{}"] {
+                assert_bad_journal(snapshot_field(root, name, .Some(std.json.Value.parse(raw)?)).encode())
+            }
+        }
+        let large = Journal.new(3)?
+        let descriptor = restore_descriptor("changed")?
+        for _i in 0..1025 { large.types.push(descriptor.clone()) }
+        assert_bad_journal(large.snapshot())
+        let zero = Journal.new(3)?
+        zero.capacity = 0
+        assert_bad_journal(zero.snapshot())
+    }
+}
+
+test "event registration shares descriptor guards with restore without partially publishing invalid types" {
+    provide { mcp.schema.Native } {
+        let journal = Journal.new(2)?
+        let before = journal.snapshot()
+        let descriptor = restore_descriptor("changed")?
+        let malformed: Vec<EventType> = []
+        let bad = descriptor.clone()
+        bad.payload_schema = .Bool(true)
+        malformed.push(bad.clone())
+        bad = descriptor.clone()
+        bad.delivery = ["poll", "poll"]
+        malformed.push(bad.clone())
+        bad = descriptor.clone()
+        bad.delivery = ["webhook"]
+        malformed.push(bad.clone())
+        for event in malformed {
+            let result = try journal.register(event)
+            assert result is .Err(error) && error.code == -32602
+            assert journal.snapshot() == before
+        }
+        journal.register(descriptor)?
+        assert Journal.restore(journal.snapshot())?.snapshot() == journal.snapshot()
+    }
+}

@@ -1,0 +1,80 @@
+namespace mcp.stdio
+
+pub extern service Native {
+    fn start(limit: u64) -> u64 = "blood_mcp_io_start"
+    fn read(handle: u64, mut out: [u8]) -> i64 = "blood_mcp_io_read"
+    fn cancelled(handle: u64, id: [u8]) -> i32 = "blood_mcp_io_cancelled"
+    fn finish(handle: u64, id: [u8]) = "blood_mcp_io_finish"
+    fn send(handle: u64, id: [u8], message: [u8]) -> i32 = "blood_mcp_io_send"
+    fn close(handle: u64) = "blood_mcp_io_close"
+}
+
+pub struct Error { pub message: str }
+
+/// Writes one frame through the native runner's synchronized, cancellation-aware output.
+pub fn send(handle: u64, id: jsonrpc.Id, message: str) needs { Native } fails { Error } {
+    if Native.send(handle, std.json.encode(id), message) != 0 { fail Error { message: "MCP stdout write failed" } }
+}
+
+priv fn send_tick_frame(handle: u64, message: str) needs { Native } fails { Error } {
+    let response = (try jsonrpc.parse_response(message)).ok()
+    let id = if response is .Some(value) { std.json.encode(value.id) } else { "" }
+    if Native.send(handle, id, message) != 0 { fail Error { message: "MCP event output failed" } }
+    // Tick fan-out can terminate a long-lived request with an RPC error/result.
+    // Honor cancellation using its ID and release native bookkeeping as well as
+    // the SDK subscription, or repeated rejected subscriptions exhaust slots.
+    if response.is_some() { Native.finish(handle, id) }
+}
+
+/// Background input reading makes cancellation observable while a callback is running.
+/// Tick supplies application events/push messages, even while no client request is arriving.
+/// Dispatch remains serialized, so application-owned mutable state needs no extra locks.
+pub fn serve_native_with<H: mcp.Handler>(mut server: mcp.Server<H>,
+    invoke: (mut H, mut mcp.RequestContext) -> Result<mcp.OperationResult, jsonrpc.RpcError> fails E,
+    tick: (mut mcp.Server<H>, u64) -> Vec<str> fails E,
+) needs { Native, mcp.schema.Native } fails { Error, E } {
+    let handle = Native.start(server.max_message_bytes())
+    if handle == 0 { fail Error { message: "Could not start native MCP stdio reader" } }
+    defer Native.close(handle)
+    server.set_runtime_handle(handle)
+    defer server.set_runtime_handle(0)
+    let input = std.buf.filled<u8>(server.max_message_bytes() + 1, 0)
+    loop {
+        let pending = tick(mut server, handle)?
+        for message in pending {
+            send_tick_frame(handle, message)?
+        }
+        let count = Native.read(handle, mut input.view_of_mut())
+        if count == -2 { continue }
+        if count < 0 { fail Error { message: "Invalid, oversized, duplicate-ID, or truncated stdio input" } }
+        if count == 0 { break }
+        let payload = input.view_of()[..count.to_u64()]
+        let parsed = (try jsonrpc.parse_message_bytes(payload)).ok()
+        let id = if parsed is .Some(.Request(request)) { std.json.encode(request.id) } else { "" }
+        if !id.is_empty() && Native.cancelled(handle, id) != 0 {
+            Native.finish(handle, id)
+            continue
+        }
+        if server.handle_with(payload, invoke)? is .Some(response) {
+            if Native.send(handle, id, response) != 0 { fail Error { message: "MCP response write failed" } }
+            if (try jsonrpc.parse_response_bytes(response)).is_ok() { Native.finish(handle, id) }
+        }
+        if parsed is .Some(.Notification(note)) && note.method == "notifications/cancelled" {
+            if note.params is .Some(params) {
+                let value = std.json.Value.parse(params) ?? mcp.empty_object()
+                // The handler deliberately ignores malformed cancellation. Its
+                // native live-ID reservation must survive that rejection too.
+                if (try mcp.validate_cancellation(value)).is_ok() {
+                    if value.get_view("requestId") is .Some(cancelled) { Native.finish(handle, cancelled.encode()) }
+                }
+            }
+        }
+    }
+    for message in server.close_subscriptions() {
+        send_tick_frame(handle, message)?
+    }
+    let closing = server.with_handler { h => h.closing() }
+    for message in closing {
+        send_tick_frame(handle, message)?
+    }
+}

@@ -1,0 +1,219 @@
+namespace mcp.demo
+
+priv struct Job { priv id: str, priv due: u64 }
+
+pub struct App {
+    priv tasks: mcp.tasks.Store,
+    priv events: mcp.events.Journal,
+    priv streams: mcp.events.Streams,
+    priv skills: mcp.skills.Catalog,
+    priv jobs: Vec<Job> = [],
+    priv pending_task_updates: Vec<mcp.tasks.Task> = [],
+    priv path: str,
+    priv sequence: u64 = 0,
+}
+
+impl mcp.Handler for App {
+    fn list_tools(_h: Self) -> Vec<mcp.Tool> {
+        let tools: Vec<mcp.Tool> = []
+        for name in ["echo", "deferred", "input-task", "notify-task", "confirm", "wait", "emit"] {
+            let tool = mcp.Tool { name: name.clone(), description: name.clone(), input_schema: mcp.object_schema() }
+            if name == "echo" {
+                let hints = mcp.ToolAnnotations.new()
+                hints.read_only_hint = .Some(true)
+                hints.idempotent_hint = .Some(true)
+                hints.open_world_hint = .Some(false)
+                tool.annotations = .Some(hints)
+            }
+            tools.push(tool)
+        }
+        tools
+    }
+    fn call_tool(mut _h: Self, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_resources(_h: Self) -> Vec<mcp.Resource> { [] }
+    fn read_resource(mut _h: Self, _uri: str) -> mcp.ReadResourceResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.invalid_params("Unknown resource") }
+    fn list_prompts(_h: Self) -> Vec<mcp.Prompt> { [] }
+    fn get_prompt(mut _h: Self, _name: str, _args: std.json.Value) -> mcp.GetPromptResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.invalid_params("Unknown prompt") }
+    fn notification(mut h: Self, note: jsonrpc.Notification) {
+        if note.method == "notifications/cancelled" {
+            if note.params is .Some(raw) {
+                if (try std.json.Value.parse(raw)).ok() is .Some(params) {
+                    if params.get_view("requestId") is .Some(id) {
+                        if (try jsonrpc.parse_id(id.encode())).ok() is .Some(id) { h.streams.cancel(id) }
+                    }
+                }
+            }
+        }
+    }
+    fn closing(mut h: Self) -> Vec<str> { h.streams.close() ?? [] }
+    fn authorize_subscription(h: Self, filter: mcp.NotificationFilter) -> mcp.NotificationFilter fails { jsonrpc.RpcError } {
+        if filter.task_ids is .Some(ids) {
+            for id in ids { h.tasks.get("local-user", id, 0)? }
+        }
+        filter.clone()
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
+priv fn stamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+priv fn App.open(path: str) -> App needs { std.sys.Fs, mcp.schema.Native } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let tasks = if std.sys.Fs.exists(path)? { mcp.tasks.Store.load(path)? } else { mcp.tasks.Store.new() }
+    let events = mcp.events.Journal.new(100)?
+    events.register(mcp.events.EventType { name: "demo.changed", description: "A demonstration change", input_schema: mcp.object_schema(), payload_schema: mcp.empty_object() })?
+    let skills = mcp.skills.Catalog.new()
+    skills.register("skill://review", [mcp.skills.File.text("SKILL.md", "---\nname: review\ndescription: Review a change\n---\n# Review\nCheck tests.\n"),
+        mcp.skills.File.text("references/checklist.md", "Check tests and correctness.\n")])?
+    App { tasks, events, skills, streams: mcp.events.Streams.new(), path: path.clone() }
+}
+
+priv fn App.run(mut app: App, mut context: mcp.RequestContext) -> mcp.OperationResult
+    needs { std.sys.Fs, std.sys.Clock, mcp.schema.Native, mcp.stdio.Native }
+    fails { jsonrpc.RpcError, std.sys.IoError, mcp.stdio.Error } {
+    if context.method.starts_with("tasks/") {
+        let value = app.tasks.transact(app.path) { store => store.handle(context, "local-user", now_ms(), stamp())? }?
+        return .Extension(value)
+    }
+    if context.method == "events/stream" {
+        let params = mcp.decode_context<mcp.events.PollParams>(context)?
+        return .Stream(app.streams.open(app.events, context.id, params, now_ms(), 100)?)
+    }
+    if context.method.starts_with("events/") {
+        return .Extension(app.events.handle(context, now_ms(), 100) { _args, _event => true }?)
+    }
+    if context.method.starts_with("skills/") || context.method == "resources/directory/read" || context.method == "resources/read" {
+        return .Extension(app.skills.handle(context, 100)?)
+    }
+    let params = mcp.decode_context<mcp.CallToolParams>(context)?
+    let arguments = params.arguments.clone().unwrap_or(mcp.empty_object())
+    match params.name {
+        "echo" => {
+            context.send_log(mcp.LoggingMessage { level: .Info, logger: .Some("demo"), data: .Str("echo request") })?
+            let annotations = mcp.Annotations.new()
+            annotations.audience = .Some([.User, .Assistant])
+            annotations.priority = .Some(mcp.JsonNumber.from_u64(1))
+            .Tool(mcp.CallToolResult { result: mcp.ResultInfo {}, content: [mcp.Content.Text {
+                text: mcp.string_argument(arguments, "text")?, annotations: .Some(annotations),
+            }] })
+        },
+        "deferred" => {
+            mcp.require_capability(context.meta.client_capabilities, "extensions")?
+            let task = app.tasks.transact(app.path) { store => store.create("local-user", now_ms(), stamp(), .Some(600_000))? }?
+            app.jobs.push(Job { id: task.task_id.clone(), due: now_ms() + 200 })
+            .Task(task)
+        },
+        "input-task" => {
+            let handle_only = if arguments.get_view("handleOnly") is .Some(value) {
+                let .Some(enabled) = value.as_bool() else { fail jsonrpc.RpcError.invalid_params("handleOnly must be a boolean") }
+                enabled
+            } else { false }
+            let requests = std.json.Value.parse(r#"{"confirmation":{"method":"elicitation/create","params":{"mode":"form","message":"Approve task?","requestedSchema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"]}}}}"#) catch {
+                std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("Invalid example input request"),
+            }
+            let task = app.tasks.transact(app.path) { store =>
+                let task = store.create("local-user", now_ms(), stamp(), .Some(600_000))?
+                store.request_input("local-user", task.task_id, now_ms(), stamp(), requests)?
+                store.get("local-user", task.task_id, now_ms())?
+            }?
+            // Creation may return only the handle; tasks/get still serves the
+            // durably saved detailed task, with its normal capability checks.
+            if handle_only { task.input_requests = .None }
+            .Task(task)
+        },
+        "notify-task" => {
+            let id = mcp.string_argument(arguments, "taskId")?
+            app.pending_task_updates.push(app.tasks.get("local-user", id, now_ms())?)
+            .Tool(mcp.CallToolResult.text("queued"))
+        },
+        "confirm" => {
+            if context.input_responses().get_view("confirmation").is_some() {
+                .Tool(mcp.CallToolResult.text("confirmed"))
+            } else {
+                .InputRequired(mcp.InputRequiredResult { result_type: .InputRequired, request_state: .Some("demo-confirmation-v1"),
+                    input_requests: .Some(std.json.Value.parse(r#"{"confirmation":{"method":"elicitation/create","params":{"mode":"form","message":"Continue?","requestedSchema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"]}}}}"#) ?? mcp.empty_object()),
+                })
+            }
+        },
+        "wait" => {
+            for i in 0..100 {
+                if context.is_cancelled() { return .Tool(mcp.CallToolResult.error("cancelled")) }
+                context.send_progress(i.to_f64(), .Some(100.0), "working")?
+                std.time.sleep(std.time.millis(20))
+            }
+            .Tool(mcp.CallToolResult.text("finished"))
+        },
+        "emit" => {
+            let occurred = if arguments.get_view("occurredAt") is .Some(value) {
+                let .Some(timestamp) = value.as_str() else { fail jsonrpc.RpcError.invalid_params("occurredAt must be an RFC 3339 string") }
+                timestamp
+            } else { stamp() }
+            app.sequence += 1
+            app.events.append(mcp.events.Occurrence { event_id: "demo-${app.sequence}", name: "demo.changed", timestamp: occurred, data: arguments.clone() }, now_ms())?
+            .Tool(mcp.CallToolResult.text("emitted"))
+        },
+        _ => fail jsonrpc.RpcError.invalid_params("Unknown tool"),
+    }
+}
+
+priv fn App.tick(mut app: App) -> (Vec<str>, Vec<mcp.tasks.Task>) needs { std.sys.Clock, std.sys.Fs, mcp.schema.Native }
+    fails { jsonrpc.RpcError, std.sys.IoError } {
+    let changed = std.mem.replace(mut app.pending_task_updates, [])
+    for job in app.jobs {
+        if job.due <= now_ms() {
+            let current = app.tasks.get("local-user", job.id, now_ms())?
+            if !current.status.terminal() {
+                app.tasks.transact(app.path) { store => store.complete("local-user", job.id, now_ms(), stamp(), mcp.to_value(mcp.CallToolResult.text("job complete"))?)? }?
+                changed.push(app.tasks.get("local-user", job.id, now_ms())?)
+            }
+        }
+    }
+    let now = now_ms()
+    app.jobs.retain { job => job.due > now }
+    let messages = app.streams.pump(app.events, now) { _args, _event => true }?
+    (messages, changed)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mcp.schema.Native, mcp.stdio.Native } {
+        try {
+            let path = std.sys.Env.var("MCP_DEMO_TASKS") ?? "build/demo-tasks.json"
+            let app = App.open(path)?
+            let server = mcp.Server.new(mcp.Implementation { name: "blood-full", version: "0.2.0" },
+                mcp.Features { tools: true, resources: true, subscriptions: true, logging: true }, move app)
+            server.enable_extension(mcp.tasks.ID, mcp.empty_object())?
+            server.enable_extension(mcp.events.ID, mcp.empty_object())?
+            server.enable_extension(mcp.skills.ID, std.json.Value.parse(r#"{"directoryRead":true}"#) catch {
+                std.json.Bad { .. } => fail jsonrpc.RpcError.internal_error("Invalid skills settings"),
+            })?
+            mcp.stdio.serve_native_with(mut server,
+                { app, context =>
+                    try { .Ok(app.run(mut context)?) } catch {
+                        jsonrpc.RpcError { code, message, data } => .Err(jsonrpc.RpcError { code, message, data }),
+                        _ => ?,
+                    }
+                },
+                { server, _handle =>
+                    let (messages, changed) = server.with_handler { app => app.tick()? }?
+                    for task in changed {
+                        for note in server.publish(mcp.Change.Task(task.clone()))? { messages.push(note.clone()) }
+                    }
+                    messages
+                },
+            )?
+            0
+        } catch {
+            jsonrpc.RpcError { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("MCP demo I/O failed: $path")
+                1
+            },
+            mcp.stdio.Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+        }
+    }
+}

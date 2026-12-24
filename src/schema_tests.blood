@@ -1,0 +1,93 @@
+namespace mcp.schema
+
+test "schema validates 2020-12 required type and unevaluated properties" {
+    provide { Native } {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"unevaluatedProperties":false}"#)?
+    check(schema)?
+    assert validate(schema, std.json.Value.parse(r#"{"name":"Ada"}"#)?)?
+    assert !validate(schema, std.json.Value.parse(r#"{"name":42}"#)?)?
+    assert !validate(schema, std.json.Value.parse(r#"{"name":"Ada","extra":1}"#)?)?
+    }
+}
+
+test "schema rejects invalid dialects and unresolved external refs" {
+    provide { Native } {
+    for raw in [r#"{"type":"not-a-type"}"#, r#"{"minLength":-1}"#,
+        r#"{"$schema":"https://invalid.example/schema"}"#, r#"{"$ref":"https://example.com/schema"}"#,
+        r#"{"pattern":"["}"#] {
+        assert (try check(std.json.Value.parse(raw)?)).is_err()
+    }
+    }
+}
+
+test "schema resolves scoped anchors and nested absolute and relative resource ids" {
+    provide { Native } {
+        let schema = std.json.Value.parse(r##"{"$id":"https://example.test/root.json","$defs":{"one":{"$id":"one/","$defs":{"target":{"$id":"target.json","$anchor":"value","type":"integer"}}},"two":{"$id":"two/","$defs":{"target":{"$id":"target.json","$anchor":"value","type":"string"}}}},"type":"array","prefixItems":[{"$ref":"one/target.json#value"},{"$ref":"https://example.test/two/target.json#value"}],"items":false,"minItems":2}"##)?
+        check(schema)?
+        assert validate(schema, std.json.Value.parse(r#"[1,"yes"]"#)?)?
+        assert !validate(schema, std.json.Value.parse(r#"["wrong","yes"]"#)?)?
+        assert !validate(schema, std.json.Value.parse(r#"[1,2]"#)?)?
+    }
+}
+
+test "schema supports recursive dynamic refs and strict dynamic scope rebinding" {
+    provide { Native } {
+        let tree = std.json.Value.parse(r##"{"$id":"https://example.test/tree","$dynamicAnchor":"node","type":"object","properties":{"value":{"type":"integer"},"children":{"type":"array","items":{"$dynamicRef":"#node"}}},"required":["value"]}"##)?
+        check(tree)?
+        assert validate(tree, std.json.Value.parse(r#"{"value":1,"children":[{"value":2,"children":[{"value":3}]}]}"#)?)?
+        assert !validate(tree, std.json.Value.parse(r#"{"value":1,"children":[{"value":"wrong"}]}"#)?)?
+        let strict = std.json.Value.parse(r##"{"$id":"https://example.test/strict","$dynamicAnchor":"node","$ref":"tree","unevaluatedProperties":false,"$defs":{"tree":{"$id":"tree","$dynamicAnchor":"node","type":"object","properties":{"data":{"type":"string"},"children":{"type":"array","items":{"$dynamicRef":"#node"}}}}}}"##)?
+        assert validate(strict, std.json.Value.parse(r#"{"data":"root","children":[{"data":"child"}]}"#)?)?
+        assert !validate(strict, std.json.Value.parse(r#"{"data":"root","children":[{"unexpected":true}]}"#)?)?
+    }
+}
+
+test "schema validates nested resources using their declared dialect" {
+    provide { Native } {
+        let schema = std.json.Value.parse(r##"{"$id":"https://example.test/root","$ref":"child","$defs":{"child":{"$id":"child","$schema":"http://json-schema.org/draft-07/schema#","type":"array","items":[{"type":"integer"}],"additionalItems":false}}}"##)?
+        check(schema)?
+        assert validate(schema, std.json.Value.parse("[1]")?)?
+        assert !validate(schema, std.json.Value.parse(r#"["wrong"]"#)?)?
+        assert !validate(schema, std.json.Value.parse("[1,2]")?)?
+    }
+}
+
+test "schema bounds evaluation cycles without rejecting recursive schema compilation" {
+    provide { Native } {
+        for raw in [r##"{"$ref":"#"}"##, r##"{"$anchor":"loop","$ref":"#loop"}"##] {
+            let schema = std.json.Value.parse(raw)?
+            check(schema)?
+            let result = try validate(schema, std.json.Value.Null)
+            assert result is .Err(error) && error.message.contains("budget")
+        }
+        // An exception must unwind every depth frame and reset the thread-local budget.
+        assert validate(std.json.Value.Bool(true), std.json.Value.Null)?
+    }
+}
+
+test "schema supports 2020 prefixItems dependentSchemas conditionals and bounded patterns" {
+    provide { Native } {
+        let tuple = std.json.Value.parse(r#"{"prefixItems":[{"type":"string"},{"type":"integer"}],"items":false}"#)?
+        assert validate(tuple, std.json.Value.parse(r#"["x",1]"#)?)?
+        assert !validate(tuple, std.json.Value.parse(r#"["x","bad"]"#)?)?
+        let conditional = std.json.Value.parse(r#"{"if":{"required":["credit"]},"then":{"required":["billing"]},"dependentSchemas":{"billing":{"required":["credit"]}}}"#)?
+        assert validate(conditional, std.json.Value.parse(r#"{"credit":1,"billing":2}"#)?)?
+        assert !validate(conditional, std.json.Value.parse(r#"{"credit":1}"#)?)?
+        let pattern = std.json.Value.parse(r#"{"type":"string","pattern":"^[a-z]{2,8}$$"}"#)?
+        assert validate(pattern, std.json.Value.Str("hello"))?
+        assert !validate(pattern, std.json.Value.Str("HELLO"))?
+        let annotation = std.json.Value.parse(r#"{"const":{"$ref":"literal-not-a-reference"}}"#)?
+        assert validate(annotation, std.json.Value.parse(r#"{"$ref":"literal-not-a-reference"}"#)?)?
+    }
+}
+
+test "schema supports boolean schemas compositions and local refs" {
+    provide { Native } {
+    assert validate(std.json.Value.Bool(true), std.json.Value.Null)?
+    assert !validate(std.json.Value.Bool(false), std.json.Value.Null)?
+    let schema = std.json.Value.parse(r##"{"$defs":{"positive":{"type":"number","exclusiveMinimum":0}},"allOf":[{"$ref":"#/$defs/positive"},{"maximum":10}]}"##)?
+    assert validate(schema, std.json.Value.from_i64(3))?
+    assert !validate(schema, std.json.Value.from_i64(-1))?
+    assert !validate(schema, std.json.Value.from_i64(11))?
+    }
+}

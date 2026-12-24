@@ -1,0 +1,321 @@
+namespace mcp
+
+priv fn bad_result_metadata() -> Vec<std.json.Value> fails { std.json.Bad } {
+    let values: Vec<std.json.Value> = []
+    for raw in ["null", "false", "42", r#""metadata""#, "[]",
+        r#"{"io.modelcontextprotocol/serverInfo":null}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":1}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":false,"version":"1"}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","title":null}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","description":[]}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","websiteUrl":42}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","icons":{}}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","icons":[{}]}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","icons":[{"src":true}]}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","icons":[{"src":"custom:icon","mimeType":null}]}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","icons":[{"src":"custom:icon","sizes":[1]}]}}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","version":"1","icons":[{"src":"custom:icon","theme":"automatic"}]}}"#,
+        r#"{"bad key":true}"#, r#"{"1bad.test/name":true}"#, r#"{"test/name/other":true}"#,
+        r#"{"_bad":true}"#, r#"{"bad_":true}"#,
+        r#"{"example.test/value":1,"example.test/value":2}"#,
+        r#"{"io.modelcontextprotocol/serverInfo":{"name":"peer","name":"other","version":"1"}}"#] {
+        values.push(std.json.Value.parse(raw)?)
+    }
+    values
+}
+
+priv fn envelope_tools() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(r#"{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":[]}"#)?
+}
+
+priv fn envelope_wire(id: jsonrpc.Id, value: std.json.Value) -> str fails { jsonrpc.Error } {
+    jsonrpc.encode_response(jsonrpc.Response.ok(id.clone(), value))?
+}
+
+test "raw result decoding cannot expose malformed common metadata and releases matched request state" {
+    provide { schema.Native } {
+        let c = test_client()
+        for metadata in bad_result_metadata()? {
+            let (id, _request) = c.request("tools/list", run_failure_params("envelope-progress"))?
+            let value = control_field(envelope_tools()?, "_meta", .Some(metadata.clone()))
+            let result = try c.receive<std.json.Value>(envelope_wire(id, value)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse && error.code == 0
+            assert c.pending_count() == 0 && c.routes.watches.is_empty()
+            assert (try c.receive_notification(run_failure_progress("envelope-progress")?)).is_err()
+        }
+    }
+}
+
+test "typed and Empty result decoders share common metadata validation" {
+    provide { schema.Native } {
+        let c = test_client()
+        for metadata in bad_result_metadata()? {
+            let value = control_field(envelope_tools()?, "_meta", .Some(metadata.clone()))
+            let (id, _request) = c.list_tools()?
+            let result = try c.receive<ListToolsResult>(envelope_wire(id, value)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+            let (id, _request) = c.list_tools()?
+            let result = try c.receive<Empty>(envelope_wire(id, value)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "malformed envelope metadata is rejected before exposing MRTR or task creation variants" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let input = to_value(InputRequiredResult { result_type: .InputRequired, request_state: .Some("opaque") })?
+        let creation = tasks.creation_result(bare_creation_task(.Working))?
+        let variants = [input, creation]
+        for metadata in bad_result_metadata()? {
+            for body in variants {
+                let (id, _request) = c.request("tools/call", retry_original())?
+                let value = control_field(body, "_meta", .Some(metadata.clone()))
+                let result = try c.receive<Empty>(envelope_wire(id, value)?, id)
+                assert result is .Err(error) && error.kind == .InvalidResponse
+                assert c.pending_count() == 0
+            }
+        }
+    }
+}
+
+test "invalid discovery envelopes cannot replace a validated extension catalog" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let before = c.server_extensions.clone()
+        let replacement = declaration_discovery(std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?)?
+        for metadata in bad_result_metadata()? {
+            let (id, _request) = c.discover()?
+            let body = control_field(replacement, "_meta", .Some(metadata.clone()))
+            let result = try c.receive<Empty>(envelope_wire(id, body)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.server_extensions == before && c.pending_count() == 0
+        }
+    }
+}
+
+test "invalid event list envelopes cannot mutate the descriptor catalog" {
+    provide { schema.Native } {
+        let c = payload_client()?
+        let original = c.routes.event_types.clone()
+        let body = std.json.object()
+        body.push("resultType", .Str("complete"))
+        let descriptors: Vec<events.EventType> = [payload_descriptor("string")?]
+        body.push("events", to_value(descriptors)?)
+        let body = body.finish()
+        for metadata in bad_result_metadata()? {
+            let (id, _request) = c.request("events/list", Empty {})?
+            let bad = control_field(body, "_meta", .Some(metadata.clone()))
+            let result = try c.receive<events.ListResult>(envelope_wire(id, bad)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert std.json.encode(c.routes.event_types) == std.json.encode(original) && c.pending_count() == 0
+        }
+    }
+}
+
+test "duplicate common result members are rejected instead of being normalized by decoders" {
+    provide { schema.Native } {
+        let c = test_client()
+        let base = control_field(envelope_tools()?, "_meta", .Some(empty_object()))
+        for field in ["resultType", "_meta"] {
+            let value = duplicate_control_field(base, field)?
+            let (id, _request) = c.list_tools()?
+            let result = try c.receive<Empty>(envelope_wire(id, value)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "generic server results refuse malformed metadata before SDK metadata injection" {
+    provide { schema.Native } {
+        let s = test_server()
+        s.enable_extension(events.ID, empty_object())?
+        let capabilities = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?
+        let request = declaration_request(jsonrpc.Id.int(50), "events/list", capabilities, empty_object())?
+        for metadata in bad_result_metadata()? {
+            let body = control_field(std.json.Value.parse(r#"{"events":[]}"#)?, "_meta", .Some(metadata.clone()))
+            let .Some(raw) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            let reply = jsonrpc.parse_response_bytes(raw)?
+            assert reply.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+
+test "valid absent and extensible metadata stays compatible with raw and typed result decoding" {
+    provide { schema.Native } {
+        let c = test_client()
+        let rich = std.json.Value.parse(r#"{"":{"arbitrary":[null,1.5]},"simple_key":true,"example.test/":{"future":1},"io.modelcontextprotocol/serverInfo":{"name":"","version":"","title":"Peer","description":"Description","websiteUrl":"custom:website","icons":[{"src":"data:image/png;base64,AA==","mimeType":"image/png","sizes":["any","48x48"],"theme":"dark","future":null}],"future":{"flag":true}}}"#)?
+        for metadata in [Option<std.json.Value>.None, .Some(empty_object()), .Some(rich)] {
+            let body = control_field(envelope_tools()?, "_meta", metadata)
+            let (id, _request) = c.list_tools()?
+            assert c.receive<std.json.Value>(envelope_wire(id, body)?, id)? is .Complete(value) && value == body
+            let (id, _request) = c.list_tools()?
+            assert c.receive<ListToolsResult>(envelope_wire(id, body)?, id)? is .Complete(value) && value.tools.is_empty()
+        }
+        let legacy = control_field(envelope_tools()?, "resultType", .None)
+        let (id, _request) = c.list_tools()?
+        assert c.receive<Empty>(envelope_wire(id, legacy)?, id)? is .Complete(_)
+        assert c.pending_count() == 0
+    }
+}
+
+test "repeated invalid result envelopes preserve unrelated subscriptions and progress" {
+    provide { schema.Native } {
+        let c = test_client()
+        let s = task_delivery_server()?
+        let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
+        c.receive_notification(s.handle_str(request) ?? "")?
+        let (ordinary, _request) = c.request("tools/list", run_failure_params("unrelated-progress"))?
+        let bad = control_field(envelope_tools()?, "_meta", .Some(std.json.Value.parse(r#"{"io.modelcontextprotocol/serverInfo":null}"#)?))
+        for _i in 0..256 {
+            let (id, _request) = c.request("tools/list", run_failure_params("reusable-progress"))?
+            let result = try c.receive<Empty>(envelope_wire(id, bad)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        }
+        assert c.receive_notification(run_failure_progress("unrelated-progress")?)?.is_some()
+        let frames = s.publish(.Tools)?
+        assert frames.len() == 1 && c.receive_notification(frames[0])?.is_some()
+        assert c.receive<Empty>(envelope_wire(ordinary, envelope_tools()?)?, ordinary)? is .Complete(_)
+        assert c.cancel(listen, "done")?.is_some() && c.pending_count() == 0
+    }
+}
+
+test "wrong ID and remote error replies preserve envelope correlation and cleanup behavior" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (first, _request) = c.request("tools/list", run_failure_params("first-progress"))?
+        let (second, _request) = c.request("tools/list", run_failure_params("second-progress"))?
+        let bad = control_field(envelope_tools()?, "_meta", .Some(.Null))
+        let wire = envelope_wire(second, bad)?
+        assert (try c.receive<Empty>(wire, first)).is_err()
+        assert c.pending_count() == 2 && c.routes.watches.len() == 2
+        assert c.receive_notification(run_failure_progress("first-progress")?)?.is_some()
+        let rejected = try c.receive<Empty>(wire, second)
+        assert rejected is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 1 && c.routes.watches.len() == 1
+        let remote = jsonrpc.encode_response(jsonrpc.Response.err(first.clone(), jsonrpc.RpcError.invalid_params("remote error")))?
+        let rejected = try c.receive<Empty>(remote, first)
+        assert rejected is .Err(error) && error.kind == .RemoteError && error.code == -32602
+        assert c.pending_count() == 0 && c.routes.watches.is_empty()
+    }
+}
+
+test "generic server results retain valid custom metadata but replace self reported server identity" {
+    provide { schema.Native } {
+        let s = test_server()
+        s.enable_extension(events.ID, empty_object())?
+        let capabilities = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?
+        let request = declaration_request(jsonrpc.Id.int(50), "events/list", capabilities, empty_object())?
+        let body = std.json.Value.parse(r#"{"events":[],"_meta":{"example.test/value":[null,1.5],"io.modelcontextprotocol/serverInfo":{"name":"backend","version":"2"}}}"#)?
+        let .Some(raw) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+            else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+        let value = jsonrpc.parse_response_bytes(raw)?.decode_result<std.json.Value>()?
+        let metadata = value.get("_meta")?
+        assert metadata.get("example.test/value")? == body.get("_meta")?.get("example.test/value")?
+        assert metadata.get("io.modelcontextprotocol/serverInfo")? == to_value(Implementation { name: "test", version: "0.1.0" })?
+        assert value.get("resultType")?.as_str() == .Some("complete")
+    }
+}
+
+test "result discriminators reject malformed or ambiguous values before payload decoding" {
+    provide { schema.Native } {
+        let c = test_client()
+        for raw in ["null", "false", "42", "[]", "{}", r#""future_variant""#] {
+            let body = control_field(envelope_tools()?, "resultType", .Some(std.json.Value.parse(raw)?))
+            let (id, _request) = c.list_tools()?
+            let result = try c.receive<Empty>(envelope_wire(id, body)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "generic server results reject invalid result types and duplicate envelope members before normalization" {
+    provide { schema.Native } {
+        let s = test_server()
+        s.enable_extension(events.ID, empty_object())?
+        let capabilities = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?
+        let request = declaration_request(jsonrpc.Id.int(50), "events/list", capabilities, empty_object())?
+        let bodies: Vec<std.json.Value> = []
+        for raw in ["null", "false", "42", r#""input_required""#, r#""task""#, r#""future_variant""#] {
+            bodies.push(control_field(empty_object(), "resultType", .Some(std.json.Value.parse(raw)?)))
+        }
+        bodies.push(duplicate_control_field(control_field(empty_object(), "resultType", .Some(.Str("complete"))), "resultType")?)
+        bodies.push(duplicate_control_field(control_field(empty_object(), "_meta", .Some(empty_object())), "_meta")?)
+        for body in bodies {
+            let .Some(raw) = s.handle_with(request) { _h, _context => .Ok(OperationResult.Extension(body.clone())) }
+                else { fail jsonrpc.RpcError.internal_error("Missing reply") }
+            assert jsonrpc.parse_response_bytes(raw)?.error() is .Some(error) && error.code == -32603
+        }
+    }
+}
+
+test "envelope validation applies uniformly to core extension and custom method results" {
+    provide { schema.Native } {
+        let c = task_get_client()?
+        let extensions = std.json.object()
+        extensions.push(events.ID, empty_object())
+        extensions.push(skills.ID, empty_object())
+        extensions.push(tasks.ID, empty_object())
+        let caps = Capabilities { resources: .Some(ResourceCapability {}), extensions: .Some(extensions.finish()) }
+        let (id, _request) = c.discover()?
+        let result = DiscoverResult { result: ResultInfo {}, cache: CacheInfo {}, supported_versions: [PROTOCOL_VERSION], capabilities: caps }
+        c.receive<Empty>(envelope_wire(id, to_value(result)?)?, id)?
+        c.enable_extension(skills.ID)?
+        c.enable_extension(events.ID)?
+        for method in ["resources/read", "resources/list", "prompts/get", "prompts/list", "completion/complete", "tasks/get", "skills/list", "skills/get", "events/list", "example.test/custom"] {
+            let (id, _request) = c.request(method, empty_object())?
+            let body = std.json.Value.parse(r#"{"resultType":"complete","_meta":{"bad key":null}}"#)?
+            let result = try c.receive<Empty>(envelope_wire(id, body)?, id)
+            assert result is .Err(error) && error.kind == .InvalidResponse && error.message.contains("metadata key")
+            assert c.pending_count() == 0
+        }
+    }
+}
+
+test "result metadata limits are inclusive and do not bound unrelated payload fields" {
+    let nested = std.json.Value.Bool(true)
+    for _i in 0..63 {
+        let items: Vec<std.json.Value> = [nested]
+        nested = .List(items.items)
+    }
+    let exact = control_field(empty_object(), "future", .Some(nested.clone()))
+    validate_result_envelope(control_field(empty_object(), "_meta", .Some(exact)), true)?
+    let items: Vec<std.json.Value> = [nested]
+    let too_deep = control_field(empty_object(), "future", .Some(.List(items.items)))
+    assert (try validate_result_envelope(control_field(empty_object(), "_meta", .Some(too_deep)), true)).is_err()
+    let nodes: Vec<std.json.Value> = []
+    for _i in 0..65_534 { nodes.push(.Null) }
+    let exact = control_field(empty_object(), "future", .Some(.List(nodes.items.clone())))
+    validate_result_envelope(control_field(empty_object(), "_meta", .Some(exact)), true)?
+    nodes.push(.Null)
+    let too_many = control_field(empty_object(), "future", .Some(.List(nodes.items)))
+    assert (try validate_result_envelope(control_field(empty_object(), "_meta", .Some(too_many)), true)).is_err()
+    let text = "x"
+    for _i in 0..20 { text.push(text.clone()) }
+    let overhead = control_field(empty_object(), "future", .Some(.Str(""))).encode().len()
+    let exact = control_field(empty_object(), "future", .Some(.Str(text[..1_048_576 - overhead].clone())))
+    validate_result_envelope(control_field(empty_object(), "_meta", .Some(exact)), true)?
+    let too_big = control_field(empty_object(), "future", .Some(.Str(text.clone())))
+    assert (try validate_result_envelope(control_field(empty_object(), "_meta", .Some(too_big)), true)).is_err()
+    // A configured large resource/blob reply is not a large metadata object.
+    let _ = validate_result_envelope(control_field(empty_object(), "payload", .Some(.Str(text))), true)?
+}
+
+test "duplicate fields in opaque result metadata remain invalid across raw decoding" {
+    provide { schema.Native } {
+        let c = test_client()
+        let (id, _request) = c.list_tools()?
+        let metadata = std.json.Value.parse(r#"{"example.test/future":{"x":1,"x":2}}"#)?
+        let body = control_field(envelope_tools()?, "_meta", .Some(metadata))
+        let result = try c.receive<std.json.Value>(envelope_wire(id, body)?, id)
+        assert result is .Err(error) && error.kind == .InvalidResponse
+        assert c.pending_count() == 0
+    }
+}

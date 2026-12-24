@@ -1,0 +1,92 @@
+namespace mcp.tasks
+
+@derive(Eq)
+priv struct InputNumber {
+    priv negative: bool,
+    priv digits: str,
+    priv exponent: i64,
+}
+
+// Request bindings must not round through binary floating point: distinct client
+// inputs can compare equal after rounding, even though their exact JSON values differ.
+// Out-of-range exponents fail closed on non-identical spellings, never by rounding.
+priv fn input_number(number: std.json.Number) -> Option<InputNumber> {
+    let text = number.text.replace("E", "e")
+    let negative = text.starts_with("-")
+    let unsigned = if negative { text[1..].clone() } else { text.clone() }
+    let parts = unsigned.split("e")
+    let mantissa = parts[0].split(".")
+    let digits = mantissa[0].clone()
+    let fractional: i64 = 0
+    if mantissa.len() > 1 {
+        digits.push(mantissa[1])
+        fractional = mantissa[1].len().to_i64()
+    }
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
+    if start == digits.len() { return .Some(InputNumber { negative: false, digits: "0", exponent: 0 }) }
+    let end = digits.len()
+    while end > start && digits.byte(end - 1) == '0' { end -= 1 }
+    let exponent: i64 = 0
+    if parts.len() > 1 {
+        let spelling = if parts[1].starts_with("+") { parts[1][1..].clone() } else { parts[1].clone() }
+        exponent = std.num.parse_i64(spelling) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+    }
+    let adjustment = (digits.len() - end).to_i64() - fractional
+    if adjustment > 0 && exponent > std.i64.MAX - adjustment { return .None }
+    if adjustment < 0 && exponent < std.i64.MIN - adjustment { return .None }
+    .Some(InputNumber { negative, digits: digits[start..end].clone(), exponent: exponent + adjustment })
+}
+
+priv fn input_binding_step(mut remaining: u64) fails { jsonrpc.RpcError } {
+    if remaining == 0 { fail jsonrpc.RpcError.invalid_params("Task input binding comparison budget exceeded") }
+    remaining -= 1
+}
+
+priv fn equal_input_value(original: std.json.Value, request: std.json.Value, depth: u64, mut remaining: u64) -> bool fails { jsonrpc.RpcError } {
+    input_binding_step(mut remaining)?
+    if depth > 64 { fail jsonrpc.RpcError.invalid_params("Task input binding comparison depth exceeded") }
+    if original == request { return true }
+    if original is .Number(left) && request is .Number(right) {
+        let .Some(a) = input_number(left) else { return false }
+        let .Some(b) = input_number(right) else { return false }
+        return a == b
+    }
+    if original is .List(left) && request is .List(right) {
+        if left.len() != right.len() { return false }
+        for i in 0..left.len() {
+            if !equal_input_value(left[i], right[i], depth + 1, mut remaining)? { return false }
+        }
+        return true
+    }
+    if original is .Object { keys, values } && request is .Object { keys: other_keys, values: other_values } {
+        if keys.len() != other_keys.len() { return false }
+        let seen: Vec<str> = []
+        for i in 0..keys.len() {
+            // Ambiguous duplicate-member objects may only repeat field-for-field;
+            // the field-for-field fast path above already handles that case.
+            if seen.contains(keys[i]) { return false }
+            seen.push(keys[i].clone())
+            let found = for j in 0..other_keys.len() {
+                input_binding_step(mut remaining)?
+                if keys[i] == other_keys[j] {
+                    if !equal_input_value(values[i], other_values[j], depth + 1, mut remaining)? { return false }
+                    break true
+                }
+            } else { false }
+            if !found { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Bounded, exact JSON equality: object order and equivalent decimal spellings
+/// do not change a request; array order, missing members and scalar types do.
+priv fn same_input_request(original: std.json.Value, request: std.json.Value) -> bool fails { jsonrpc.RpcError } {
+    let remaining: u64 = 1_000_000
+    equal_input_value(original, request, 0, mut remaining)?
+}

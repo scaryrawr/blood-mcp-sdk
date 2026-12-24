@@ -1,0 +1,110 @@
+namespace mcp
+
+priv fn result_object(value: std.json.Value, label: str) fails { jsonrpc.RpcError } {
+    let .Object { keys, .. } = value else { fail jsonrpc.RpcError.invalid_params("$label must be an object") }
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(keys[i].clone()) }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { fail jsonrpc.RpcError.invalid_params("Duplicate $label field") }
+    }
+}
+
+priv fn result_metadata_tree(value: std.json.Value, depth: u64, mut remaining: u64) fails { jsonrpc.RpcError } {
+    if depth > 64 || remaining == 0 { fail jsonrpc.RpcError.invalid_params("Result metadata exceeds validation limits") }
+    remaining -= 1
+    if value is .Object { values, .. } {
+        result_object(value, "Result metadata")?
+        for i in 0..values.len() { result_metadata_tree(values[i], depth + 1, mut remaining)? }
+    } else if value is .List(items) {
+        for i in 0..items.len() { result_metadata_tree(items[i], depth + 1, mut remaining)? }
+    }
+}
+
+priv fn valid_result_meta_key(key: str) -> bool {
+    if key.contains("/") { return valid_extension_id(key) }
+    if !key.is_empty() && (!capability_alnum(key.byte(0)) || !capability_alnum(key.byte(key.len() - 1))) { return false }
+    for byte in std.bytes.of_str(key) {
+        if !capability_alnum(byte) && byte != '-' && byte != '_' && byte != '.' { return false }
+    }
+    true
+}
+
+/// Generic protocol metadata object. Reserved fields with context-specific value
+/// types require additional checks at that context's boundary.
+pub fn validate_metadata_object(value: std.json.Value) fails { jsonrpc.RpcError } {
+    result_object(value, "Metadata")?
+    let remaining: u64 = 65_536
+    result_metadata_tree(value, 0, mut remaining)?
+    if value.encode().len() > 1_048_576 { fail jsonrpc.RpcError.invalid_params("Metadata exceeds byte limit") }
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !valid_result_meta_key(keys[i]) { fail jsonrpc.RpcError.invalid_params("Invalid metadata key") }
+        }
+    }
+}
+
+priv fn result_string_field(value: std.json.Value, name: str, required: bool) fails { jsonrpc.RpcError } {
+    if value.get_view(name) is .Some(field) {
+        if !field.is_str() { fail jsonrpc.RpcError.invalid_params("Result metadata $name must be a string") }
+    } else if required { fail jsonrpc.RpcError.invalid_params("Result metadata missing $name") }
+}
+
+priv fn validate_implementation(value: std.json.Value) fails { jsonrpc.RpcError } {
+    result_object(value, "Implementation")?
+    for name in ["name", "version"] { result_string_field(value, name, true)? }
+    for name in ["title", "description", "websiteUrl"] { result_string_field(value, name, false)? }
+    if value.get_view("icons") is .Some(icons) {
+        let .List(items) = icons else { fail jsonrpc.RpcError.invalid_params("Implementation icons must be an array") }
+        for i in 0..items.len() {
+            let icon = items[i]
+            result_object(icon, "Implementation icon")?
+            result_string_field(icon, "src", true)?
+            result_string_field(icon, "mimeType", false)?
+            if icon.get_view("sizes") is .Some(sizes) {
+                let .List(values) = sizes else { fail jsonrpc.RpcError.invalid_params("Result icon sizes must be an array") }
+                for j in 0..values.len() {
+                    if !values[j].is_str() { fail jsonrpc.RpcError.invalid_params("Result icon size must be a string") }
+                }
+            }
+            if icon.get_view("theme") is .Some(theme) && theme.as_str() != .Some("light") && theme.as_str() != .Some("dark") {
+                fail jsonrpc.RpcError.invalid_params("Invalid result icon theme")
+            }
+        }
+    }
+}
+
+/// Common envelope only: method payload validation and supported result variants
+/// remain the responsibility of the dispatcher. Unknown metadata stays opaque.
+priv fn validate_result_envelope(value: std.json.Value, allow_legacy: bool) -> str fails { jsonrpc.RpcError } {
+    result_object(value, "MCP result")?
+    let kind = if value.get_view("resultType") is .Some(field) {
+        let .Some(text) = field.as_str() else { fail jsonrpc.RpcError.invalid_params("resultType must be a string") }
+        text
+    } else {
+        if !allow_legacy { fail jsonrpc.RpcError.invalid_params("Missing resultType") }
+        "complete"
+    }
+    if value.get_view("_meta") is .Some(metadata) {
+        let owned = metadata.to_owned()
+        validate_metadata_object(owned)?
+        if owned.get_view("io.modelcontextprotocol/serverInfo") is .Some(info) { validate_implementation(info.to_owned())? }
+    }
+    kind
+}
+
+priv fn encode_checked_result<T: std.Json>(id: jsonrpc.Id, method: str, result: T, mut out: std.bytes.Bytes) needs { schema.Native } fails { jsonrpc.RpcError } {
+    let value = to_value(result)?
+    let kind = validate_result_envelope(value, false) catch {
+        jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+    }
+    if kind == "complete" {
+        validate_remaining_payload(method, value) catch {
+            jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+        }
+        validate_core_payload(method, value) catch {
+            jsonrpc.RpcError { message, .. } => fail jsonrpc.RpcError.internal_error(message),
+        }
+    }
+    jsonrpc.encode_result_into(id, value, mut out)
+}
