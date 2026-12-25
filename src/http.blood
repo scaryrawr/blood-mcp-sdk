@@ -1,0 +1,118 @@
+namespace mcp
+
+/// Transport-neutral HTTP projection. An HTTP library remains responsible for
+/// framing, header syntax, timeouts, connections and request-body limits on read.
+@derive(Eq)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+    /// Byte-oriented HTTP adapters preserve invalid UTF-8 in recognized headers
+    /// as a validation failure, never an absent/empty valid routing value.
+    pub valid_utf8: bool = true,
+}
+pub struct HttpRequest { pub method: str, pub path: str, pub headers: Vec<HttpHeader> = [], pub body: Vec<u8> = [] }
+pub struct HttpResponse { pub status: u16, pub headers: Vec<HttpHeader> = [], pub body: Vec<u8> = [] }
+pub struct HttpOptions {
+    pub path: str = "/mcp",
+    /// Exact, explicitly trusted serialized origins. An absent Origin is allowed;
+    /// a present Origin is denied by default, including opaque/null origins.
+    pub allowed_origins: Vec<str> = [],
+    pub max_body_bytes: u64 = 1_048_576,
+    /// Encoded response including Base64/envelope overhead; distinct from the
+    /// incoming request limit and native schema-instance limit.
+    pub max_response_bytes: u64 = 67_108_864,
+}
+
+/// JSON-response subset of the pinned modern HTTP transport. No sessions, GET
+/// streams, SSE, legacy initialization or HTTP cancellation notifications.
+pub struct HttpServer<H: Handler> { priv server: Server<H>, priv options: HttpOptions }
+pub fn HttpServer.new<H: Handler>(move server: Server<H>, options: HttpOptions) -> HttpServer<H> fails { jsonrpc.RpcError } {
+    if options.max_body_bytes == 0 || options.max_body_bytes > server.max_message_bytes() { fail jsonrpc.RpcError.invalid_params("Invalid HTTP body limit") }
+    if options.max_response_bytes == 0 || options.max_response_bytes > jsonrpc.MAX_SAFE_PAYLOAD_BYTES { fail jsonrpc.RpcError.invalid_params("Invalid HTTP response limit") }
+    if !options.path.starts_with("/") || options.path.contains("?") || options.path.contains("#") { fail jsonrpc.RpcError.invalid_params("Invalid MCP endpoint path") }
+    for byte in std.bytes.of_str(options.path) { if byte <= 32 || byte >= 127 { fail jsonrpc.RpcError.invalid_params("Invalid MCP endpoint path") } }
+    for origin in options.allowed_origins {
+        let prefix: u64 = if origin.starts_with("https://") { 8 } else if origin.starts_with("http://") { 7 } else { 0 }
+        if prefix == 0 || origin.len() == prefix { fail jsonrpc.RpcError.invalid_params("Allow an explicit HTTP(S) origin") }
+        for byte in std.bytes.of_str(origin[prefix..]) {
+            if byte <= 32 || byte >= 127 || byte == '/' || byte == '?' || byte == '#' || byte == '@' { fail jsonrpc.RpcError.invalid_params("Allow serialized origins, not URLs or wildcard patterns") }
+            if byte == '*' { fail jsonrpc.RpcError.invalid_params("Wildcard origins are not allowed") }
+        }
+    }
+    if server.features.subscriptions || server.extension_settings(events.ID).is_some() { fail jsonrpc.RpcError.invalid_params("This JSON HTTP adapter does not implement subscription/event streaming") }
+    HttpServer { server, options: options.clone() }
+}
+
+/// A library adapter can reject hostile heads before buffering a request body.
+pub fn HttpServer.check_head<H: Handler>(endpoint: HttpServer<H>, request: HttpRequest) -> Option<HttpResponse> {
+    let origin = http_single_header(request.headers, "Origin") catch { jsonrpc.RpcError { .. } => return .Some(HttpResponse { status: 403 }) }
+    if origin is .Some(value) && !endpoint.options.allowed_origins.contains(value) { return .Some(HttpResponse { status: 403 }) }
+    if request.path != endpoint.options.path { return .Some(HttpResponse { status: 404 }) }
+    if request.method != "POST" { return .Some(HttpResponse { status: 405, headers: [HttpHeader { name: "Allow", value: "POST" }] }) }
+    if request.body.len() > endpoint.options.max_body_bytes { return .Some(HttpResponse { status: 413 }) }
+    let content_type = http_single_header(request.headers, "Content-Type") catch { jsonrpc.RpcError { .. } => return .Some(HttpResponse { status: 415 }) }
+    if !(content_type is .Some(value) && http_equal(value.split(";")[0].trim(), "application/json")) { return .Some(HttpResponse { status: 415 }) }
+    let encoding = http_single_header(request.headers, "Content-Encoding") catch { jsonrpc.RpcError { .. } => return .Some(HttpResponse { status: 415 }) }
+    if encoding is .Some(value) && !http_equal(value, "identity") { return .Some(HttpResponse { status: 415 }) }
+    if !http_accepts(request.headers, "application/json") || !http_accepts(request.headers, "text/event-stream") { return .Some(HttpResponse { status: 406 }) }
+    .None
+}
+
+pub fn HttpServer.handle<H: Handler>(mut endpoint: HttpServer<H>, request: HttpRequest) -> HttpResponse needs { schema.Native } {
+    if endpoint.check_head(request) is .Some(refusal) { return refusal.clone() }
+    let parsed = jsonrpc.parse_message_bytes_with(request.body, jsonrpc.Options { max_payload_bytes: endpoint.options.max_body_bytes, max_batch_len: 1 }) catch {
+        jsonrpc.Error { kind, .. } => return http_error(400, .None, if kind is .ParseError { -32700 } else { -32600 }, "Expected a single JSON-RPC request or notification"),
+    }
+    if parsed is .Notification(note) {
+        if note.method == "notifications/cancelled" { return http_error(400, .None, -32600, "HTTP cancellation uses stream disconnect, not notifications/cancelled") }
+        let params = if note.params is .Some(raw) {
+            std.json.Value.parse(raw) catch { std.json.Bad { .. } => return http_error(400, .None, -32602, "Invalid notification parameters") }
+        } else { empty_object() }
+        validate_notification_payload(note.method, params) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .None, -32602, message) }
+        let _ = endpoint.server.handle_bytes(request.body)
+        return HttpResponse { status: 202 }
+    }
+    let .Request(rpc) = parsed else { return http_error(400, .None, -32600, "Client responses are not accepted over HTTP") }
+    if rpc.id.is_null() { return http_error(400, .None, -32600, "Null request IDs are not allowed") }
+    let params = object_params(rpc) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .Some(rpc.id.clone()), -32602, message) }
+    validate_request_capability_metadata(params) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .Some(rpc.id.clone()), -32602, message) }
+    http_validate_mirrors(rpc, params, request.headers) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .Some(rpc.id.clone()), -32020, message) }
+    // Validate the version before HTTP-specific catalog work. Disabled stream
+    // methods fall through to the same checked dispatcher as any other method.
+    validate_metadata(rpc) catch { jsonrpc.RpcError { code, message, data } => {
+        let out = std.bytes.Bytes.new()
+        encode_error(.Some(rpc.id.clone()), jsonrpc.RpcError { code, message, data }, mut out)
+        return HttpResponse { status: 400, headers: [HttpHeader { name: "Content-Type", value: "application/json" }], body: std.bytes.Bytes.into_vec(move out) }
+    } }
+    if endpoint.server.features.tools && (rpc.method == "tools/list" || rpc.method == "tools/call") {
+        for tool in endpoint.server.handler.list_tools() {
+            if rpc.method == "tools/list" || params.get_view("name") is .Some(value) && value.as_str() == .Some(tool.name.clone()) {
+                // Only HTTP-specific bounded preflight here. The checked server
+                // dispatcher validates/compiles the schema once, not twice.
+                let mirrors = http_tool_mirrors(tool) catch { jsonrpc.RpcError { message, .. } => return http_error(500, .Some(rpc.id.clone()), -32603, message) }
+                if rpc.method == "tools/call" {
+                    http_validate_parameters(params, mirrors, request.headers) catch { jsonrpc.RpcError { message, .. } => return http_error(400, .Some(rpc.id.clone()), -32020, message) }
+                }
+            }
+        }
+    }
+    let .Some(reply) = endpoint.server.handle_bytes(request.body) else { return http_error(500, .Some(rpc.id.clone()), -32603, "Missing MCP response") }
+    if reply.len() > endpoint.options.max_response_bytes { return http_error(500, .Some(rpc.id.clone()), -32603, "MCP response exceeds configured HTTP response limit") }
+    // Inspect only the response envelope and error code. Do not materialize or
+    // reparse large resource data with JSON-RPC's smaller default payload cap.
+    let response = jsonrpc.parse_response_view_with(reply, jsonrpc.Options { max_payload_bytes: endpoint.options.max_response_bytes, max_batch_len: 1 }) catch { jsonrpc.Error { .. } => return http_error(500, .Some(rpc.id.clone()), -32603, "Expected a JSON response") }
+    let status: u16 = if response.is_error {
+        if response.error_code == -32601 { 404 } else if response.error_code == -32603 { 500 }
+        else if response.error_code == -32600 || response.error_code == -32602 || response.error_code == -32020 || response.error_code == -32021 || response.error_code == -32022 { 400 } else { 200 }
+    } else { 200 }
+    HttpResponse { status, headers: [HttpHeader { name: "Content-Type", value: "application/json" }, HttpHeader { name: "Cache-Control", value: "no-store" }], body: std.bytes.Bytes.into_vec(move reply) }
+}
+
+pub fn HttpServer.path<H: Handler>(endpoint: HttpServer<H>) -> str { endpoint.options.path.clone() }
+pub fn HttpServer.max_body_bytes<H: Handler>(endpoint: HttpServer<H>) -> u64 { endpoint.options.max_body_bytes }
+
+priv fn http_error(status: u16, id: Option<jsonrpc.Id>, code: i32, message: str) -> HttpResponse {
+    let out = std.bytes.Bytes.new()
+    encode_error(id, jsonrpc.RpcError { code, message: message.clone() }, mut out)
+    HttpResponse { status, headers: [HttpHeader { name: "Content-Type", value: "application/json" }, HttpHeader { name: "Cache-Control", value: "no-store" }], body: std.bytes.Bytes.into_vec(move out) }
+}

@@ -20,6 +20,14 @@ Supply local files to `tests/interop.py` and `tests/full_interop.py`. Their vali
 reject external reference retrieval. The SDK does not download specification/schema
 files at runtime.
 
+HTTP work now follows the Streamable HTTP prose at
+`docs/specification/2026-07-28/basic/transports/streamable-http.mdx` in the same
+pinned core commit. The first implemented profile is JSON responses on POST,
+Origin validation and required header/body mirrors (including schema-declared
+parameter headers). It is not the earlier session/GET-stream transport. See
+[http-remaining.md](http-remaining.md) for executable evidence and remaining SSE,
+disconnect cancellation, browser and authorization work.
+
 The final bounded non-HTTP method/notification review is recorded in
 [protocol-boundaries.md](protocol-boundaries.md), with a machine-readable assignment
 for all 39 unique pinned names in protocol-boundaries.json. Run

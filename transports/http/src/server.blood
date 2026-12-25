@@ -1,0 +1,101 @@
+namespace mcp_http
+
+/// Bind this service to an application's concrete HttpServer in a root-provided
+/// layer. The layer can retain its schema provider without hiding native authority
+/// inside an otherwise effect-free HTTP Handler trait.
+pub service Endpoint {
+    fn path() -> str
+    fn max_body_bytes() -> u64
+    fn check_head(request: mcp.HttpRequest) -> Option<mcp.HttpResponse>
+    fn handle(request: mcp.HttpRequest) -> mcp.HttpResponse
+}
+pub struct Error { pub message: str }
+
+/// Optional pkg/http integration. Loopback-only, bounded JSON-response server.
+pub fn serve(port: u16) needs { Endpoint, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Error } {
+    provide { Transport, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        http.serve_exchange(port, http.ServeOptions { max_conns: 128, config: http.Config { max_body: Endpoint.max_body_bytes() } }) catch {
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+            _ => fail Error { message: "Conflicting HTTP endpoint route" },
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BadHead { priv status: u16 }
+
+priv fn project(head: http.RequestHead, rx: [u8]) -> mcp.HttpRequest fails { BadHead } {
+    let path = std.text.from_utf8_slice(http.path_bytes(rx, head)) catch { std.Malformed { .. } => fail BadHead { status: 400 } }
+    let start = head.headers.off.to_u64()
+    let end = start + head.headers.len.to_u64()
+    let headers: Vec<mcp.HttpHeader> = []
+    // Split bytes on CRLF first so an invalid UTF-8 Origin is not mistaken for
+    // an absent header. HTTP framing/syntax is checked by pkg/http upstream.
+    let at = start
+    while at < end {
+        let line_end = at
+        while line_end < end && rx[line_end] != '\r' { line_end += 1 }
+        if line_end == at { at = line_end + 2; continue }
+        let colon = at
+        while colon < line_end && rx[colon] != ':' { colon += 1 }
+        if colon == line_end { fail BadHead { status: 400 } }
+        let name = std.text.from_utf8_slice(rx[at..colon]) catch { std.Malformed { .. } => fail BadHead { status: 400 } }
+        // Unrelated HTTP fields may legally contain opaque obs-text bytes. The
+        // MCP boundary only needs its own metadata/media/Origin header values.
+        if !needed_header(name) { at = line_end + 2; continue }
+        let left = colon + 1
+        let right = line_end
+        while left < right && (rx[left] == ' ' || rx[left] == '\t') { left += 1 }
+        while right > left && (rx[right - 1] == ' ' || rx[right - 1] == '\t') { right -= 1 }
+        let valid_utf8 = true
+        let value = std.text.from_utf8_slice(rx[left..right]) catch { std.Malformed { .. } => {
+            if origin_name(name) { fail BadHead { status: 403 } }
+            valid_utf8 = false
+            ""
+        } }
+        headers.push(mcp.HttpHeader { name, value, valid_utf8 })
+        at = line_end + 2
+    }
+    mcp.HttpRequest { method: http.method_name(head.method), path, headers }
+}
+
+priv fn origin_name(name: str) -> bool {
+    equal_header(name, "origin")
+}
+priv fn equal_header(name: str, expected: str) -> bool {
+    if name.len() != expected.len() { return false }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if byte >= 'A' && byte <= 'Z' { byte += 32 }
+        if byte != expected.byte(i) { return false }
+    }
+    true
+}
+priv fn needed_header(name: str) -> bool {
+    if origin_name(name) || equal_header(name, "accept") || equal_header(name, "content-type") || equal_header(name, "content-encoding") || equal_header(name, "mcp-protocol-version") || equal_header(name, "mcp-method") || equal_header(name, "mcp-name") { return true }
+    name.len() >= 10 && equal_header(name[..10], "mcp-param-")
+}
+
+priv fn response(reply: mcp.HttpResponse) -> http.Response {
+    let response = http.Response.bytes(reply.status, reply.body.clone())
+    for header in reply.headers { response = response.with_header(header.name, header.value) }
+    response
+}
+
+priv layer Transport: http.Exchange needs { Endpoint } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } { builder.add(.Post, Endpoint.path(), 0)? }
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let request = project(req.head, req.rx.view_of()) catch { BadHead { status } => return .Reply(response(mcp.HttpResponse { status })) }
+        if Endpoint.check_head(request) is .Some(refusal) {
+            return .Reply(response(refusal))
+        }
+        .Proceed
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let request = project(req.head, req.rx.view_of()) catch { BadHead { status } => return .Reply(response(mcp.HttpResponse { status })) }
+        let body: Vec<u8> = []
+        for byte in req.body_bytes() { body.push(byte) }
+        request.body = body
+        .Reply(response(Endpoint.handle(request)))
+    }
+}

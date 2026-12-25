@@ -54,6 +54,8 @@ checks cover the additional runner cleanup bug found and fixed in independent re
 
 ## Deferred transport scope
 
-Streamable HTTP, its authorization integration and HTTP/webhook delivery remain
-deferred. Icon fetching/rendering, host UI policy and application authorization are
+Subsequent HTTP work has started: [the HTTP checklist](http-remaining.md) records a
+runnable JSON-response server and the still-open SSE/lifecycle/security work. Full
+Streamable HTTP, its authorization integration and webhooks are not complete.
+Icon fetching/rendering, host UI policy and application authorization are
 not SDK protocol engines to add as part of this work.

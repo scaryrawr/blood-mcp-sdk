@@ -5,7 +5,8 @@ including the official **events, skills, and tasks extensions**. Uses Blood's `j
 and `yaml` packages, with a small native boundary for established JSON Schema validation,
 bounded ECMAScript regex evaluation, OpenSSL SHA-256, and concurrent stdio input reading.
 
-**Pre-alpha; not security-audited.** Streamable HTTP is intentionally excluded. This is a
+**Pre-alpha; not security-audited.** A first, JSON-response HTTP server is available;
+long-lived SSE and HTTP authorization remain in progress. This is a
 modern-protocol implementation, not a line-for-line Rust SDK port or a claim of independent
 protocol certification. There is no legacy `initialize` handshake or `ping`.
 See the [non-HTTP surface audit](docs/non-http-audit.md) for the method inventory,
@@ -26,7 +27,7 @@ validation boundaries, and remaining gaps; the feature table is not a completene
 | Skills | List/get, complete manifests, YAML frontmatter, directory reads, text/binary files, SHA-256 and origin-bound client verification |
 | Tasks | Owner-isolated lifecycle, polling, input/update, terminal-state invariants, cancellation, notifications, TTL, transactional persistence/reload |
 | Client | Typed replies, notification demultiplexing, extension opt-in, subprocess transport, request deadlines and cancellation |
-| Server I/O | Basic deterministic stdio runner and native cancellation-aware runner with idle ticks for push delivery |
+| Server I/O | Basic/native stdio runners; optional loopback JSON-response HTTP adapter (not yet long-lived SSE) |
 
 ## Build and run
 
@@ -35,6 +36,54 @@ The native reader is implemented for **Linux/macOS**; other platforms can use th
 stdio runner. Native code links the C++ standard library and, on Linux, pthreads.
 jsoncons v1.10.0 and the regexp/Unicode portion of QuickJS-ng v0.19.0 are vendored
 under [`vendor/`](vendor/README.md), with their licenses. No JavaScript evaluator is linked.
+
+### HTTP server: first working increment
+
+```sh
+blood build mcp.http_example.main -o build/http-echo
+./build/http-echo 8080
+```
+
+In another terminal:
+
+```sh
+curl -sS http://127.0.0.1:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' -H 'Mcp-Name: echo' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello HTTP"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+The example reuses the ordinary Echo handler. `mcp.HttpServer` supplies the checked,
+transport-neutral HTTP request/response boundary; `transports/http` is a separate
+`mcp_http` package integrating Blood's HTTP reactor. See
+[`examples/http/main.blood`](examples/http/main.blood) for the concrete Endpoint
+layer and persistent handler ownership, and [the HTTP checklist](docs/http-remaining.md)
+for the remaining work. Stdio-only consumers need no direct HTTP dependency.
+
+**Current scope:** POST with JSON responses, core tools/resources/prompts/completion
+and ordinary MRTR through existing handlers. Origin is checked before body buffering;
+present origins are denied unless explicitly allowlisted. Required mirrored headers,
+strict Base64 name encoding and schema-declared `Mcp-Param-*` headers are validated
+before callback dispatch. Batches, client responses, stdio cancellation notifications,
+GET/DELETE streams and protocol sessions are not supported.
+
+`HttpOptions.max_body_bytes` bounds incoming JSON (1 MiB default);
+`max_response_bytes` separately bounds encoded replies (64 MiB default), including
+Base64/envelope overhead. A 12 MiB binary-resource regression exercises replies above
+JSON-RPC's default parser limit. Replies are still buffered, not streamed; choose
+response and connection budgets appropriate to the host's memory capacity.
+
+This is **not yet full Streamable HTTP**: the JSON adapter refuses subscription/event
+streaming configurations rather than advertising unsupported delivery. Long-lived SSE,
+stream-disconnect cancellation, CORS/preflight and HTTP authorization are not done.
+The sample is loopback-only and unauthenticated. Do not expose it directly to the
+Internet. Blood's HTTP/TLS dependencies are pre-alpha and unaudited; this runner
+does not enable their TLS stack. Remote deployment needs established HTTPS termination
+and application authentication/authorization, not self-reported MCP metadata.
+
+### Stdio examples
 
 ```sh
 blood test
@@ -779,6 +828,8 @@ python3 tests/interop.py --server build/echo
 python3 tests/full_interop.py --server build/full
 python3 tests/native_stdio_lifecycle.py --server build/full
 python3 tests/io_cancellation_safety.py --sanitize
+blood build mcp.http_example.main -o build/http-echo
+python3 tests/http_interop.py --server build/http-echo
 ```
 
 The independent Python tests use compiled subprocesses and the standard library. Optional
@@ -818,7 +869,8 @@ also be run under ASan/UBSan using `tests/build_schema_driver.py --sanitize` fol
 
 ## Explicit exclusions
 
-- Streamable HTTP, OAuth/origin/header handling, and event webhooks are intentionally deferred.
+- Full streaming HTTP (SSE/lifecycle), OAuth, browser CORS and event webhooks remain
+  deferred. The JSON HTTP increment above implements Origin and mirrored-header checks.
 - Legacy initialization-based revisions and deprecated roots/sampling/logging integrations
   are not enabled automatically. Raw MRTR callbacks can handle declared legacy capabilities,
   but the SDK never executes them or opens a user-provided URL by itself.

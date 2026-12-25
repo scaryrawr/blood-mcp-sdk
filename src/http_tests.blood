@@ -1,0 +1,278 @@
+namespace mcp
+
+priv fn http_request(method: str, params: str) -> HttpRequest fails { std.json.Bad, jsonrpc.Error } {
+    let headers: Vec<HttpHeader> = [HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
+        HttpHeader { name: "MCP-Protocol-Version", value: PROTOCOL_VERSION }, HttpHeader { name: "Mcp-Method", value: method.clone() }]
+    if method == "tools/call" { headers.push(HttpHeader { name: "Mcp-Name", value: "echo" }) }
+    HttpRequest { method: "POST", path: "/mcp", headers, body: std.bytes.of_str(test_request(method, params)?) }
+}
+test "HTTP JSON endpoint serves discovery and tool calls through existing checked handlers" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        let reply = endpoint.handle(http_request("server/discover", "{}")?)
+        assert reply.status == 200
+        assert jsonrpc.parse_response_bytes(reply.body)?.decode_result<DiscoverResult>()?.supported_versions == [PROTOCOL_VERSION]
+        let reply = endpoint.handle(http_request("tools/call", r#"{"name":"echo","arguments":{"text":"hello HTTP"}}"#)?)
+        assert reply.status == 200
+        assert jsonrpc.parse_response_bytes(reply.body)?.decode_result<CallToolResult>()?.content[0] is .Text { text, .. } && text == "hello HTTP"
+    }
+}
+test "HTTP origin and method gates run before host callbacks and do not mint sessions" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions { allowed_origins: ["https://client.example"] })?
+        let request = http_request("tools/call", r#"{"name":"echo","arguments":{"text":"safe"}}"#)?
+        request.headers.push(HttpHeader { name: "Origin", value: "https://evil.example" })
+        assert endpoint.handle(request).status == 403 && endpoint.server.handler.calls == 0
+        request.headers[request.headers.len() - 1].value = "https://client.example"
+        assert endpoint.handle(request).status == 200 && endpoint.server.handler.calls == 1
+        for verb in ["GET", "DELETE", "PUT"] {
+            request.method = verb.clone()
+            assert endpoint.handle(request).status == 405 && endpoint.server.handler.calls == 1
+        }
+    }
+}
+test "HTTP missing mismatched duplicate and malformed routing headers return HeaderMismatch before invocation" {
+    provide { schema.Native } {
+        for name in ["MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"] {
+            let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+            for mode in ["missing", "wrong", "duplicate", "control"] {
+                let request = http_request("tools/call", r#"{"name":"echo","arguments":{"text":"safe"}}"#)?
+                let headers: Vec<HttpHeader> = []
+                for header in request.headers {
+                    if header.name == name {
+                        if mode != "missing" { headers.push(HttpHeader { name: name.clone(), value: if mode == "wrong" { "wrong" } else if mode == "control" { "bad\r\nvalue" } else { header.value.clone() } }) }
+                        if mode == "duplicate" { headers.push(header.clone()) }
+                    } else { headers.push(header.clone()) }
+                }
+                request.headers = headers
+                let reply = endpoint.handle(request)
+                assert reply.status == 400 && endpoint.server.handler.calls == 0
+                assert jsonrpc.parse_response_bytes(reply.body)?.error() is .Some(error) && error.code == -32020
+            }
+        }
+    }
+}
+test "HTTP media negotiation and body limits reject unsupported input" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        for value in ["application/json", "text/event-stream", "*/*", "application/json, text/event-stream;q=0"] {
+            let request = http_request("server/discover", "{}")?
+            request.headers[1].value = value.clone()
+            assert endpoint.handle(request).status == 406
+        }
+        let request = http_request("server/discover", "{}")?
+        request.headers[0].value = "text/plain"
+        assert endpoint.handle(request).status == 415
+        let small = HttpServer.new(test_server(), HttpOptions { max_body_bytes: 32 })?
+        assert small.handle(http_request("server/discover", "{}")?).status == 413
+    }
+}
+test "HTTP rejects batches responses cancellation and duplicate body fields without callback exposure" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        for raw in ["[]", r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#] {
+            let request = http_request("server/discover", "{}")?
+            request.body = std.bytes.of_str(raw)
+            assert endpoint.handle(request).status == 400 && endpoint.server.handler.notifications == 0
+        }
+        let request = http_request("tools/call", r#"{"name":"echo","arguments":{"text":"first","text":"second"}}"#)?
+        assert endpoint.handle(request).status == 400 && endpoint.server.handler.calls == 0
+    }
+}
+test "HTTP supports case insensitive field names and strict base64 mirrored names" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        let request = http_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
+        request.headers[2].name = "mcp-protocol-version"
+        request.headers[3].name = "MCP-METHOD"
+        request.headers[4].value = "=?base64?ZWNobw==?="
+        assert endpoint.handle(request).status == 200
+        for raw in ["=?base64?!!!!?=", "=?base64?/w==?=", " echo ", "=?base64?ZWNobw?=", "=?base64?="] {
+            request.headers[4].value = raw.clone()
+            let reply = endpoint.handle(request)
+            assert reply.status == 400 && jsonrpc.parse_response_bytes(reply.body)?.error() is .Some(error) && error.code == -32020
+        }
+    }
+}
+
+priv fn http_mirror_endpoint(schema_text: str) -> HttpServer<PayloadHandler> fails { jsonrpc.RpcError, std.json.Bad } {
+    let server = Server.new(Implementation { name: "http-mirrors", version: "1" }, Features { tools: true },
+        PayloadHandler { tools: [Tool { name: "echo", input_schema: std.json.Value.parse(schema_text)? }] })
+    HttpServer.new(move server, HttpOptions {})?
+}
+test "HTTP custom parameter mirrors require exact decoded strings and reject absence or duplicates" {
+    provide { schema.Native } {
+        let endpoint = http_mirror_endpoint(r#"{"type":"object","properties":{"text":{"type":"string","x-mcp-header":"Text"}}}"#)?
+        let request = http_request("tools/call", r#"{"name":"echo","arguments":{"text":"世界"}}"#)?
+        assert endpoint.handle(request).status == 400
+        request.headers.push(HttpHeader { name: "mCp-PaRaM-tExT", value: "=?base64?5LiW55WM?=" })
+        assert endpoint.handle(request).status == 200
+        request.headers.push(HttpHeader { name: "Mcp-Param-Text", value: "=?base64?5LiW55WM?=" })
+        assert endpoint.handle(request).status == 400
+    }
+}
+test "HTTP nested integer and boolean mirrors compare exact safe values and omit null or absent parameters" {
+    provide { schema.Native } {
+        let endpoint = http_mirror_endpoint(r#"{"type":"object","properties":{"nested":{"type":"object","properties":{"n":{"type":"integer","x-mcp-header":"N"},"b":{"type":"boolean","x-mcp-header":"B"}}}}}"#)?
+        let request = http_request("tools/call", r#"{"name":"echo","arguments":{"nested":{"n":42.0,"b":false}}}"#)?
+        request.headers.push(HttpHeader { name: "Mcp-Param-N", value: "42" })
+        request.headers.push(HttpHeader { name: "Mcp-Param-B", value: "false" })
+        assert endpoint.handle(request).status == 200
+        request.headers[request.headers.len() - 2].value = "42.00000000000000000000000001"
+        assert endpoint.handle(request).status == 400
+        let absent = http_request("tools/call", r#"{"name":"echo","arguments":{}}"#)?
+        assert endpoint.handle(absent).status == 200
+        absent.headers.push(HttpHeader { name: "Mcp-Param-N", value: "42" })
+        assert endpoint.handle(absent).status == 400
+        let unsafe = http_request("tools/call", r#"{"name":"echo","arguments":{"nested":{"n":9007199254740992}}}"#)?
+        unsafe.headers.push(HttpHeader { name: "Mcp-Param-N", value: "9007199254740992" })
+        assert endpoint.handle(unsafe).status == 400
+    }
+}
+test "HTTP rejects invalid or unreachable schema header annotations but ignores literal application data" {
+    provide { schema.Native } {
+        for raw in [r#"{"type":"object","x-mcp-header":"Root"}"#,
+            r#"{"type":"object","properties":{"x":{"type":"number","x-mcp-header":"N"}}}"#,
+            r#"{"type":"object","properties":{"x":{"type":"string","x-mcp-header":""}}}"#,
+            r#"{"type":"object","properties":{"x":{"type":"string","x-mcp-header":"bad key"}}}"#,
+            r#"{"type":"object","properties":{"x":{"type":"string","x-mcp-header":"N"},"y":{"type":"boolean","x-mcp-header":"n"}}}"#,
+            r#"{"type":"object","oneOf":[{"properties":{"x":{"type":"string","x-mcp-header":"N"}}}]}"#] {
+            let endpoint = http_mirror_endpoint(raw)?
+            assert endpoint.handle(http_request("tools/list", "{}")?).status == 500
+        }
+        let endpoint = http_mirror_endpoint(r#"{"type":"object","properties":{"text":{"const":{"x-mcp-header":"literal data"}}}}"#)?
+        assert endpoint.handle(http_request("tools/list", "{}")?).status == 200
+    }
+}
+test "HTTP valid application notifications receive bodyless 202 and origin checks cannot be bypassed with duplicates" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions { allowed_origins: ["https://client.example"] })?
+        let request = http_request("server/discover", "{}")?
+        request.body = std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/example"}"#)
+        let reply = endpoint.handle(request)
+        assert reply.status == 202 && reply.body.is_empty() && endpoint.server.handler.notifications == 1
+        request.headers.push(HttpHeader { name: "Origin", value: "https://client.example" })
+        request.headers.push(HttpHeader { name: "origin", value: "https://evil.example" })
+        assert endpoint.handle(request).status == 403 && endpoint.server.handler.notifications == 1
+    }
+}
+test "HTTP maps unsupported version and method errors and refuses unimplemented streaming without state" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        let request = http_request("not/a/method", "{}")?
+        assert endpoint.handle(request).status == 404
+        let request = http_request("server/discover", "{}")?
+        let text = std.text.from_utf8(request.body)?
+        request.body = std.bytes.of_str(text.replace(PROTOCOL_VERSION, "1900-01-01"))
+        request.headers[2].value = "1900-01-01"
+        let reply = endpoint.handle(request)
+        assert reply.status == 400 && jsonrpc.parse_response_bytes(reply.body)?.error() is .Some(error) && error.code == -32022
+        assert endpoint.handle(http_request("subscriptions/listen", r#"{"notifications":{}}"#)?).status == 404
+        assert endpoint.server.subscription_count() == 0
+        assert (try HttpServer.new(boundary_server()?, HttpOptions {})).is_err()
+    }
+}
+
+test "HTTP disabled streaming methods still validate unsupported versions before method dispatch" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        for method in ["subscriptions/listen", "events/stream"] {
+            let request = http_request(method, r#"{"notifications":{},"name":"changed"}"#)?
+            let text = std.text.from_utf8(request.body)?
+            request.body = std.bytes.of_str(text.replace(PROTOCOL_VERSION, "1900-01-01"))
+            request.headers[2].value = "1900-01-01"
+            let reply = endpoint.handle(request)
+            assert reply.status == 400
+            let error = jsonrpc.parse_response_bytes(reply.body)?.error()
+            assert error is .Some(error) && error.code == -32022 && error.data.is_some()
+        }
+    }
+}
+test "HTTP disabled tools do not preflight malformed catalogs before method not found" {
+    provide { schema.Native } {
+        let server = Server.new(Implementation { name: "disabled", version: "1" }, Features {}, PayloadHandler {
+            tools: [Tool { name: "echo", input_schema: std.json.Value.parse(r#"{"type":"object","x-mcp-header":"bad root"}"#)? }],
+        })
+        let endpoint = HttpServer.new(move server, HttpOptions {})?
+        for method in ["tools/list", "tools/call"] {
+            let reply = endpoint.handle(http_request(method, r#"{"name":"echo","arguments":{}}"#)?)
+            assert reply.status == 404
+            assert jsonrpc.parse_response_bytes(reply.body)?.error() is .Some(error) && error.code == -32601
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn http_mirror_select_without_allocating(params: std.json.Value, path: Vec<str>) -> bool {
+    http_mirror_value(params, path) is .Some(value) && value.is_str()
+}
+test "HTTP mirror selection borrows nested values without copying large unrelated arguments" {
+    let text = "x"
+    for _i in 0..18 { text.push(text.clone()) }
+    let nested = control_field(empty_object(), "selected", .Some(.Str("value")))
+    let arguments = control_field(control_field(empty_object(), "nested", .Some(nested)), "unrelated", .Some(.Str(text)))
+    let params = control_field(empty_object(), "arguments", .Some(arguments))
+    let path: Vec<str> = ["nested", "selected"]
+    for _i in 0..256 { assert http_mirror_select_without_allocating(params, path) }
+    let missing: Vec<str> = ["nested", "absent"]
+    assert http_mirror_value(params, missing).is_none()
+}
+test "HTTP invalid UTF8 routing headers retain structured mismatch errors" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions {})?
+        for name in ["Mcp-Name", "Mcp-Method", "MCP-Protocol-Version"] {
+            let request = http_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
+            for header in mut request.headers { if header.name == name { header.value = ""; header.valid_utf8 = false } }
+            let reply = endpoint.handle(request)
+            assert reply.status == 400
+            assert jsonrpc.parse_response_bytes(reply.body)?.error() is .Some(error) && error.code == -32020
+        }
+    }
+}
+test "HTTP specific tool preflight requires no native schema evaluation" {
+    // No schema.Native provider: only bounded tree/annotation work belongs here.
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"x":{"type":"string","x-mcp-header":"X"}}}"#)?
+    let mirrors = http_tool_mirrors(Tool { name: "echo", input_schema: schema })?
+    assert mirrors.len() == 1 && mirrors[0].name == "X"
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"x":{"type":"string"}}}"#)?
+    assert http_tool_mirrors(Tool { name: "echo", input_schema: schema })?.is_empty()
+}
+
+priv struct HttpLargeResource { priv result: ReadResourceResult }
+impl Handler for HttpLargeResource {
+    fn list_tools(_h: Self) -> Vec<Tool> { [] }
+    fn call_tool(mut _h: Self, _name: str, _args: std.json.Value) -> CallToolResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+    fn list_resources(_h: Self) -> Vec<Resource> { [] }
+    fn read_resource(mut h: Self, _uri: str) -> ReadResourceResult fails { jsonrpc.RpcError } { h.result.clone() }
+    fn list_prompts(_h: Self) -> Vec<Prompt> { [] }
+    fn get_prompt(mut _h: Self, _name: str, _args: std.json.Value) -> GetPromptResult fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.method_not_found() }
+}
+test "HTTP binary resource responses preserve bodies above default JSON RPC parser limit" {
+    provide { schema.Native } {
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(12_582_912)
+        for _i in 0..12_582_912 { bytes.push(255) }
+        let result = ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {},
+            contents: [ResourceContents.from_bytes("memory://large", bytes, "application/octet-stream")] }
+        let server = Server.new(Implementation { name: "large-http", version: "1" }, Features { resources: true }, HttpLargeResource { result })
+        let endpoint = HttpServer.new(move server, HttpOptions {})?
+        let request = http_request("resources/read", r#"{"uri":"memory://large"}"#)?
+        request.headers.push(HttpHeader { name: "Mcp-Name", value: "memory://large" })
+        let reply = endpoint.handle(request)
+        assert reply.status == 200 && reply.body.len() > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES
+        let parsed = jsonrpc.parse_response_view_with(reply.body, jsonrpc.Options { max_payload_bytes: 24_000_000 })?
+        let decoded = parsed.decode_result<ReadResourceResult>()?.contents[0].bytes()?
+        assert decoded.len() == bytes.len() && decoded[0] == 255 && decoded[decoded.len() - 1] == 255
+    }
+}
+test "HTTP configured response limits reject oversized replies explicitly" {
+    provide { schema.Native } {
+        let endpoint = HttpServer.new(test_server(), HttpOptions { max_response_bytes: 32 })?
+        let reply = endpoint.handle(http_request("server/discover", "{}")?)
+        assert reply.status == 500
+        let error = jsonrpc.parse_response_bytes(reply.body)?.error()
+        assert error is .Some(error) && error.code == -32603 && error.message.contains("configured HTTP response limit")
+        assert (try HttpServer.new(test_server(), HttpOptions { max_response_bytes: 0 })).is_err()
+    }
+}
