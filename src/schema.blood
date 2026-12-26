@@ -172,9 +172,9 @@ priv fn add_pattern(mut p: Program, text: str) fails { Error } {
         p.patterns.insert(text.clone(), id)
     }
 }
-priv fn nonnegative(v: std.json.Value) -> bool {
+priv fn nonnegative(v: std.json.Value) -> bool fails { Error } {
     if !v.is_number() { return false }
-    let n = decimal(v.encode())
+    let n = decimal(v.encode())?
     !n.negative && n.exponent >= 0
 }
 priv fn strings(v: std.json.Value, unique: bool) -> bool {
@@ -198,10 +198,11 @@ priv fn shapes(mut p: Program, v: std.json.Value, d: u8) fails { Error } {
             good = x.is_str()
             if (key == "$$anchor" || key == "$$dynamicAnchor") && good { good = anchor_name(string(x)) }
         }
-        else if one_of(key, ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]) || d >= 19 && one_of(key, ["minContains", "maxContains"]) { good = nonnegative(x) }
+        else if one_of(key, ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]) || d >= 19 && one_of(key, ["minContains", "maxContains"]) { good = nonnegative(x)? }
         else if one_of(key, ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]) {
             good = x.is_number()
-            if key == "multipleOf" && good { good = compare_numbers(x, std.json.Value.from_u64(0)) > 0 }
+            if good { let _ = decimal(x.encode())? }
+            if key == "multipleOf" && good { good = compare_numbers(x, std.json.Value.from_u64(0))? > 0 }
         }
         else if one_of(key, ["uniqueItems", "readOnly", "writeOnly", "deprecated"]) || d == 19 && key == "$$recursiveAnchor" { good = x.is_bool() }
         else if key == "type" {
@@ -391,32 +392,42 @@ priv fn compile(schema: std.json.Value) -> Program fails { Error } {
     }
     p
 }
-priv struct Decimal { negative: bool, digits: str, exponent: i64 }
-priv fn decimal(text: str) -> Decimal {
+priv struct Decimal { negative: bool, digits: str, exponent: i64, magnitude: i64 }
+priv fn exponent_add(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_add(b) catch { std.Overflow { .. } => fail Error { message: "JSON Schema numeric exponent limit exceeded" } }
+}
+priv fn exponent_sub(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_sub(b) catch { std.Overflow { .. } => fail Error { message: "JSON Schema numeric exponent limit exceeded" } }
+}
+priv fn decimal(text: str) -> Decimal fails { Error } {
     let negative = text.starts_with("-")
     let e = text.find("e") ?? (text.find("E") ?? text.len())
     let exponent_text = if e < text.len() { text[e + 1..].clone() } else { "0" }
     if exponent_text.starts_with("+") { exponent_text = exponent_text[1..].clone() }
-    let exponent: i64 = std.num.parse_i64(exponent_text) ?? (if exponent_text.starts_with("-") { -1_000_000_000 } else { 1_000_000_000 })
+    let exponent: i64 = std.num.parse_i64(exponent_text) catch {
+        std.Malformed { .. } => fail Error { message: "Invalid JSON Schema numeric exponent" },
+        std.Overflow { .. } => fail Error { message: "JSON Schema numeric exponent limit exceeded" },
+    }
     let dot = text[..e].find(".") ?? e
-    if dot < e { exponent -= (e - dot - 1).to_i64() }
+    if dot < e { exponent = exponent_sub(exponent, (e - dot - 1).to_i64())? }
     let digits = text[..e].clone().replace(".", "").replace("-", "")
     let start: u64 = 0
     while start < digits.len() && digits.byte(start) == 48 { start += 1 }
     let end = digits.len()
     while end > start && digits.byte(end - 1) == 48 { end -= 1
-        exponent += 1 }
-    if start == end { return Decimal { negative: false, digits: "0", exponent: 0 } }
-    Decimal { negative, digits: digits[start..end].clone(), exponent }
+        exponent = exponent_add(exponent, 1)? }
+    if start == end { return Decimal { negative: false, digits: "0", exponent: 0, magnitude: 1 } }
+    let magnitude = exponent_add((end - start).to_i64(), exponent)?
+    Decimal { negative, digits: digits[start..end].clone(), exponent, magnitude }
 }
-priv fn compare_numbers(a: std.json.Value, b: std.json.Value) -> i8 {
-    let x = decimal(a.encode())
-    let y = decimal(b.encode())
+priv fn compare_numbers(a: std.json.Value, b: std.json.Value) -> i8 fails { Error } {
+    let x = decimal(a.encode())?
+    let y = decimal(b.encode())?
     if x.digits == "0" && y.digits == "0" { return 0 }
     if x.negative != y.negative { return if x.negative { -1 } else { 1 } }
     let direction: i8 = if x.negative { -1 } else { 1 }
-    let length_x = x.digits.len().to_i64() + x.exponent
-    let length_y = y.digits.len().to_i64() + y.exponent
+    let length_x = x.magnitude
+    let length_y = y.magnitude
     if x.digits == "0" { return -direction }
     if y.digits == "0" { return direction }
     if length_x != length_y { return if length_x < length_y { -direction } else { direction } }
@@ -449,11 +460,11 @@ priv fn subtract_digits(a: str, b: str) -> str fails { Error } {
     text.to_str() catch { std.Malformed { .. } => fail Error { message: "Invalid decimal encoding" } }
 }
 priv fn multiple(a: std.json.Value, b: std.json.Value, mut budget: Budget) -> bool fails { Error } {
-    let x = decimal(a.encode())
-    let y = decimal(b.encode())
+    let x = decimal(a.encode())?
+    let y = decimal(b.encode())?
     if x.digits == "0" { return true }
     if x.exponent < y.exponent { return false }
-    let zeros = (x.exponent - y.exponent).to_u64()
+    let zeros = exponent_sub(x.exponent, y.exponent)?.to_u64()
     charge(mut budget, zeros)?
     let remainder = "0"
     for i in 0..x.digits.len() + zeros {
@@ -474,7 +485,7 @@ priv fn multiple(a: std.json.Value, b: std.json.Value, mut budget: Budget) -> bo
 priv fn equal_at(a: std.json.Value, b: std.json.Value, depth: u64, mut budget: Budget) -> bool fails { Error } {
     charge(mut budget, 1)?
     if depth >= 192 { invalid("JSON Schema equality depth budget exceeded")? }
-    if a.is_number() && b.is_number() { return compare_numbers(a, b) == 0 }
+    if a.is_number() && b.is_number() { return compare_numbers(a, b)? == 0 }
     if a is .List(xs) {
         let .List(ys) = b else { return false }
         if xs.len() != ys.len() { return false }
@@ -492,11 +503,11 @@ priv fn equal_at(a: std.json.Value, b: std.json.Value, depth: u64, mut budget: B
 priv fn equal(a: std.json.Value, b: std.json.Value, mut budget: Budget) -> bool fails { Error } {
     equal_at(a, b, 0, mut budget)?
 }
-priv fn is_type(value: std.json.Value, name: str) -> bool {
+priv fn is_type(value: std.json.Value, name: str) -> bool fails { Error } {
     match name {
         "null" => value.is_null(), "boolean" => value.is_bool(), "object" => value.is_object(),
         "array" => value.is_array(), "number" => value.is_number(), "string" => value.is_str(),
-        "integer" => value.is_number() && decimal(value.encode()).exponent >= 0,
+        "integer" => value.is_number() && decimal(value.encode())?.exponent >= 0,
         _ => false,
     }
 }
@@ -544,8 +555,8 @@ priv fn evaluate(p: Program, id: u64, value: std.json.Value, scope: Vec<u64>, mu
     if has(s, "type") {
         let constraint = field(s, "type")
         let yes = false
-        if constraint is .Str(name) { yes = is_type(value, name) }
-        else if constraint is .List(names) { for name in names.view_of() { if is_type(value, string(name)) { yes = true } } }
+        if constraint is .Str(name) { yes = is_type(value, name)? }
+        else if constraint is .List(names) { for name in names.view_of() { if is_type(value, string(name))? { yes = true } } }
         if !yes { return mismatch() }
     }
     if has(s, "const") && !equal(value, field(s, "const"), mut budget)? { return mismatch() }
@@ -580,7 +591,7 @@ priv fn evaluate(p: Program, id: u64, value: std.json.Value, scope: Vec<u64>, mu
     if value.is_number() {
         for keyword in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
             if has(s, keyword) {
-                let c = compare_numbers(value, field(s, keyword))
+                let c = compare_numbers(value, field(s, keyword))?
                 if keyword == "minimum" && c < 0 || keyword == "maximum" && c > 0 || keyword == "exclusiveMinimum" && c <= 0 || keyword == "exclusiveMaximum" && c >= 0 { return mismatch() }
             }
         }

@@ -150,3 +150,95 @@ test "pure schema ingress bounds literal JSON structural depth and recovers" {
     assert (try validate(.Bool(true), nested_json(65))).is_err()
     assert validate(.Bool(true), .Null)?
 }
+
+test "pure schema extreme numeric exponents raise typed errors and recover" {
+    let positive = std.json.Value.parse(r#"{"minimum":0}"#)?
+    for text in ["1e9223372036854775807", "1.0e-9223372036854775808",
+        "10e9223372036854775807", "12e9223372036854775806",
+        "1e9223372036854775808", "1e-9223372036854775809"] {
+        let number = std.json.Value.parse(text)?
+        let result = try validate(positive, number)
+        assert result is .Err(error) && error.message.contains("exponent")
+        check(positive)?
+        assert validate(positive, std.json.Value.from_i64(1))?
+    }
+    for text in [r#"{"minimum":1e9223372036854775807}"#,
+        r#"{"minLength":1.0e-9223372036854775808}"#] {
+        let result = try check(std.json.Value.parse(text)?)
+        assert result is .Err(error) && error.message.contains("exponent")
+        check(.Bool(true))?
+    }
+}
+
+test "pure schema numeric exponent boundaries preserve equality and divisibility" {
+    let positive = std.json.Value.parse(r#"{"minimum":0}"#)?
+    for text in ["1e9223372036854775806", "1e-9223372036854775808"] {
+        let number = std.json.Value.parse(text)?
+        assert validate(positive, number)?
+        let constant = std.json.object()
+        constant.push("const", number)
+        assert validate(constant.finish(), number)?
+        let divisor = std.json.object()
+        divisor.push("multipleOf", number)
+        assert validate(divisor.finish(), number)?
+    }
+    let constant = std.json.Value.parse(r#"{"const":1e-9223372036854775808}"#)?
+    assert validate(constant, std.json.Value.parse("0.1e-9223372036854775807")?)?
+    let constant = std.json.Value.parse(r#"{"const":1e9223372036854775806}"#)?
+    assert validate(constant, std.json.Value.parse("10e9223372036854775805")?)?
+
+    let divisor = std.json.Value.parse(r#"{"multipleOf":1e-9223372036854775808}"#)?
+    let result = try validate(divisor, std.json.Value.parse("1e9223372036854775806")?)
+    assert result is .Err(error) && error.message.contains("exponent")
+    let constant = std.json.Value.parse(r#"{"const":1e9223372036854775807}"#)?
+    let result = try validate(constant, std.json.Value.parse("1e9223372036854775807")?)
+    assert result is .Err(error) && error.message.contains("exponent")
+    let result = try validate(std.json.Value.parse(r#"{"type":"integer"}"#)?, std.json.Value.parse("1e9223372036854775807")?)
+    assert result is .Err(error) && error.message.contains("exponent")
+    check(positive)?
+    assert validate(positive, std.json.Value.from_i64(1))?
+}
+
+test "pure regex lookbehind evaluates greedy captures backwards" {
+    let pattern = ecma.compile(r"^abc(?<=([ab]+)([bc]+))\1$")?
+    assert ecma.matches(pattern, "abca")?
+    assert !ecma.matches(pattern, "abcab")?
+    let schema = std.json.Value.parse(r#"{"pattern":"^abc(?<=([ab]+)([bc]+))\\1$"}"#)?
+    assert validate(schema, .Str("abca"))?
+    assert !validate(schema, .Str("abcab"))?
+    let lazy = ecma.compile(r"^abc(?<=([ab]+?)([bc]+?))\1$")?
+    assert ecma.matches(lazy, "abcb")?
+    assert !ecma.matches(lazy, "abca")?
+    let repeated = ecma.compile(r"^ab(?<=((a|b)+))\2$")?
+    assert ecma.matches(repeated, "aba")?
+    assert !ecma.matches(repeated, "abb")?
+    let alternative = ecma.compile(r"^a(?<=((a)|(a))+)\2$")?
+    assert ecma.matches(alternative, "aa")?
+    assert !ecma.matches(alternative, "a")?
+}
+
+test "pure regex lookbehind backreferences follow backward evaluation order" {
+    let left = ecma.compile(r"^aab(?<=\1(a+)b)\1$")?
+    assert ecma.matches(left, "aaba")?
+    assert !ecma.matches(left, "aabaa")?
+    let right = ecma.compile(r"^aab(?<=(a+)\1b)\1$")?
+    assert ecma.matches(right, "aabaa")?
+    assert !ecma.matches(right, "aaba")?
+    let named = ecma.compile(r"^aab(?<=\k<word>(?<word>a+)b)\k<word>$")?
+    assert ecma.matches(named, "aaba")?
+    assert !ecma.matches(named, "aabaa")?
+    let unicode = ecma.compile(r"^😀猫(?<=(😀)(猫))\1$")?
+    assert ecma.matches(unicode, "😀猫😀")?
+    assert !ecma.matches(unicode, "😀猫猫")?
+}
+
+test "pure regex nested lookaround fixes its own direction and negative captures" {
+    let ahead = ecma.compile(r"^ab(?<=(a)(?=b)b)\1$")?
+    assert ecma.matches(ahead, "aba")?
+    assert !ecma.matches(ahead, "abb")?
+    assert ecma.matches(ecma.compile(r"^abc(?<=a(?<=a)bc)$")?, "abc")?
+    assert ecma.matches(ecma.compile(r"^ab(?=c(?<=abc))c$")?, "abc")?
+    assert !ecma.matches(ecma.compile(r"^ab(?=c(?<=abc))c$")?, "abd")?
+    assert ecma.matches(ecma.compile(r"^adc(?<!([ab]+)([bc]+))\1$")?, "adc")?
+    assert !ecma.matches(ecma.compile(r"^abc(?<!([ab]+)([bc]+))\1$")?, "abc")?
+}

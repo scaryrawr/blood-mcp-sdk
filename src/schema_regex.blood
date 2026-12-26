@@ -27,6 +27,7 @@ pub struct Pattern {
 }
 priv struct Parser { text: str, at: u64 = 0, depth: u64 = 0, pattern: Pattern = Pattern {} }
 priv struct State { at: u64, starts: Vec<u64>, ends: Vec<u64> }
+priv struct RepeatFrame { state: State, count: u64, exit: bool = false }
 @derive(Copy)
 priv struct Work { steps: u64 = 0, states: u64 = 0, memory: u64 = 0 }
 
@@ -362,77 +363,88 @@ priv fn atom_matches(p: Pattern, id: u64, c: u32, text: str) -> bool {
     if a.kind == 11 { for child in a.children { if atom_matches(p, child, c, text) { yes = true } } }
     if a.negate { !yes } else { yes }
 }
-priv fn push(mut out: Vec<State>, move s: State, mut work: Work) fails { mcp.schema.Error } {
+priv fn reserve(s: State, mut work: Work) fails { mcp.schema.Error } {
     charge(mut work, 1)?
     work.states += 1
     let memory = 128 + s.starts.len() * 32
     if work.states > 300_000 || memory > 64_000_000 - work.memory { fail mcp.schema.Error { message: "ECMAScript regex state memory budget exceeded" } }
     work.memory += memory
+}
+priv fn push(mut out: Vec<State>, move s: State, mut work: Work) fails { mcp.schema.Error } {
+    reserve(s, mut work)?
     out.push(move s)
 }
-priv fn run(p: Pattern, id: u64, text: str, chars: Vec<u32>, offsets: Vec<u64>, state: State, mut work: Work, depth: u64) -> Vec<State> fails { mcp.schema.Error } {
+priv fn push_repeat(mut pending: Vec<RepeatFrame>, move frame: RepeatFrame, mut work: Work) fails { mcp.schema.Error } {
+    reserve(frame.state, mut work)?
+    pending.push(move frame)
+}
+priv fn run(p: Pattern, id: u64, text: str, chars: Vec<u32>, offsets: Vec<u64>, state: State, mut work: Work, depth: u64, backwards: bool) -> Vec<State> fails { mcp.schema.Error } {
     charge(mut work, 1)?
     if depth > 512 { fail mcp.schema.Error { message: "ECMAScript regex execution depth budget exceeded" } }
     let a = p.nodes[id]
     let out: Vec<State> = []
     if a.kind == 6 {
         let current: Vec<State> = [state.clone()]
-        for child in a.children {
+        for i in 0..a.children.len() {
+            let child = a.children[if backwards { a.children.len() - 1 - i } else { i }]
             let next: Vec<State> = []
-            for s in current { for result in run(p, child, text, chars, offsets, s, mut work, depth + 1)? { push(mut next, result.clone(), mut work)? } }
+            for s in current { for result in run(p, child, text, chars, offsets, s, mut work, depth + 1, backwards)? { push(mut next, result.clone(), mut work)? } }
             current = move next
             if current.is_empty() { break }
         }
         return current
     }
     if a.kind == 13 {
-        for child in a.children { for s in run(p, child, text, chars, offsets, state, mut work, depth + 1)? { push(mut out, s.clone(), mut work)? } }
+        for child in a.children { for s in run(p, child, text, chars, offsets, state, mut work, depth + 1, backwards)? { push(mut out, s.clone(), mut work)? } }
         return out
     }
     if a.kind == 7 {
-        let current: Vec<State> = [state.clone()]
-        let count: u64 = 0
-        loop {
-            if count >= a.min { for s in current { push(mut out, s.clone(), mut work)? } }
-            if count >= a.max || current.is_empty() { break }
-            let next: Vec<State> = []
-            for s in current {
-                let clean = s.clone()
-                for capture in p.nodes[a.children[0]].captures {
-                    clean.starts[capture] = std.u64.MAX
-                    clean.ends[capture] = std.u64.MAX
-                }
-                for result in run(p, a.children[0], text, chars, offsets, clean, mut work, depth + 1)? {
-                    if result.at != s.at || count < a.min { push(mut next, result.clone(), mut work)? }
-                    else if count + 1 >= a.min { push(mut out, result.clone(), mut work)? }
-                }
+        // Explicit depth-first continuation frames preserve greedy/lazy and alternative priority
+        // without growing the native stack once per repetition.
+        let pending: Vec<RepeatFrame> = []
+        push_repeat(mut pending, RepeatFrame { state: state.clone(), count: 0 }, mut work)?
+        while !pending.is_empty() {
+            let frame = pending.pop() catch { NotFound => fail mcp.schema.Error { message: "Missing regex repetition frame" } }
+            if frame.exit {
+                push(mut out, move frame.state, mut work)?
+                continue
             }
-            current = move next
-            count += 1
+            if frame.count >= a.min {
+                if a.lazy { push(mut out, frame.state.clone(), mut work)? }
+                else { push_repeat(mut pending, RepeatFrame { state: frame.state.clone(), count: frame.count, exit: true }, mut work)? }
+            }
+            if frame.count >= a.max { continue }
+            let clean = frame.state.clone()
+            for capture in p.nodes[a.children[0]].captures {
+                clean.starts[capture] = std.u64.MAX
+                clean.ends[capture] = std.u64.MAX
+            }
+            let results = run(p, a.children[0], text, chars, offsets, clean, mut work, depth + 1, backwards)?
+            for i in 0..results.len() {
+                let result = results[results.len() - 1 - i]
+                if result.at == frame.state.at && frame.count >= a.min { continue }
+                push_repeat(mut pending, RepeatFrame { state: result.clone(), count: frame.count + 1 }, mut work)?
+            }
         }
-        if !a.lazy { out.reverse() }
         return out
     }
     if a.kind == 8 {
         let s = state.clone()
-        s.starts[a.group] = state.at
-        for result in run(p, a.children[0], text, chars, offsets, s, mut work, depth + 1)? {
+        if backwards { s.ends[a.group] = state.at
+            s.starts[a.group] = std.u64.MAX }
+        else { s.starts[a.group] = state.at
+            s.ends[a.group] = std.u64.MAX }
+        for result in run(p, a.children[0], text, chars, offsets, s, mut work, depth + 1, backwards)? {
             let r = result.clone()
-            r.ends[a.group] = result.at
+            if backwards { r.starts[a.group] = result.at } else { r.ends[a.group] = result.at }
             push(mut out, move r, mut work)?
         }
         return out
     }
     if a.kind == 9 || a.kind == 12 {
-        let results: Vec<State> = []
-        if a.kind == 9 { results = run(p, a.children[0], text, chars, offsets, state, mut work, depth + 1)? }
-        else {
-            for start in 0..=state.at {
-                let s = state.clone()
-                s.at = start
-                for r in run(p, a.children[0], text, chars, offsets, s, mut work, depth + 1)? { if r.at == state.at { push(mut results, r.clone(), mut work)? } }
-            }
-        }
+        // Lookahead always executes forwards; lookbehind always executes backwards,
+        // including when either assertion is nested inside the other.
+        let results = run(p, a.children[0], text, chars, offsets, state, mut work, depth + 1, a.kind == 12)?
         if a.negate { if results.is_empty() { push(mut out, state.clone(), mut work)? } }
         else if !results.is_empty() { let s = results[0].clone()
             s.at = state.at
@@ -442,11 +454,12 @@ priv fn run(p: Pattern, id: u64, text: str, chars: Vec<u32>, offsets: Vec<u64>, 
     let s = state.clone()
     let yes = false
     if a.kind == 1 || a.kind == 11 || a.kind == 2 {
-        if s.at < chars.len() {
-            let c = chars[s.at]
+        if backwards && s.at > 0 || !backwards && s.at < chars.len() {
+            let index = if backwards { s.at - 1 } else { s.at }
+            let c = chars[index]
             yes = if a.kind == 2 { c != 10 && c != 13 && c != 8232 && c != 8233 }
-                else { atom_matches(p, id, c, text[offsets[s.at]..offsets[s.at + 1]]) }
-            if yes { s.at += 1 }
+                else { atom_matches(p, id, c, text[offsets[index]..offsets[index + 1]]) }
+            if yes { if backwards { s.at -= 1 } else { s.at += 1 } }
         }
     } else if a.kind == 3 { yes = s.at == 0 }
     else if a.kind == 4 { yes = s.at == chars.len() }
@@ -458,12 +471,17 @@ priv fn run(p: Pattern, id: u64, text: str, chars: Vec<u32>, offsets: Vec<u64>, 
         let start = s.starts[a.group]
         let end = s.ends[a.group]
         if start == std.u64.MAX || end == std.u64.MAX { yes = true }
-        else if end - start <= chars.len() - s.at {
-            yes = true
-            for i in 0..end - start { charge(mut work, 1)?
-                if chars[start + i] != chars[s.at + i] { yes = false
-                    break } }
-            if yes { s.at += end - start }
+        else {
+            let length = end - start
+            let available = if backwards { s.at } else { chars.len() - s.at }
+            if length <= available {
+                let from = if backwards { s.at - length } else { s.at }
+                yes = true
+                for i in 0..length { charge(mut work, 1)?
+                    if chars[start + i] != chars[from + i] { yes = false
+                        break } }
+                if yes { if backwards { s.at -= length } else { s.at += length } }
+            }
         }
     }
     if yes { push(mut out, move s, mut work)? }
@@ -482,7 +500,7 @@ pub fn matches_with_budget(p: Pattern, text: str, mut steps: u64) -> bool fails 
     let work = Work { steps, memory: p.memory + text.len() + (chars.len() + 1) * 24 }
     for start in 0..=chars.len() {
         let s = State { at: start, starts: Vec.filled(p.groups + 1, std.u64.MAX), ends: Vec.filled(p.groups + 1, std.u64.MAX) }
-        if !run(p, p.root, text, chars, offsets, s, mut work, 0)?.is_empty() {
+        if !run(p, p.root, text, chars, offsets, s, mut work, 0, false)?.is_empty() {
             steps = work.steps
             return true
         }
