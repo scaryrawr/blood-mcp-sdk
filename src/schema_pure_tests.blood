@@ -41,6 +41,28 @@ test "pure schemas enforce regex Unicode syntax and ignore literal schema-like d
     assert ecma.matches(ecma.compile(r"^\s$")?, "\u{feff}")?
 }
 
+test "pure regex Unicode identity escapes reject scalars without narrowing" {
+    for literal in ["é", "ñ", "ĩ", "💩"] {
+        assert (try ecma.compile("\\$literal")).is_err()
+        assert (try ecma.compile("[\\$literal]")).is_err()
+        let schema = std.json.object()
+        schema.push("pattern", .Str("\\$literal"))
+        let value = schema.finish()
+        let result = try check(value)
+        assert result is .Err(error) && error.message.contains("ECMAScript")
+        let result = try validate(value, .Str(literal.clone()))
+        assert result is .Err(error) && error.message.contains("ECMAScript")
+    }
+    for literal in ["^", "$", "\\", ".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|", "/"] {
+        assert ecma.matches(ecma.compile("^\\${literal}$$")?, literal)?
+    }
+    assert ecma.matches(ecma.compile(r"^[\-]$")?, "-")?
+    assert (try ecma.compile(r"\-")).is_err()
+    assert ecma.matches(ecma.compile(r"^\u00E9$")?, "é")?
+    assert ecma.matches(ecma.compile(r"^\u{1F4A9}$")?, "💩")?
+    assert ecma.matches(ecma.compile(r"^éñĩ💩$")?, "éñĩ💩")?
+}
+
 test "pure regex lookaheads are atomic and quantified captures reset" {
     assert !ecma.matches(ecma.compile(r"^(?=(a+))a*b\1$")?, "aaaba")?
     assert ecma.matches(ecma.compile(r"^(?=(a+))a*b\1$")?, "aaabaaa")?

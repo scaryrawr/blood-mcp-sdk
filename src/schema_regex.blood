@@ -223,7 +223,12 @@ priv fn escaped(mut p: Parser, in_class: bool) -> Atom fails { mcp.schema.Error 
             x % 32
         },
         x => {
-            if !("^$\\.*+?()[]{}|/".contains(std.text.from_utf8_slice([x.to_u8()]) ?? "") || in_class && x == 45) { bad()? }
+            let permitted = match x {
+                '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => true,
+                '-' => in_class,
+                _ => false,
+            }
+            if !permitted { bad()? }
             x
         },
     }
