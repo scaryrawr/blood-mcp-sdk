@@ -19,9 +19,9 @@
   },
   {
     "methods": ["notifications/progress", "notifications/cancelled"], "status": "implemented",
-    "ingress": ["src/boundary_validation.blood", "src/notifications.blood", "src/server.blood", "native/io.cpp"],
+    "ingress": ["src/boundary_validation.blood", "src/notifications.blood", "src/server.blood", "src/native_stdio.blood"],
     "egress": ["src/operations.blood", "src/client.blood"],
-    "evidence": ["src/boundary_review_tests.blood", "tests/full_interop.py", "tests/io_cancellation_safety.cpp", "tests/native_stdio_lifecycle.py", "src/client_run_failure_tests.blood"]
+    "evidence": ["src/boundary_review_tests.blood", "tests/full_interop.py", "src/concurrent_stdio_tests.blood", "tests/native_stdio_lifecycle.py", "src/client_run_failure_tests.blood"]
   },
   {
     "methods": ["notifications/message"], "status": "implemented",

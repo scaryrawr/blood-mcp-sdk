@@ -59,7 +59,7 @@ test "prompt argument optional title survives direct typed descriptor round trip
     assert value.get_view("icons").is_none()
 }
 test "typed descriptor list receipt retains display fields for resources templates and prompts" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             let original = descriptor_display_value(descriptor_kind(method))?
@@ -82,7 +82,7 @@ test "typed descriptor list receipt retains display fields for resources templat
     }
 }
 test "server descriptor emission retains configured titles icons and nested argument titles" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = descriptor_display_server()?
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             let original = descriptor_display_value(descriptor_kind(method))?
@@ -94,7 +94,7 @@ test "server descriptor emission retains configured titles icons and nested argu
     }
 }
 test "paginated server and typed client descriptor paths preserve display metadata on every page" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = descriptor_display_server()?
         server.set_page_size(1)?
         let c = test_client()
@@ -189,7 +189,7 @@ test "typed descriptor display values are owned and keep their original identity
 }
 
 test "malformed nullable descriptor display fields still reject before typed list exposure" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             let original = descriptor_display_value(descriptor_kind(method))?
             for (field, raw) in [("title", "null"), ("icons", "null"),
@@ -210,7 +210,7 @@ test "malformed nullable descriptor display fields still reject before typed lis
 }
 
 test "raw descriptor fields remain unchanged when typed title and icon support is available" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             let original = descriptor_display_value(descriptor_kind(method))?

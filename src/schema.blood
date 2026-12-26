@@ -1,14 +1,12 @@
 namespace mcp.schema
 
-pub extern service Native {
-    fn validate(schema: [u8], instance: [u8], mut error: [u8], mode: i32) -> i32 = "blood_mcp_schema"
-    fn digest(bytes: [u8], mut out: [u8]) -> i32 = "blood_mcp_sha256"
-}
+/// Compatibility capability; schema evaluation and hashing no longer use foreign code.
+pub service Native default Native.Pure {}
+pub layer Native.Pure: Native {}
 
-/// Standard SHA-256 through the installed OpenSSL library, for manifest consistency checks.
-pub fn sha256(bytes: [u8]) -> str needs { Native } fails { Error } {
-    let digest: [u8; 32] = [0; 32]
-    if Native.digest(bytes, mut digest) != 0 { fail Error { message: "SHA-256 failed" } }
+/// SHA-256 manifest fingerprint, in lowercase hexadecimal.
+pub fn sha256(bytes: [u8]) -> str fails { Error } {
+    let digest = std.crypto.sha256(bytes)
     let hex = "0123456789abcdef"
     let out = std.bytes.Bytes.new()
     out.push_str("sha256:")
@@ -19,30 +17,706 @@ pub fn sha256(bytes: [u8]) -> str needs { Native } fails { Error } {
     out.to_str() catch { std.Malformed { .. } => fail Error { message: "Invalid digest encoding" } }
 }
 
-/// A malformed/unsupported/resource-limited schema, distinct from an instance mismatch.
-pub struct Error {
-    pub message: str,
-}
+/// A malformed, unsupported, unresolved, or resource-limited schema, not an instance mismatch.
+pub struct Error { pub message: str }
 
-priv fn evaluate(schema: std.json.Value, value: std.json.Value, mode: i32) -> bool needs { Native } fails { Error } {
-    let text = schema.encode()
-    let instance = value.encode()
-    let error: [u8; 1024] = [0; 1024]
-    let status = Native.validate(text, instance, mut error, mode)
-    if status == 0 { return true }
-    if status == 1 { return false }
+priv struct Reference { target: u64, dynamic: str = "", recursive: bool = false }
+priv struct Node {
+    value: std.json.Value,
+    path: str,
+    base: str,
+    resource: u64,
+    dialect: u8,
+    refs: Vec<Reference> = [],
+}
+priv struct Program {
+    nodes: Vec<Node> = [],
+    paths: Map<str, u64> = Map.new(),
+    resources: Map<str, u64> = Map.new(),
+    anchors: Map<str, u64> = Map.new(),
+    dynamic: Map<str, u64> = Map.new(),
+    patterns: Map<str, u64> = Map.new(),
+    regexes: Vec<ecma.Pattern> = [],
+    memory: u64 = 0,
+}
+priv struct Outcome {
+    valid: bool = true,
+    props: Set<str> = Set.new(),
+    items: Set<u64> = Set.new(),
+}
+@derive(Copy)
+priv struct Budget { steps: u64 = 0 }
+priv fn charge(mut b: Budget, amount: u64) fails { Error } {
+    if amount > 1_000_000 - b.steps { fail Error { message: "JSON Schema evaluation work budget exceeded" } }
+    b.steps += amount
+}
+priv fn invalid(message: str) fails { Error } { fail Error { message: message.clone() } }
+priv fn bounded(value: std.json.Value, depth: u64, mut nodes: u64, limit: u64) fails { Error } {
+    if depth > 64 || nodes >= limit { invalid("JSON Schema structural resource limit exceeded")? }
+    nodes += 1
+    if value is .List(items) {
+        for item in items.view_of() { bounded(item, depth + 1, mut nodes, limit)? }
+    }
+    if value is .Object { values, .. } {
+        for item in values.view_of() { bounded(item, depth + 1, mut nodes, limit)? }
+    }
+}
+priv fn ingress(value: std.json.Value, bytes: u64, nodes: u64) fails { Error } {
+    if value.encode().len() > bytes { invalid("Schema or instance byte limit exceeded")? }
+    let count: u64 = 0
+    bounded(value, 0, mut count, nodes)?
+}
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+priv fn string(v: std.json.Value) -> str { v.as_str() ?? "" }
+priv fn schema_value(v: std.json.Value) -> bool { v.is_bool() || v.is_object() }
+priv fn one_of(s: str, names: [str]) -> bool {
+    for name in names { if name == s { return true } }
+    false
+}
+priv fn type_name(s: str) -> bool { one_of(s, ["null", "boolean", "object", "array", "number", "integer", "string"]) }
+priv fn escape(s: str) -> str { s.replace("~", "~0").replace("/", "~1") }
+priv fn child_path(path: str, key: str) -> str { "$path/${escape(key)}" }
+priv fn dialect(v: std.json.Value, inherited: u8) -> u8 fails { Error } {
+    if !has(v, "$$schema") { return inherited }
+    let s = string(field(v, "$$schema"))
+    if s == "https://json-schema.org/draft/2020-12/schema" || s == "https://json-schema.org/draft/2020-12/schema#" { return 20 }
+    if s == "https://json-schema.org/draft/2019-09/schema" || s == "https://json-schema.org/draft/2019-09/schema#" { return 19 }
+    if s == "http://json-schema.org/draft-07/schema" || s == "http://json-schema.org/draft-07/schema#" { return 7 }
+    invalid("Unsupported JSON Schema dialect")?
+    inherited
+}
+priv fn no_fragment(uri: str) -> str { let i = uri.find("#") ?? uri.len()
+    uri[..i].clone() }
+priv fn normalize_uri(uri: str) -> str {
+    let fragment = uri.find("#") ?? uri.len()
+    let query = uri.find("?") ?? fragment
+    let end = std.num.min(query, fragment)
+    let body = uri[..end]
+    let authority = body.find("://") ?? body.len()
+    let start: u64 = 0
+    if authority < body.len() { start = body.find_from("/", authority + 3) ?? body.len() }
+    else if body.starts_with("//") { start = body.find_from("/", 2) ?? body.len() }
+    if start == body.len() { return uri.clone() }
+    let segments: Vec<str> = []
+    for part in body[start..].clone().split("/") {
+        if part == ".." {
+            if !segments.is_empty() && segments[segments.len() - 1] != "" && segments[segments.len() - 1] != ".." { let _ = segments.pop() ?? "" }
+            else if !body[start..].starts_with("/") { segments.push(part.clone()) }
+        } else if part != "." { segments.push(part.clone()) }
+    }
+    if body.ends_with("/.") || body.ends_with("/..") { segments.push("") }
+    "${body[..start]}${std.text.join(segments, "/")}${uri[end..]}"
+}
+priv fn resolve(base: str, reference: str) -> str {
+    let colon = reference.find(":") ?? reference.len()
+    let slash = reference.find("/") ?? reference.len()
+    let question = reference.find("?") ?? reference.len()
+    let hash = reference.find("#") ?? reference.len()
+    if colon < slash && colon < question && colon < hash { return normalize_uri(reference) }
+    let clean = no_fragment(base)
+    if reference.starts_with("#") || reference.is_empty() { return "$clean$reference" }
+    let scheme = clean.find("://") ?? clean.len()
+    if reference.starts_with("//") && scheme < clean.len() { return normalize_uri("${clean[..scheme]}:$reference") }
+    let q = clean.find("?") ?? clean.len()
+    let body = clean[..q]
+    if reference.starts_with("?") { return "${body}$reference" }
+    if reference.starts_with("/") {
+        if scheme < body.len() {
+            let end = body.find_from("/", scheme + 3) ?? body.len()
+            return normalize_uri("${body[..end]}$reference")
+        }
+        return normalize_uri(reference)
+    }
     let end: u64 = 0
-    while end < error.len() && error[end] != 0 { end += 1 }
-    let message = std.text.from_utf8_slice(error[..end]) ?? "Invalid JSON Schema"
-    fail Error { message }
+    for i in 0..body.len() { if body.byte(i) == 47 { end = i + 1 } }
+    if scheme < body.len() && end <= scheme + 3 { return normalize_uri("$body/$reference") }
+    normalize_uri("${body[..end]}$reference")
+}
+priv fn decode_fragment(raw: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) != 37 { out.push_byte(raw.byte(i))
+            i += 1
+            continue }
+        if i + 2 >= raw.len() { invalid("Malformed URI fragment escape")? }
+        let n: u8 = 0
+        for j in i + 1..i + 3 {
+            let c = raw.byte(j)
+            let d: u8 = if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { invalid("Malformed URI fragment escape")?
+                0 }
+            n = n * 16 + d
+        }
+        out.push_byte(n)
+        i += 3
+    }
+    out.to_str() catch { std.Malformed { .. } => fail Error { message: "Invalid UTF-8 URI fragment" } }
+}
+priv fn anchor_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || i > 0 && (c >= 48 && c <= 57 || c == 45 || c == 46 || c == 58)) { return false }
+    }
+    true
+}
+priv fn add_pattern(mut p: Program, text: str) fails { Error } {
+    if !p.patterns.contains(text) {
+        let id = p.regexes.len()
+        let pattern = ecma.compile(text)?
+        let memory = ecma.storage(pattern)
+        if memory > 64_000_000 - p.memory { invalid("JSON Schema regex compilation memory budget exceeded")? }
+        p.memory += memory
+        p.regexes.push(move pattern)
+        p.patterns.insert(text.clone(), id)
+    }
+}
+priv fn nonnegative(v: std.json.Value) -> bool fails { Error } {
+    if !v.is_number() { return false }
+    let n = decimal(v.encode())?
+    !n.negative && n.exponent >= 0
+}
+priv fn strings(v: std.json.Value, unique: bool) -> bool {
+    let .List(items) = v else { return false }
+    let seen: Set<str> = Set.new()
+    for item in items.view_of() {
+        let .Str(s) = item else { return false }
+        if unique && seen.contains(s) { return false }
+        let _ = seen.insert(s.clone())
+    }
+    true
+}
+priv fn shapes(mut p: Program, v: std.json.Value, d: u8) fails { Error } {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let x = values[i]
+        let good = true
+        if one_of(key, ["$$schema", "$$id", "$$ref", "title", "description", "$$comment", "format", "contentEncoding", "contentMediaType"]) { good = x.is_str() }
+        else if d >= 19 && key == "$$anchor" || d == 20 && one_of(key, ["$$dynamicAnchor", "$$dynamicRef"]) || d == 19 && key == "$$recursiveRef" {
+            good = x.is_str()
+            if (key == "$$anchor" || key == "$$dynamicAnchor") && good { good = anchor_name(string(x)) }
+        }
+        else if one_of(key, ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]) || d >= 19 && one_of(key, ["minContains", "maxContains"]) { good = nonnegative(x)? }
+        else if one_of(key, ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]) {
+            good = x.is_number()
+            if good { let _ = decimal(x.encode())? }
+            if key == "multipleOf" && good { good = compare_numbers(x, std.json.Value.from_u64(0))? > 0 }
+        }
+        else if one_of(key, ["uniqueItems", "readOnly", "writeOnly", "deprecated"]) || d == 19 && key == "$$recursiveAnchor" { good = x.is_bool() }
+        else if key == "type" {
+            if x is .Str(s) { good = type_name(s) }
+            else if x is .List(items) {
+                good = items.len() > 0
+                let seen: Set<str> = Set.new()
+                for item in items.view_of() { let s = string(item)
+                    if !item.is_str() || !type_name(s) || seen.contains(s) { good = false }
+                    let _ = seen.insert(s) }
+            } else { good = false }
+        }
+        else if key == "required" { good = strings(x, true) }
+        else if key == "enum" {
+            if x is .List(items) { good = d != 7 || items.len() > 0
+                if d == 7 {
+                    let budget = Budget {}
+                    for j in 0..items.len() { for k in 0..j {
+                        charge(mut budget, 1)?
+                        if equal(items[j], items[k], mut budget)? { good = false }
+                    } }
+                } }
+            else { good = false }
+        }
+        else if key == "examples" { good = x.is_array() }
+        else if key == "pattern" { good = x.is_str()
+            if good { add_pattern(mut p, string(x))? } }
+        else if one_of(key, ["properties", "patternProperties", "$$defs", "definitions"]) || d >= 19 && key == "dependentSchemas" {
+            good = x.is_object()
+            if x is .Object { keys: names, values: schemas } {
+                for j in 0..names.len() { if !schema_value(schemas[j]) { good = false }
+                    if key == "patternProperties" { add_pattern(mut p, names[j])? } }
+            }
+        }
+        else if key == "dependentRequired" && d >= 19 {
+            good = x.is_object()
+            if x is .Object { values: dependencies, .. } { for deps in dependencies.view_of() { if !strings(deps, true) { good = false } } }
+        }
+        else if key == "dependencies" && d == 7 {
+            good = x.is_object()
+            if x is .Object { values: dependencies, .. } { for deps in dependencies.view_of() { if !schema_value(deps) && !strings(deps, true) { good = false } } }
+        }
+        else if one_of(key, ["allOf", "anyOf", "oneOf"]) || d == 20 && key == "prefixItems" {
+            good = x.is_array() && x.len() > 0
+            if x is .List(schemas) { for sub in schemas.view_of() { if !schema_value(sub) { good = false } } }
+        }
+        else if key == "items" {
+            good = schema_value(x)
+            if d != 20 && x is .List(schemas) { good = true
+                for sub in schemas.view_of() { if !schema_value(sub) { good = false } } }
+        }
+        else if one_of(key, ["additionalProperties", "propertyNames", "contains", "not", "if", "then", "else"])
+            || d != 20 && key == "additionalItems" || d >= 19 && one_of(key, ["unevaluatedProperties", "unevaluatedItems", "contentSchema"]) { good = schema_value(x) }
+        else if key == "$$vocabulary" && d >= 19 {
+            good = x.is_object()
+            if x is .Object { keys: names, values: flags } {
+                for j in 0..names.len() {
+                    if !flags[j].is_bool() { good = false }
+                    let supported = false
+                    let prefix = if d == 20 { "https://json-schema.org/draft/2020-12/vocab/" } else { "https://json-schema.org/draft/2019-09/vocab/" }
+                    for vocabulary in ["core", "applicator", "unevaluated", "validation", "meta-data", "format-annotation", "content", "format"] {
+                        if d == 20 && vocabulary == "format" || d == 19 && (vocabulary == "format-annotation" || vocabulary == "unevaluated") { continue }
+                        if names[j] == "$prefix$vocabulary" { supported = true }
+                    }
+                    if flags[j].as_bool() == .Some(true) && !supported { invalid("Unsupported required JSON Schema vocabulary")? }
+                }
+            }
+        }
+        if !good { invalid("Invalid JSON Schema keyword: $key")? }
+    }
+}
+priv fn build(mut p: Program, value: std.json.Value, path: str, inherited_base: str, inherited_resource: u64, inherited_dialect: u8, depth: u64) -> u64 fails { Error } {
+    if depth > 256 || p.nodes.len() >= 100_000 { invalid("JSON Schema compilation depth/memory budget exceeded")? }
+    if !schema_value(value) { invalid("A JSON Schema must be an object or boolean")? }
+    let memory = 1024 + value.encode().len() * 4
+    if memory > 64_000_000 - p.memory { invalid("JSON Schema compilation memory budget exceeded")? }
+    p.memory += memory
+    let d = dialect(value, inherited_dialect)?
+    shapes(mut p, value, d)?
+    let id = p.nodes.len()
+    let base = inherited_base.clone()
+    let resource = inherited_resource
+    if has(value, "$$id") && !(d == 7 && has(value, "$$ref")) {
+        base = resolve(inherited_base, string(field(value, "$$id")))
+        let fragment = base.find("#") ?? base.len()
+        if d >= 19 && fragment + 1 < base.len() { invalid("A resource $$id cannot have a nonempty fragment")? }
+        if fragment == base.len() || fragment + 1 == base.len() { resource = id
+            base = no_fragment(base) }
+    }
+    p.nodes.push(Node { value: value.clone(), path: path.clone(), base: no_fragment(base), resource, dialect: d })
+    p.paths.insert(path.clone(), id)
+    if resource == id || id == 0 {
+        let uri = no_fragment(base)
+        if p.resources.lookup(uri) is .Some(existing) && existing != id { invalid("Duplicate JSON Schema resource identifier")? }
+        p.resources.insert(uri, id)
+    }
+    if base.contains("#") {
+        if p.anchors.contains(base) { invalid("Duplicate JSON Schema anchor")? }
+        p.anchors.insert(base.clone(), id)
+    }
+    for key in ["$$anchor", "$$dynamicAnchor"] {
+        if has(value, key) && d >= 19 && (key != "$$dynamicAnchor" || d == 20) {
+            let anchor = "${no_fragment(base)}#${string(field(value, key))}"
+            if p.anchors.contains(anchor) { invalid("Duplicate JSON Schema anchor")? }
+            p.anchors.insert(anchor.clone(), id)
+            if key == "$$dynamicAnchor" { p.dynamic.insert(anchor, id) }
+        }
+    }
+    let .Object { keys, values } = value else { return id }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let sub = values[i]
+        let subpath = child_path(path, key)
+        if one_of(key, ["properties", "patternProperties", "$$defs", "definitions"]) || d >= 19 && key == "dependentSchemas" || d == 7 && key == "dependencies" {
+            if sub is .Object { keys: names, values: schemas } {
+                for j in 0..names.len() { if schema_value(schemas[j]) { let _ = build(mut p, schemas[j], child_path(subpath, names[j]), no_fragment(base), resource, d, depth + 1)? } }
+            }
+        }
+        else if one_of(key, ["allOf", "anyOf", "oneOf"]) || d == 20 && key == "prefixItems" || d != 20 && key == "items" && sub.is_array() {
+            if sub is .List(schemas) { for j in 0..schemas.len() { let _ = build(mut p, schemas[j], "$subpath/$j", no_fragment(base), resource, d, depth + 1)? } }
+        }
+        else if one_of(key, ["additionalProperties", "propertyNames", "contains", "not", "if", "then", "else", "items"]) || d != 20 && key == "additionalItems"
+            || d >= 19 && one_of(key, ["unevaluatedProperties", "unevaluatedItems", "contentSchema"]) {
+            let _ = build(mut p, sub, subpath, no_fragment(base), resource, d, depth + 1)?
+        }
+    }
+    id
+}
+priv fn pointer(v: std.json.Value, fragment: str) -> std.json.Value fails { Error } {
+    let current = v.clone()
+    for segment in fragment[1..].clone().split("/") {
+        let i: u64 = 0
+        while i < segment.len() {
+            if segment.byte(i) == 126 {
+                if i + 1 >= segment.len() || segment.byte(i + 1) != 48 && segment.byte(i + 1) != 49 { invalid("Invalid JSON Pointer escape")? }
+                i += 1
+            }
+            i += 1
+        }
+        let key = segment.replace("~1", "/").replace("~0", "~")
+        if current.is_object() { current = current.get(key) catch { NotFound => fail Error { message: "Unresolved JSON Schema reference" } } }
+        else if current.is_array() {
+            if key.len() > 1 && key.starts_with("0") { invalid("Invalid JSON Pointer array index")? }
+            let n = std.num.parse_u64(key) catch { std.Malformed { .. } => fail Error { message: "Invalid JSON Pointer index" }, std.Overflow { .. } => fail Error { message: "Invalid JSON Pointer index" } }
+            current = current.at(n) catch { NotFound => fail Error { message: "Unresolved JSON Schema reference" } }
+        } else { invalid("Unresolved JSON Schema reference")? }
+    }
+    current
+}
+priv fn target(mut p: Program, base: str, reference: str) -> u64 fails { Error } {
+    let uri = resolve(base, reference)
+    let resource_uri = no_fragment(uri)
+    let hash = uri.find("#") ?? uri.len()
+    let fragment = if hash < uri.len() { decode_fragment(uri[hash + 1..])? } else { "" }
+    if !fragment.is_empty() && !fragment.starts_with("/") {
+        return p.anchors.get("$resource_uri#$fragment") catch { NotFound => fail Error { message: "Unresolved JSON Schema anchor: $uri" } }
+    }
+    let root = p.resources.get(resource_uri) catch { NotFound => fail Error { message: "Unresolved external JSON Schema reference: $uri" } }
+    if fragment.is_empty() { return root }
+    let path = "${p.nodes[root].path}$fragment"
+    if p.paths.lookup(path) is .Some(existing) { return existing }
+    let value = pointer(p.nodes[root].value, fragment)?
+    let n = p.nodes[root].clone()
+    build(mut p, value, path, n.base, root, n.dialect, 0)?
+}
+priv fn compile(schema: std.json.Value) -> Program fails { Error } {
+    if schema.encode().len() > 16_000_000 { invalid("JSON Schema compilation memory budget exceeded")? }
+    let p = Program {}
+    let _ = build(mut p, schema, "", "urn:blood:mcp:root", 0, 20, 0)?
+    let i: u64 = 0
+    while i < p.nodes.len() {
+        let node = p.nodes[i].clone()
+        for keyword in ["$$ref", "$$dynamicRef", "$$recursiveRef"] {
+            if !has(node.value, keyword) || keyword == "$$dynamicRef" && node.dialect != 20 || keyword == "$$recursiveRef" && node.dialect != 19 { continue }
+            let reference = string(field(node.value, keyword))
+            let t = target(mut p, node.base, reference)?
+            let uri = resolve(node.base, reference)
+            let hash = uri.find("#") ?? uri.len()
+            let dynamic = ""
+            if keyword == "$$dynamicRef" && hash < uri.len() {
+                let fragment = decode_fragment(uri[hash + 1..])?
+                if !fragment.starts_with("/") && p.dynamic.contains("${no_fragment(uri)}#$fragment") { dynamic = fragment }
+            }
+            p.nodes[i].refs.push(Reference { target: t, dynamic, recursive: keyword == "$$recursiveRef" })
+        }
+        i += 1
+    }
+    p
+}
+priv struct Decimal { negative: bool, digits: str, exponent: i64, magnitude: i64 }
+priv fn exponent_add(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_add(b) catch { std.Overflow { .. } => fail Error { message: "JSON Schema numeric exponent limit exceeded" } }
+}
+priv fn exponent_sub(a: i64, b: i64) -> i64 fails { Error } {
+    a.checked_sub(b) catch { std.Overflow { .. } => fail Error { message: "JSON Schema numeric exponent limit exceeded" } }
+}
+priv fn decimal(text: str) -> Decimal fails { Error } {
+    let negative = text.starts_with("-")
+    let e = text.find("e") ?? (text.find("E") ?? text.len())
+    let exponent_text = if e < text.len() { text[e + 1..].clone() } else { "0" }
+    if exponent_text.starts_with("+") { exponent_text = exponent_text[1..].clone() }
+    let exponent: i64 = std.num.parse_i64(exponent_text) catch {
+        std.Malformed { .. } => fail Error { message: "Invalid JSON Schema numeric exponent" },
+        std.Overflow { .. } => fail Error { message: "JSON Schema numeric exponent limit exceeded" },
+    }
+    let dot = text[..e].find(".") ?? e
+    if dot < e { exponent = exponent_sub(exponent, (e - dot - 1).to_i64())? }
+    let digits = text[..e].clone().replace(".", "").replace("-", "")
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == 48 { start += 1 }
+    let end = digits.len()
+    while end > start && digits.byte(end - 1) == 48 { end -= 1
+        exponent = exponent_add(exponent, 1)? }
+    if start == end { return Decimal { negative: false, digits: "0", exponent: 0, magnitude: 1 } }
+    let magnitude = exponent_add((end - start).to_i64(), exponent)?
+    Decimal { negative, digits: digits[start..end].clone(), exponent, magnitude }
+}
+priv fn compare_numbers(a: std.json.Value, b: std.json.Value) -> i8 fails { Error } {
+    let x = decimal(a.encode())?
+    let y = decimal(b.encode())?
+    if x.digits == "0" && y.digits == "0" { return 0 }
+    if x.negative != y.negative { return if x.negative { -1 } else { 1 } }
+    let direction: i8 = if x.negative { -1 } else { 1 }
+    let length_x = x.magnitude
+    let length_y = y.magnitude
+    if x.digits == "0" { return -direction }
+    if y.digits == "0" { return direction }
+    if length_x != length_y { return if length_x < length_y { -direction } else { direction } }
+    for i in 0..std.num.max(x.digits.len(), y.digits.len()) {
+        let xc: u8 = if i < x.digits.len() { x.digits.byte(i) } else { 48 }
+        let yc: u8 = if i < y.digits.len() { y.digits.byte(i) } else { 48 }
+        if xc != yc { return if xc < yc { -direction } else { direction } }
+    }
+    0
+}
+priv fn compare_digits(a: str, b: str) -> i8 {
+    if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+    for i in 0..a.len() { if a.byte(i) != b.byte(i) { return if a.byte(i) < b.byte(i) { -1 } else { 1 } } }
+    0
+}
+priv fn subtract_digits(a: str, b: str) -> str fails { Error } {
+    let digits: Vec<u8> = []
+    let borrow: i16 = 0
+    for offset in 0..a.len() {
+        let digit: i16 = a.byte(a.len() - 1 - offset).to_i16() - 48 - borrow
+        if offset < b.len() { digit -= b.byte(b.len() - 1 - offset).to_i16() - 48 }
+        borrow = 0
+        if digit < 0 { digit += 10
+            borrow = 1 }
+        digits.push((digit + 48).to_u8())
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == 48 { let _ = digits.pop() ?? 48 }
+    let text = std.bytes.Bytes.new()
+    for i in 0..digits.len() { text.push_byte(digits[digits.len() - 1 - i]) }
+    text.to_str() catch { std.Malformed { .. } => fail Error { message: "Invalid decimal encoding" } }
+}
+priv fn multiple(a: std.json.Value, b: std.json.Value, mut budget: Budget) -> bool fails { Error } {
+    let x = decimal(a.encode())?
+    let y = decimal(b.encode())?
+    if x.digits == "0" { return true }
+    if x.exponent < y.exponent { return false }
+    let zeros = exponent_sub(x.exponent, y.exponent)?.to_u64()
+    charge(mut budget, zeros)?
+    let remainder = "0"
+    for i in 0..x.digits.len() + zeros {
+        let c: u8 = if i < x.digits.len() { x.digits.byte(i) } else { 48 }
+        if remainder == "0" { remainder = "" }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(remainder)
+        bytes.push_byte(c)
+        remainder = bytes.to_str() catch { std.Malformed { .. } => fail Error { message: "Invalid decimal encoding" } }
+        loop {
+            charge(mut budget, y.digits.len())?
+            if compare_digits(remainder, y.digits) < 0 { break }
+            remainder = subtract_digits(remainder, y.digits)?
+        }
+    }
+    remainder == "0"
+}
+priv fn equal_at(a: std.json.Value, b: std.json.Value, depth: u64, mut budget: Budget) -> bool fails { Error } {
+    charge(mut budget, 1)?
+    if depth >= 192 { invalid("JSON Schema equality depth budget exceeded")? }
+    if a.is_number() && b.is_number() { return compare_numbers(a, b)? == 0 }
+    if a is .List(xs) {
+        let .List(ys) = b else { return false }
+        if xs.len() != ys.len() { return false }
+        for i in 0..xs.len() { if !equal_at(xs[i], ys[i], depth + 1, mut budget)? { return false } }
+        return true
+    }
+    if a is .Object { keys, values } {
+        if !b.is_object() || keys.len() != b.len() { return false }
+        for i in 0..keys.len() { let .Some(other) = b.get_view(keys[i]) else { return false }
+            if !equal_at(values[i], other, depth + 1, mut budget)? { return false } }
+        return true
+    }
+    a == b
+}
+priv fn equal(a: std.json.Value, b: std.json.Value, mut budget: Budget) -> bool fails { Error } {
+    equal_at(a, b, 0, mut budget)?
+}
+priv fn is_type(value: std.json.Value, name: str) -> bool fails { Error } {
+    match name {
+        "null" => value.is_null(), "boolean" => value.is_bool(), "object" => value.is_object(),
+        "array" => value.is_array(), "number" => value.is_number(), "string" => value.is_str(),
+        "integer" => value.is_number() && decimal(value.encode())?.exponent >= 0,
+        _ => false,
+    }
+}
+priv fn merge(mut out: Outcome, other: Outcome) {
+    for prop in other.props.items_view() { let _ = out.props.insert(prop.clone()) }
+    for item in other.items.items_view() { let _ = out.items.insert(item) }
+}
+priv fn child(p: Program, node: u64, keyword: str) -> u64 fails { Error } {
+    p.paths.get(child_path(p.nodes[node].path, keyword)) catch { NotFound => fail Error { message: "Missing compiled JSON Schema child" } }
+}
+priv fn nested(p: Program, node: u64, keyword: str, name: str) -> u64 fails { Error } {
+    p.paths.get(child_path(child_path(p.nodes[node].path, keyword), name)) catch { NotFound => fail Error { message: "Missing compiled JSON Schema child" } }
+}
+priv fn mismatch() -> Outcome { Outcome { valid: false } }
+priv fn evaluate(p: Program, id: u64, value: std.json.Value, scope: Vec<u64>, mut budget: Budget, depth: u64) -> Outcome fails { Error } {
+    charge(mut budget, 1)?
+    if depth >= 192 { invalid("JSON Schema evaluation depth budget exceeded")? }
+    let n = p.nodes[id]
+    let s = n.value
+    if s is .Bool(b) { return Outcome { valid: b } }
+    let stack = scope.clone()
+    if stack.is_empty() || stack[stack.len() - 1] != n.resource { stack.push(n.resource) }
+    let out = Outcome {}
+    for reference in n.refs {
+        let t = reference.target
+        if !reference.dynamic.is_empty() {
+            for resource in stack {
+                let key = "${p.nodes[resource].base}#${reference.dynamic}"
+                if p.dynamic.lookup(key) is .Some(binding) { t = binding
+                    break }
+            }
+        }
+        if reference.recursive && field(p.nodes[t].value, "$$recursiveAnchor").as_bool() == .Some(true) {
+            for offset in 0..stack.len() {
+                let resource = stack[stack.len() - 1 - offset]
+                if field(p.nodes[resource].value, "$$recursiveAnchor").as_bool() != .Some(true) { break }
+                t = resource
+            }
+        }
+        let result = evaluate(p, t, value, stack, mut budget, depth + 1)?
+        if !result.valid { return mismatch() }
+        merge(mut out, result)
+        if n.dialect == 7 { return out }
+    }
+    if has(s, "type") {
+        let constraint = field(s, "type")
+        let yes = false
+        if constraint is .Str(name) { yes = is_type(value, name)? }
+        else if constraint is .List(names) { for name in names.view_of() { if is_type(value, string(name))? { yes = true } } }
+        if !yes { return mismatch() }
+    }
+    if has(s, "const") && !equal(value, field(s, "const"), mut budget)? { return mismatch() }
+    if field(s, "enum") is .List(options) { let yes = false
+        for option in options.view_of() { if equal(value, option, mut budget)? { yes = true } }
+        if !yes { return mismatch() } }
+    for keyword in ["allOf", "anyOf", "oneOf"] {
+        if field(s, keyword) is .List(schemas) {
+            let successes: u64 = 0
+            let annotations = Outcome {}
+            for i in 0..schemas.len() {
+                let result = evaluate(p, nested(p, id, keyword, "$i")?, value, stack, mut budget, depth + 1)?
+                if result.valid { successes += 1
+                    merge(mut annotations, result) }
+                else if keyword == "allOf" { return mismatch() }
+            }
+            if keyword == "anyOf" && successes == 0 || keyword == "oneOf" && successes != 1 { return mismatch() }
+            merge(mut out, annotations)
+        }
+    }
+    if has(s, "not") && evaluate(p, child(p, id, "not")?, value, stack, mut budget, depth + 1)?.valid { return mismatch() }
+    if has(s, "if") {
+        let condition = evaluate(p, child(p, id, "if")?, value, stack, mut budget, depth + 1)?
+        let branch = if condition.valid { "then" } else { "else" }
+        if condition.valid { merge(mut out, condition) }
+        if has(s, branch) {
+            let result = evaluate(p, child(p, id, branch)?, value, stack, mut budget, depth + 1)?
+            if !result.valid { return mismatch() }
+            merge(mut out, result)
+        }
+    }
+    if value.is_number() {
+        for keyword in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+            if has(s, keyword) {
+                let c = compare_numbers(value, field(s, keyword))?
+                if keyword == "minimum" && c < 0 || keyword == "maximum" && c > 0 || keyword == "exclusiveMinimum" && c <= 0 || keyword == "exclusiveMaximum" && c >= 0 { return mismatch() }
+            }
+        }
+        if has(s, "multipleOf") && !multiple(value, field(s, "multipleOf"), mut budget)? { return mismatch() }
+    }
+    if value is .Str(text) {
+        let length: u64 = 0
+        for _ in text.chars() { charge(mut budget, 1)?
+            length += 1 }
+        if has(s, "minLength") && length.to_f64() < (field(s, "minLength").as_f64() ?? 0.0) || has(s, "maxLength") && length.to_f64() > (field(s, "maxLength").as_f64() ?? 0.0) { return mismatch() }
+        if has(s, "pattern") {
+            let regex = p.patterns.get(string(field(s, "pattern"))) catch { NotFound => fail Error { message: "Missing compiled pattern" } }
+            if !ecma.matches_with_budget(p.regexes[regex], text, mut budget.steps)? { return mismatch() }
+        }
+    }
+    if value is .List(items) {
+        if has(s, "minItems") && items.len().to_f64() < (field(s, "minItems").as_f64() ?? 0.0) || has(s, "maxItems") && items.len().to_f64() > (field(s, "maxItems").as_f64() ?? 0.0) { return mismatch() }
+        if field(s, "uniqueItems").as_bool() == .Some(true) {
+            for i in 0..items.len() { for j in 0..i { charge(mut budget, 1)?
+                if equal(items[i], items[j], mut budget)? { return mismatch() } } }
+        }
+        let prefix = if n.dialect == 20 { "prefixItems" } else { "items" }
+        let count: u64 = 0
+        if field(s, prefix) is .List(tuple) {
+            count = std.num.min(tuple.len(), items.len())
+            for i in 0..count {
+                if !evaluate(p, nested(p, id, prefix, "$i")?, items[i], stack, mut budget, depth + 1)?.valid { return mismatch() }
+                let _ = out.items.insert(i)
+            }
+        }
+        let rest = if n.dialect == 20 || !field(s, "items").is_array() { "items" } else { "additionalItems" }
+        if has(s, rest) && !field(s, rest).is_array() {
+            for i in count..items.len() {
+                if !evaluate(p, child(p, id, rest)?, items[i], stack, mut budget, depth + 1)?.valid { return mismatch() }
+                let _ = out.items.insert(i)
+            }
+        }
+        if has(s, "contains") {
+            let matches: Vec<u64> = []
+            for i in 0..items.len() { if evaluate(p, child(p, id, "contains")?, items[i], stack, mut budget, depth + 1)?.valid { matches.push(i) } }
+            let min = if n.dialect >= 19 && has(s, "minContains") { field(s, "minContains").as_f64() ?? 1.0 } else { 1.0 }
+            if matches.len().to_f64() < min || n.dialect >= 19 && has(s, "maxContains") && matches.len().to_f64() > (field(s, "maxContains").as_f64() ?? 0.0) { return mismatch() }
+            if n.dialect == 20 { for i in matches { let _ = out.items.insert(i) } }
+        }
+        if n.dialect >= 19 && has(s, "unevaluatedItems") {
+            for i in 0..items.len() {
+                if !out.items.contains(i) {
+                    if !evaluate(p, child(p, id, "unevaluatedItems")?, items[i], stack, mut budget, depth + 1)?.valid { return mismatch() }
+                    let _ = out.items.insert(i)
+                }
+            }
+        }
+    }
+    if value is .Object { keys, values } {
+        if has(s, "minProperties") && keys.len().to_f64() < (field(s, "minProperties").as_f64() ?? 0.0) || has(s, "maxProperties") && keys.len().to_f64() > (field(s, "maxProperties").as_f64() ?? 0.0) { return mismatch() }
+        if field(s, "required") is .List(required) { for name in required.view_of() { if !has(value, string(name)) { return mismatch() } } }
+        let direct: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            charge(mut budget, 1)?
+            let key = keys[i]
+            if has(field(s, "properties"), key) {
+                if !evaluate(p, nested(p, id, "properties", key)?, values[i], stack, mut budget, depth + 1)?.valid { return mismatch() }
+                let _ = direct.insert(key.clone())
+                let _ = out.props.insert(key.clone())
+            }
+            if field(s, "patternProperties") is .Object { keys: patterns, .. } {
+                for pattern in patterns.view_of() {
+                    let regex = p.patterns.get(pattern) catch { NotFound => fail Error { message: "Missing compiled pattern" } }
+                    if ecma.matches_with_budget(p.regexes[regex], key, mut budget.steps)? {
+                        if !evaluate(p, nested(p, id, "patternProperties", pattern)?, values[i], stack, mut budget, depth + 1)?.valid { return mismatch() }
+                        let _ = direct.insert(key.clone())
+                        let _ = out.props.insert(key.clone())
+                    }
+                }
+            }
+            if has(s, "propertyNames") && !evaluate(p, child(p, id, "propertyNames")?, .Str(key.clone()), stack, mut budget, depth + 1)?.valid { return mismatch() }
+            if !direct.contains(key) && has(s, "additionalProperties") {
+                if !evaluate(p, child(p, id, "additionalProperties")?, values[i], stack, mut budget, depth + 1)?.valid { return mismatch() }
+                let _ = out.props.insert(key.clone())
+            }
+        }
+        let dependencies = if n.dialect == 7 { "dependencies" } else { "dependentRequired" }
+        if field(s, dependencies) is .Object { keys: names, values: deps } {
+            for i in 0..names.len() {
+                if !has(value, names[i]) { continue }
+                if deps[i] is .List(required) { for name in required.view_of() { if !has(value, string(name)) { return mismatch() } } }
+                else if n.dialect == 7 {
+                    let result = evaluate(p, nested(p, id, dependencies, names[i])?, value, stack, mut budget, depth + 1)?
+                    if !result.valid { return mismatch() }
+                    merge(mut out, result)
+                }
+            }
+        }
+        if n.dialect >= 19 && field(s, "dependentSchemas") is .Object { keys: names, .. } {
+            for name in names.view_of() {
+                if has(value, name) {
+                    let result = evaluate(p, nested(p, id, "dependentSchemas", name)?, value, stack, mut budget, depth + 1)?
+                    if !result.valid { return mismatch() }
+                    merge(mut out, result)
+                }
+            }
+        }
+        if n.dialect >= 19 && has(s, "unevaluatedProperties") {
+            for i in 0..keys.len() {
+                if !out.props.contains(keys[i]) {
+                    if !evaluate(p, child(p, id, "unevaluatedProperties")?, values[i], stack, mut budget, depth + 1)?.valid { return mismatch() }
+                    let _ = out.props.insert(keys[i].clone())
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Validates the schema against its dialect's metaschema; never fetches references.
-pub fn check(schema: std.json.Value) needs { Native } fails { Error } {
-    let _ = evaluate(schema, std.json.Value.Null, 0)?
+/// Checks schema positions, keyword shapes, dialects, regex syntax, and offline references.
+pub fn check(schema: std.json.Value) fails { Error } {
+    ingress(schema, 262_144, 4096)?
+    let _ = compile(schema)?
 }
 
-/// Draft 2020-12 by default; also supports explicit draft 2019-09 and draft-07.
-pub fn validate(schema: std.json.Value, value: std.json.Value) -> bool needs { Native } fails { Error } {
-    evaluate(schema, value, 1)?
+/// Draft 2020-12 by default, with embedded 2019-09 and draft-07 resources.
+pub fn validate(schema: std.json.Value, value: std.json.Value) -> bool fails { Error } {
+    ingress(schema, 262_144, 4096)?
+    ingress(value, 1_048_576, 32_768)?
+    let p = compile(schema)?
+    let budget = Budget {}
+    evaluate(p, 0, value, [], mut budget, 0)?.valid
 }

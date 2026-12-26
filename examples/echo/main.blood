@@ -62,7 +62,7 @@ impl mcp.Handler for Echo {
 
 /// Compile with: blood build mcp.example.main -o build/echo
 pub fn main() -> u8 {
-    provide { std.sys.Host, mcp.schema.Native } {
+    provide { std.sys.Host, mcp.schema.Native.Pure } {
         let server = mcp.Server.new(
             mcp.Implementation { name: "blood-echo", version: "0.1.0" },
             mcp.Features { tools: true, resources: true, prompts: true }, Echo {})

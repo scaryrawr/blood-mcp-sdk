@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent bounds/error-recovery checks for the exact schema C ABI; supports sanitized drivers."""
+"""Independent bounds/error-recovery checks for the shipped Blood schema validator."""
 import argparse
 import json
 from pathlib import Path

@@ -3,7 +3,7 @@ Package {
     entry: "mcp.example.main"
     src: "."
     deps: [
-        Dep { name: "mcp", source: .Path { path: "../.." }, caps: [.Stdio], allow_ffi: true }
+        Dep { name: "mcp", source: .Path { path: "../.." }, caps: [.Stdio, .Fs, .Clock, .Process, .Net, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood }
     ]
 }

@@ -1,0 +1,17 @@
+namespace mcp.schema.ecma
+
+// Unicode 16.0 DerivedNormalizationProps.txt: CWKCF minus the package's CWCF and
+// Default_Ignorable_Code_Point sets. Source: unicode.org/Public/16.0.0/ucd/
+// Unicode data license: unicode.org/license.txt.
+priv const NFKC_CASEFOLD_EXTRA: str = r"a0-a0;a8-a8;aa-aa;af-af;b2-b4;b8-ba;bc-be;133-133;140-140;1c6-1c6;1c9-1c9;1cc-1cc;1f3-1f3;2b0-2b8;2d8-2dd;2e0-2e4;340-341;343-344;374-374;37a-37a;37e-37e;384-385;387-387;3d2-3d4;3f2-3f2;675-678;958-95f;9dc-9dd;9df-9df;a33-a33;a36-a36;a59-a5b;a5e-a5e;b5c-b5d;e33-e33;eb3-eb3;edc-edd;f0c-f0c;f43-f43;f4d-f4d;f52-f52;f57-f57;f5c-f5c;f69-f69;f73-f73;f75-f79;f81-f81;f93-f93;f9d-f9d;fa2-fa2;fa7-fa7;fac-fac;fb9-fb9;10fc-10fc;1d2c-1d2e;1d30-1d3a;1d3c-1d4d;1d4f-1d6a;1d78-1d78;1d9b-1dbf;1f71-1f71;1f73-1f73;1f75-1f75;1f77-1f77;1f79-1f79;1f7b-1f7b;1f7d-1f7d;1fbd-1fc1;1fcd-1fcf;1fd3-1fd3;1fdd-1fdf;1fe3-1fe3;1fed-1fef;1ffd-1ffe;2000-200a;2011-2011;2017-2017;2024-2026;202f-202f;2033-2034;2036-2037;203c-203c;203e-203e;2047-2049;2057-2057;205f-205f;2070-2071;2074-208e;2090-209c;20a8-20a8;2100-2103;2105-2107;2109-2113;2115-2116;2119-211d;2120-2122;2124-2124;2128-2128;212c-212d;212f-2131;2133-2139;213b-2140;2145-2149;2150-215f;2170-217f;2189-2189;222c-222d;222f-2230;2329-232a;2460-24b5;24d0-24ea;2a0c-2a0c;2a74-2a76;2adc-2adc;2c7c-2c7d;2d6f-2d6f;2e9f-2e9f;2ef3-2ef3;2f00-2fd5;3000-3000;3036-3036;3038-303a;309b-309c;309f-309f;30ff-30ff;3131-3163;3165-318e;3192-319f;3200-321e;3220-3247;3250-327e;3280-33ff;a69c-a69d;a770-a770;a7f2-a7f4;a7f8-a7f9;ab5c-ab5f;ab69-ab69;f900-fa0d;fa10-fa10;fa12-fa12;fa15-fa1e;fa20-fa20;fa22-fa22;fa25-fa26;fa2a-fa6d;fa70-fad9;fb1d-fb1d;fb1f-fb36;fb38-fb3c;fb3e-fb3e;fb40-fb41;fb43-fb44;fb46-fbb1;fbd3-fd3d;fd50-fd8f;fd92-fdc7;fdf0-fdfc;fe10-fe19;fe30-fe44;fe47-fe52;fe54-fe66;fe68-fe6b;fe70-fe72;fe74-fe74;fe76-fefc;ff01-ff20;ff3b-ff9f;ffa1-ffbe;ffc2-ffc7;ffca-ffcf;ffd2-ffd7;ffda-ffdc;ffe0-ffe6;ffe8-ffee;10781-10785;10787-107b0;107b2-107ba;1ccd6-1ccf9;1d15e-1d164;1d1bb-1d1c0;1d400-1d454;1d456-1d49c;1d49e-1d49f;1d4a2-1d4a2;1d4a5-1d4a6;1d4a9-1d4ac;1d4ae-1d4b9;1d4bb-1d4bb;1d4bd-1d4c3;1d4c5-1d505;1d507-1d50a;1d50d-1d514;1d516-1d51c;1d51e-1d539;1d53b-1d53e;1d540-1d544;1d546-1d546;1d54a-1d550;1d552-1d6a5;1d6a8-1d7cb;1d7ce-1d7ff;1e030-1e06d;1ee00-1ee03;1ee05-1ee1f;1ee21-1ee22;1ee24-1ee24;1ee27-1ee27;1ee29-1ee32;1ee34-1ee37;1ee39-1ee39;1ee3b-1ee3b;1ee42-1ee42;1ee47-1ee47;1ee49-1ee49;1ee4b-1ee4b;1ee4d-1ee4f;1ee51-1ee52;1ee54-1ee54;1ee57-1ee57;1ee59-1ee59;1ee5b-1ee5b;1ee5d-1ee5d;1ee5f-1ee5f;1ee61-1ee62;1ee64-1ee64;1ee67-1ee6a;1ee6c-1ee72;1ee74-1ee77;1ee79-1ee7c;1ee7e-1ee7e;1ee80-1ee89;1ee8b-1ee9b;1eea1-1eea3;1eea5-1eea9;1eeab-1eebb;1f100-1f10a;1f110-1f12e;1f130-1f14f;1f16a-1f16c;1f190-1f190;1f200-1f202;1f210-1f23b;1f240-1f248;1f250-1f251;1fbf0-1fbf9;2f800-2fa1d"
+
+priv fn normalization_property(negative: bool) -> str {
+    let text = if negative { r"^[^\p{Changes_When_Casefolded}\p{Default_Ignorable_Code_Point}" }
+        else { r"^[\p{Changes_When_Casefolded}\p{Default_Ignorable_Code_Point}" }
+    for range in NFKC_CASEFOLD_EXTRA.split(";") {
+        let ends = range.split("-")
+        text.push("\\x{${ends[0]}}-\\x{${ends[1]}}")
+    }
+    text.push("]$$")
+    text
+}

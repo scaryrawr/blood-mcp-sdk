@@ -13,7 +13,7 @@ priv fn snapshot_operation_params(method: str) -> std.json.Value fails { jsonrpc
 }
 
 test "adding sampling tools after transmission cannot retroactively authorize an incoming MRTR result" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let input = snapshot_sampling_input()?
         for method in ["tools/call", "resources/read", "prompts/get"] {
             let c = test_client()
@@ -31,7 +31,7 @@ test "adding sampling tools after transmission cannot retroactively authorize an
 }
 
 test "request authorized MRTR receipt survives capability removal while current fulfillment still refuses it" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         c.set_capability("sampling", sampling_settings(.Some(empty_object())))?
         let (id, _request) = c.request("tools/call", retry_original())?
@@ -51,7 +51,7 @@ test "request authorized MRTR receipt survives capability removal while current 
 }
 
 test "concurrent form and URL requests validate incoming inputs against their own transmitted declarations" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         c.set_capability("elicitation", task_delivery_settings("form"))?
         let (form, _request) = c.request("tools/call", retry_original())?
@@ -74,7 +74,7 @@ test "concurrent form and URL requests validate incoming inputs against their ow
 }
 
 test "task creation and get inputs cannot gain sampling tools permission from later capability changes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let input = snapshot_sampling_input()?
         let task = input_required_task(input)
         for method in ["tools/call", "resources/read", "prompts/get", "tasks/get"] {
@@ -93,7 +93,7 @@ test "task creation and get inputs cannot gain sampling tools permission from la
 }
 
 test "task inputs allowed by the originating request remain receivable after current capabilities narrow" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let task = input_required_task(snapshot_sampling_input()?)
         for method in ["tools/call", "tasks/get"] {
             let c = task_get_client()?
@@ -112,7 +112,7 @@ test "task inputs allowed by the originating request remain receivable after cur
 }
 
 test "enabling tasks after transmission cannot authorize a task result for the earlier request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let server = task_delivery_server()?
         let (id, request) = c.discover()?
@@ -128,7 +128,7 @@ test "enabling tasks after transmission cannot authorize a task result for the e
 }
 
 test "task notification snapshots preserve each subscription and unrelated pending state after rejected inputs" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let server = task_delivery_server()?
         let filter = ListenParams { notifications: NotificationFilter { task_ids: .Some(["task-handle-must-not-leak"]) } }
@@ -165,7 +165,7 @@ test "task notification snapshots preserve each subscription and unrelated pendi
 }
 
 test "wrong response IDs cannot consume a capability snapshot from another pending request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         c.set_capability("elicitation", task_delivery_settings("form"))?
         let (form, _request) = c.request("tools/call", retry_original())?
@@ -183,7 +183,7 @@ test "wrong response IDs cannot consume a capability snapshot from another pendi
 }
 
 test "repeated request time capability rejection releases matched pending and progress slots" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let input = snapshot_sampling_input()?
         for _i in 0..32 {
@@ -199,7 +199,7 @@ test "repeated request time capability rejection releases matched pending and pr
 }
 
 test "capability snapshots reflect sanitized transmitted metadata rather than caller extras" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let params = std.json.Value.parse(r#"{"name":"tool","_meta":{"io.modelcontextprotocol/clientCapabilities":{"roots":{}}}}"#)?
         let (id, request) = c.request("tools/call", params)?
@@ -216,7 +216,7 @@ test "capability snapshots reflect sanitized transmitted metadata rather than ca
 }
 
 test "standalone task routers retain original declarations and ignore peer capability echoes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = NotificationRouter.new()
         let id = jsonrpc.Id.str("snapshot")
         let filter = ListenParams { notifications: NotificationFilter { task_ids: .Some(["task-handle-must-not-leak"]) } }
@@ -241,7 +241,7 @@ test "standalone task routers retain original declarations and ignore peer capab
 }
 
 test "late task negotiation cannot upgrade an earlier task notification subscription" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let server = task_delivery_server()?
         let (discovery, request) = c.discover()?

@@ -86,7 +86,7 @@ priv fn termination_heartbeat(id: jsonrpc.Id) -> str fails { jsonrpc.Error } {
 }
 
 test "standalone notification router removes a terminated string id stream and rejects late frames" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let router = event_test_router()?
     let id = jsonrpc.Id.str("stream")
     router.register(id, "events/stream", termination_params("stream-progress"))?
@@ -105,7 +105,7 @@ test "standalone notification router removes a terminated string id stream and r
 }
 
 test "client stream termination releases pending RPC and returns the original terminal notification" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = termination_client()?
     let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
     c.receive_notification(termination_active(id)?)?
@@ -134,7 +134,7 @@ test "client stream termination releases pending RPC and returns the original te
 }
 
 test "client survives more terminated event streams than its pending and route limits" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = termination_client()?
     for _i in 0..256 {
         let (id, _request) = c.extension_request("events/stream", termination_params("reusable-progress"))?
@@ -156,7 +156,7 @@ test "client survives more terminated event streams than its pending and route l
 }
 
 test "terminating one event stream preserves other streams ordinary requests and recoverable errors" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = termination_client()?
     let (first, _request) = c.extension_request("events/stream", termination_params("first-progress"))?
     let (second, _request) = c.extension_request("events/stream", termination_params("second-progress"))?
@@ -181,7 +181,7 @@ test "terminating one event stream preserves other streams ordinary requests and
 }
 
 test "invalid unknown and unacknowledged event termination cannot remove pending client requests" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = termination_client()?
     let (stream, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
     let (ordinary, _request) = c.list_tools()?

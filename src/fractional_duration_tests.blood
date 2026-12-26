@@ -46,7 +46,7 @@ test "all cacheable result adapters retain fractional TTLs including discovery a
 }
 
 test "client fractional discovery TTLs validate before committing and retain raw reply spelling" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let body = control_field(declaration_discovery(empty_object())?, "ttlMs", .Some(std.json.Value.parse("1.5")?))
         let (id, _request) = c.discover()?
@@ -59,7 +59,7 @@ test "client fractional discovery TTLs validate before committing and retain raw
 }
 
 test "event poll replies accept fractional next poll intervals through typed and raw decoders" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let body = std.json.Value.parse(r#"{"resultType":"complete","events":[],"cursor":null,"truncated":false,"hasMore":false,"nextPollMs":0.125}"#)?
         let (id, _request) = c.request("events/poll", termination_params("fractional-poll"))?
@@ -72,7 +72,7 @@ test "event poll replies accept fractional next poll intervals through typed and
 }
 
 test "event heartbeat grants accept fractions while enforcing the exact minimum before route mutation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = event_test_router()?
         let id = jsonrpc.Id.str("target")
         router.register(id, "events/stream", termination_params("fractional-stream"))?
@@ -86,7 +86,7 @@ test "event heartbeat grants accept fractions while enforcing the exact minimum 
 }
 
 test "fractional heartbeat suggestions pass client preflight while subminimum suggestions consume no ID" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let control = payload_client()?
         let base = termination_params("fractional-suggestion")
@@ -101,7 +101,7 @@ test "fractional heartbeat suggestions pass client preflight while subminimum su
 }
 
 test "generic server result durations preserve fractions instead of rejecting or rounding them" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         s.enable_extension(events.ID, empty_object())?
         s.enable_extension(skills.ID, std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
@@ -140,7 +140,7 @@ test "fractional milliseconds preserve exact lower upper and near integer bounda
 }
 
 test "fractional heartbeat scheduling uses exact elapsed times and isolates different stream grants" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let journal = events.Journal.new(16)?
         journal.register(payload_descriptor("integer")?)?
         let starts: Vec<u64> = [0, 9007199254740992, 18446744073709551610]
@@ -166,7 +166,7 @@ test "fractional heartbeat scheduling uses exact elapsed times and isolates diff
 }
 
 test "invalid fractional stream grants cannot allocate or alter existing subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let journal = events.Journal.new(16)?
         journal.register(payload_descriptor("integer")?)?
         let streams = events.Streams.new()
@@ -186,7 +186,7 @@ test "invalid fractional stream grants cannot allocate or alter existing subscri
 }
 
 test "invalid fractional replies release matched requests while unrelated streams and progress continue" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (stream, _request) = c.request("events/stream", termination_params("fractional-isolation"))?
         c.receive_notification(termination_active(stream)?)?
@@ -207,7 +207,7 @@ test "invalid fractional replies release matched requests while unrelated stream
 }
 
 test "invalid fractional heartbeat updates preserve acknowledged cursors and unrelated requests" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (id, _request) = c.request("events/stream", termination_params("fractional-updates"))?
         c.receive_notification(termination_active(id)?)?
@@ -228,7 +228,7 @@ test "invalid fractional heartbeat updates preserve acknowledged cursors and unr
 }
 
 test "fractional duration adapters leave task and replay age integer contracts intact" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         assert (try tasks.decode_detailed(duration_task("0.5", "1000")?)).is_err()
         assert (try tasks.decode_creation(duration_task("null", "1.25")?)).is_err()
         assert (try std.json.decode<events.PollParams>(r#"{"name":"changed","maxAgeMs":0.5}"#)).is_err()

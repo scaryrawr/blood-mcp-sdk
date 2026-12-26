@@ -2,8 +2,9 @@
 
 Native Blood SDK for **[MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28)**,
 including the official **events, skills, and tasks extensions**. Uses Blood's `jsonrpc`
-and `yaml` packages, with a small native boundary for established JSON Schema validation,
-bounded ECMAScript regex evaluation, OpenSSL SHA-256, and concurrent stdio input reading.
+and `yaml` packages, with Blood JSON Schema validation, bounded ECMAScript regex
+evaluation, stdlib SHA-256, and concurrent stdio input reading. No SDK C/C++ sources,
+OpenSSL installation, or dependency FFI grants are required.
 
 **Pre-alpha; not security-audited.** A first, JSON-response HTTP server is available;
 long-lived SSE and HTTP authorization remain in progress. This is a
@@ -31,11 +32,10 @@ validation boundaries, and remaining gaps; the feature table is not a completene
 
 ## Build and run
 
-Requires **Blood 0.0.21**, Clang 16+ (C11/C++17), and OpenSSL development headers/library (`libcrypto`).
-The native reader is implemented for **Linux/macOS**; other platforms can use the basic
-stdio runner. Native code links the C++ standard library and, on Linux, pthreads.
-jsoncons v1.10.0 and the regexp/Unicode portion of QuickJS-ng v0.19.0 are vendored
-under [`vendor/`](vendor/README.md), with their licenses. No JavaScript evaluator is linked.
+Requires **Blood 0.0.23** and its normal Clang 16+ build toolchain.
+The concurrent reader is implemented for **Linux/macOS**; other platforms can use
+the basic stdio runner. The SDK has no C++ or OpenSSL build/link requirements and
+does not vendor a C regexp engine.
 
 ### HTTP server: first working increment
 
@@ -137,10 +137,17 @@ features you implement in `mcp.Features`.
 - `server.publish`, `cancel_subscription`, `close_subscriptions`: filtered change delivery.
 - `server.set_page_size`: catalog pagination (default 100, maximum 1000).
 
-Provide `mcp.schema.Native` at the root for schema validation, and `mcp.stdio.Native`
-when using the native runner. Dependencies must grant `allow_ffi: true` and the host
-capabilities their callbacks use. See [`examples/full/main.blood`](examples/full/main.blood)
-and its manifest for complete, compiled wiring.
+Provide `mcp.schema.Native.Pure` at the root for schema validation. For the concurrent
+runner, also provide `mcp.stdio.Native.System`, `std.sys.Threads.Live`, and the ordinary
+Stdio/Poll/Fs services (supplied by `std.sys.Host`). Fs is used only to inspect stdin
+when Linux epoll cannot register redirected files/devices. The `Native` names are retained
+for source API continuity; these are now Blood services/layers, not FFI boundaries.
+Fetched consumers must declare `.Stdio`, `.Fs`, `.Clock`, `.Process`, `.Net`, and
+`.Scheduler` on their `mcp` dependency edge: Blood checks all exported SDK code,
+including unused I/O and persistence helpers. Runtime service provision remains
+explicit; pure schema/digest calls need only `mcp.schema.Native.Pure`. No `allow_ffi`
+grant is required. See [`examples/full/main.blood`](examples/full/main.blood) and its
+manifest for wiring.
 
 Tools are validated before invocation; invalid tool inputs return `isError: true` so the
 model can correct them. Unknown names and missing resources use protocol error `-32602`.
@@ -665,7 +672,7 @@ a complete manifest from the bytes (up to 512 files / 16 MiB per skill). `Catalo
 implements list/get/directory/read routing, including pagination and cache fields.
 
 `skills.Approval` binds a retained entry to a **host-assigned server origin**. Its `resolve`
-permits only manifest files; `verify` checks byte size, OpenSSL SHA-256, and field-by-field
+permits only manifest files; `verify` checks byte size, stdlib SHA-256, and field-by-field
 frontmatter consistency on every use, including cache hits. Changed content requires entry
 refresh and renewed host approval. Construct it with `Approval.new(origin, entry)`;
 its retained origin/entry fields are private immutable snapshots, with `origin()` and
@@ -780,10 +787,10 @@ require `Handler.authorize_subscription`; the default rejects them. Applications
 authorization on subscription and delivery. A task or event notification conveys data, not
 permission to take a follow-up action.
 
-## JSON Schema and native boundary
+## JSON Schema validation
 
-`mcp.schema` uses vendored **jsoncons 1.10.0** for schema/metaschema validation and instance
-evaluation. Draft **2020-12** is the default; explicit 2019-09 and draft-07 are also supported.
+`mcp.schema` validates schemas and instances in Blood. Draft **2020-12** is the
+default; explicit 2019-09 and draft-07 are also supported.
 There is **no network or filesystem reference retriever**.
 
 The validator has an explicit, fail-closed resource profile:
@@ -792,28 +799,30 @@ The validator has an explicit, fail-closed resource profile:
 - JSON Pointers, `$anchor`/`$dynamicAnchor`, `$ref`/`$dynamicRef`, recursive schemas,
   and nested `$id` resources are resolved with the correct resource/dynamic scope.
   Absolute URI identifiers for embedded resources work without fetching them.
-  Mixed supported dialects are checked against each resource's declared metaschema.
-- Actual evaluation is bounded to 512 validator frames, 1,000,000 work units, and a
-  two-second checked budget. A valid recursive schema can be compiled and used;
-  non-progressing reference loops fail on budget exhaustion, not by banning cycles.
-  The shared deadline/work budget is checked inside the regex compiler and VM as well
-  as at schema dispatch boundaries. Small regex matches reserve one 256-instruction
-  quantum; longer matches reserve additional quanta before continuing.
+  Mixed supported dialects are checked using each resource's declared dialect.
+- Schema evaluation and regex execution share 1,000,000 deterministic work units.
+  Evaluation/equality depth is capped at 192, compilation at 256, and regex execution
+  at 512. Valid recursive schemas can be compiled and used; non-progressing reference
+  loops fail on budget exhaustion, not by banning cycles. These work/depth budgets
+  replace the native implementation's wall-clock deadline; there is no two-second
+  elapsed-time guarantee.
 - `pattern` and `patternProperties` use ECMA-262 Unicode (`u`) semantics, including
   capturing/noncapturing/named groups, backreferences, lookarounds, repeated quantifiers,
   Unicode properties, astral characters, and embedded NUL. They are searches, not
   implicitly anchored matches. There are no blanket regex-feature bans or separate
   256-byte pattern / 4096-byte subject / 1024-repeat cutoffs.
-- Regex allocations have a 64 MiB per-operation aggregate cap and a 16 MiB per-engine
-  arena cap. Compiler stack growth is bounded to 512 KiB. Finite engine capture/register
-  tables also impose compilation limits. Exhausted work, stack, memory, or time budgets
-  return an explicit evaluation error, never a false ordinary mismatch.
+- Estimated compiled-schema/regex storage budgets are 64 MB / 32 MB. Regex matching
+  is limited to 64 MB of estimated state storage and 300,000 cumulative states.
+  These are deterministic engine budgets, not allocator-level heap caps.
+  Exhausted work, depth, or storage budgets return an explicit evaluation error,
+  never a false ordinary mismatch.
 - Unsupported dialects, unresolved references, malformed schemas, and exhausted budgets
   produce an explicit schema error, distinct from an instance validation mismatch.
 
-This is a bounded validation profile, **not** a claim that every possible JSON Schema can
-be evaluated. The native source and documented local vendor patches/provenance are available in
-[`native/`](native/) and [`vendor/README.md`](vendor/README.md).
+This is a bounded validation profile, **not** a claim that every possible JSON Schema
+can be evaluated. `format` and content keywords are annotations, not opt-in format
+assertions; unsupported required vocabularies fail explicitly. No JavaScript evaluator
+is linked.
 
 ## Verification
 
@@ -827,7 +836,7 @@ blood build mcp.demo.main -o build/full
 python3 tests/interop.py --server build/echo
 python3 tests/full_interop.py --server build/full
 python3 tests/native_stdio_lifecycle.py --server build/full
-python3 tests/io_cancellation_safety.py --sanitize
+python3 tests/io_cancellation_safety.py
 blood build mcp.http_example.main -o build/http-echo
 python3 tests/http_interop.py --server build/http-echo
 ```
@@ -848,8 +857,9 @@ Pinned schema sources used for verification are recorded in [`docs/specification
 The full test checks manifest digests, directories, event replay/push, a task handle across
 process restart, task notifications, MRTR, and cancellation **during** a running callback.
 The lifecycle test also checks that malformed cancellation cannot release a still-live
-subscription ID, with a valid cancellation/reuse control. Native sanitizer tests check
-the cancellation fast path and exact params-rooted depth/node boundaries separately.
+subscription ID, with a valid cancellation/reuse control and redirected-file/EOF cases.
+Blood tests check the cancellation fast path and exact params-rooted depth/node
+boundaries separately.
 
 For upstream JSON Schema reference and regex conformance (using a local, pinned suite checkout):
 
@@ -859,13 +869,15 @@ python3 tests/schema_conformance.py --suite PATH/TO/JSON-Schema-Test-Suite
 python3 tests/schema_regex_safety.py
 ```
 
-The adapter exercises the same C ABI as Blood. The harness selects all offline 2020-12
+The adapter calls the same Blood validator as SDK consumers. The harness selects offline 2020-12
 cases from `anchor`, `ref`, `dynamicRef`, `defs` (when present), `id`, `pattern`,
 `patternProperties`, and the optional ECMAScript/non-BMP regex files. It separately
 reports external-retriever and other-dialect exclusions and never counts an evaluation
-error as an ordinary invalid-instance result. Native bounds/error-recovery checks can
-also be run under ASan/UBSan using `tests/build_schema_driver.py --sanitize` followed by
-`tests/schema_regex_safety.py --driver build/schema-driver-sanitized`.
+error as an ordinary invalid-instance result. Use `--all-keywords` to cover all ordinary
+keyword files and `--dialect 7`, `--dialect 2019`, or `--dialect 2020` for the three
+supported dialects. External-resource fixtures and opt-in format-assertion groups
+are counted and excluded, not reported as passes. `tests/build_schema_driver.py --dev`
+enables Blood development checks.
 
 ## Explicit exclusions
 

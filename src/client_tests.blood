@@ -5,7 +5,7 @@ priv fn test_client() -> Client {
 }
 
 test "client and server discovery round trip" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let c = test_client()
     let s = test_server()
     let (id, request) = c.discover()?
@@ -18,7 +18,7 @@ test "client and server discovery round trip" {
 }
 
 test "client includes metadata independently on every request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = test_client()
     for method in ["server/discover", "tools/list", "resources/list", "prompts/list"] {
         let (_id, raw) = c.request(method, Empty {})?
@@ -34,7 +34,7 @@ test "client includes metadata independently on every request" {
 }
 
 test "client tools resources and prompts round trip" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let c = test_client()
     let s = test_server()
     let (id, request) = c.list_tools()?
@@ -59,7 +59,7 @@ test "client tools resources and prompts round trip" {
 }
 
 test "client rejects non-object params and arguments before sending" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = test_client()
     assert (try c.request("tools/list", "not an object")).is_err()
     assert (try c.call_tool("echo", std.json.Value.Null)).is_err()
@@ -69,7 +69,7 @@ test "client rejects non-object params and arguments before sending" {
 }
 
 test "client rejects unknown ids and duplicate responses" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let c = test_client()
     let s = test_server()
     let (id, request) = c.discover()?
@@ -82,7 +82,7 @@ test "client rejects unknown ids and duplicate responses" {
 }
 
 test "client surfaces remote errors separately from local validation errors" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let c = test_client()
     let s = test_server()
     let (id, request) = c.read_resource("memory://missing")?
@@ -93,7 +93,7 @@ test "client surfaces remote errors separately from local validation errors" {
 }
 
 test "client cancellation forgets pending calls and encodes stdio notification" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = test_client()
     let (id, _request) = c.discover()?
     let note = c.cancel(id, "deadline exceeded")?
@@ -104,7 +104,7 @@ test "client cancellation forgets pending calls and encodes stdio notification" 
 }
 
 test "client accepts omitted legacy resultType but rejects unknown types" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = test_client()
     let (id, _req) = c.request("anything", Empty {})?
     let out = std.bytes.Bytes.new()
@@ -118,7 +118,7 @@ test "client accepts omitted legacy resultType but rejects unknown types" {
 }
 
 test "client exposes input_required without treating it as a complete result" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = test_client()
     let (id, _req) = c.request("tools/call", Empty {})?
     let response = jsonrpc.Response.ok_raw(id.clone(), r#"{"resultType":"input_required","requestState":"opaque-state"}"#)?
@@ -128,7 +128,7 @@ test "client exposes input_required without treating it as a complete result" {
 }
 
 test "client rejects malformed input_required and response batches" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = test_client()
     let (id, _req) = c.request("tools/call", Empty {})?
     let response = jsonrpc.Response.ok_raw(id.clone(), r#"{"resultType":"input_required"}"#)?
@@ -140,7 +140,7 @@ test "client rejects malformed input_required and response batches" {
 }
 
 test "result metadata may omit the recommended server identity" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = test_client()
     let (id, _request) = c.list_tools()?
     let response = jsonrpc.Response.ok_raw(id.clone(), r#"{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":[],"_meta":{"com.example/note":"test"}}"#)?

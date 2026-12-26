@@ -70,7 +70,7 @@ test "annotation models retain omitted fields empty objects empty audiences and 
     }
 }
 test "existing receipt and emission guards continue rejecting malformed annotation wire data" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let content = annotation_content(std.json.Value.parse(r#"{"priority":1.000000000000000000000000001}"#)?, "text")?
         let body = tool_call_content(content)?
         assert_bad_core_payload<CallToolResult>("tools/call", body)?
@@ -120,7 +120,7 @@ test "annotation extension setters retain ownership replace atomically and canno
 }
 
 test "typed annotations survive content emission receipt and catalog retention with exact priorities" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let server = test_server()
         let annotations = std.json.Value.parse(r#"{"audience":["user","assistant"],"priority":0.99999999999999999999999999,"future":[null,0.5]}"#)?

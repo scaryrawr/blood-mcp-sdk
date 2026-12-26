@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Exercise native-reader + Blood-runner live-ID cleanup with a compiled server."""
 import argparse
+import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 
 from full_interop import Peer, PREFIX
@@ -50,7 +53,23 @@ def main():
             peer.close()
         finally:
             peer.kill()
-    print(f"Native stdio lifecycle passed: {len(cases)} retained live-ID rejection cases and valid cancellation/reuse")
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "echo", "arguments": {"text": "redirected input"}, "_meta": {
+                PREFIX + "protocolVersion": "2026-07-28", PREFIX + "clientCapabilities": {}}}}
+        regular_input = Path(temp) / "input.jsonl"
+        regular_input.write_text(json.dumps(request) + "\n")
+        for source in (Path("/dev/null"), regular_input):
+            with source.open("rb") as stream:
+                result = subprocess.run([str(args.server.resolve())], stdin=stream, capture_output=True,
+                    env={**os.environ, "MCP_DEMO_TASKS": str(Path(temp) / "redirected-tasks.json")}, timeout=10)
+            assert result.returncode == 0, (source, result.returncode, result.stderr)
+            assert not result.stderr, (source, result.stderr)
+            if source == regular_input:
+                response = json.loads(result.stdout)
+                assert response["id"] == 1 and response["result"]["content"][0]["text"] == "redirected input", response
+            else:
+                assert not result.stdout, result.stdout
+    print(f"Concurrent stdio lifecycle passed: {len(cases)} retained live-ID rejection cases, valid cancellation/reuse, and redirected stdin")
 
 
 if __name__ == "__main__":

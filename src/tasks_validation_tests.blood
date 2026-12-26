@@ -7,7 +7,7 @@ priv fn terminal_task(result: Option<std.json.Value>) -> Task {
 }
 
 test "completed task validation rejects missing null scalar and array results" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let missing = try validate(terminal_task(.None))
     assert missing is .Err(error) && error.code == -32602
     for raw in ["null", r#""not-an-object""#, "[]", "[{}]", "true", "42", "0.5"] {
@@ -19,7 +19,7 @@ test "completed task validation rejects missing null scalar and array results" {
 }
 
 test "completed task validation accepts empty objects and arbitrary nested JSON inside objects" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     validate(terminal_task(.Some(mcp.empty_object())))?
     let object = std.json.Value.parse(r#"{"resultType":"complete","content":[],"structuredContent":null,"nested":{"number":0.5,"array":[true,null,"value"]}}"#)?
     validate(terminal_task(.Some(object.clone())))?
@@ -28,7 +28,7 @@ test "completed task validation accepts empty objects and arbitrary nested JSON 
 }
 
 test "task store load rejects malformed completed result snapshots without modifying files or live state" {
-    provide { std.sys.MemFs, mcp.schema.Native } {
+    provide { std.sys.MemFs, mcp.schema.Native.Pure } {
         let store = Store.new()
         let first = store.create("alice", 0, "2026-12-24T00:00:00Z", .None)?
         store.complete("alice", first.task_id, 0, "2026-12-24T00:00:00Z", std.json.Value.parse(r#"{"marker":"keep"}"#)?)?

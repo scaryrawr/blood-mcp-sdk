@@ -28,7 +28,7 @@ priv fn payload_note(id: jsonrpc.Id, event_id: str, data: std.json.Value) -> str
 }
 
 test "client event payload mismatches do not reserve IDs advance cursors or close subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for raw in ["{}", r#"{"value":"wrong"}"#, r#"{"value":0.5}"#, r#"{"value":1,"extra":true}"#] {
             let c = payload_client()?
             let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
@@ -47,7 +47,7 @@ test "client event payload mismatches do not reserve IDs advance cursors or clos
 }
 
 test "already seen event IDs still undergo bound payload validation before duplicate suppression" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
         c.receive_notification(termination_active(id)?)?
@@ -64,7 +64,7 @@ test "already seen event IDs still undergo bound payload validation before dupli
 }
 
 test "payload rejection cannot rotate a full event deduplication ring" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
         c.receive_notification(termination_active(id)?)?
@@ -84,7 +84,7 @@ test "payload rejection cannot rotate a full event deduplication ring" {
 }
 
 test "event descriptor refresh applies to new streams without rebinding existing subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (old, _request) = c.extension_request("events/stream", termination_params("old-progress"))?
         c.receive_notification(termination_active(old)?)?
@@ -105,7 +105,7 @@ test "event descriptor refresh applies to new streams without rebinding existing
 }
 
 test "malformed event descriptor pages cannot partially weaken the client registry" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let invalid = payload_descriptor("integer")?
         invalid.name = "bad-second"
@@ -128,7 +128,7 @@ test "malformed event descriptor pages cannot partially weaken the client regist
 }
 
 test "unknown event descriptors unsupported delivery and invalid subscription arguments allocate no request IDs" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let control = payload_client()?
         for raw in [r#"{"name":"unknown"}"#, "{}", r#"{"name":"changed","arguments":null}"#,
@@ -151,7 +151,7 @@ test "unknown event descriptors unsupported delivery and invalid subscription ar
 }
 
 test "events list replies validate descriptor presence duplicate names and required raw fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let descriptor = to_value(payload_descriptor("integer")?)?
         let missing_delivery = control_field(descriptor, "delivery", .None)
@@ -181,7 +181,7 @@ test "events list replies validate descriptor presence duplicate names and requi
 }
 
 test "polled event payloads are validated against the descriptor bound to the request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         for data in [std.json.Value.parse(r#"{"value":"bad"}"#)?, std.json.Value.parse(r#"{"value":1}"#)?] {
             let (id, _request) = c.extension_request("events/poll", events.PollParams { name: "changed" })?
@@ -198,7 +198,7 @@ test "polled event payloads are validated against the descriptor bound to the re
 }
 
 test "payload validation preserves unrelated event streams list subscriptions and ordinary progress" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (target, _request) = c.extension_request("events/stream", termination_params("target-progress"))?
         let (peer, _request) = c.extension_request("events/stream", termination_params("peer-progress"))?
@@ -228,7 +228,7 @@ test "payload validation preserves unrelated event streams list subscriptions an
 }
 
 test "standalone routers require validated event bindings and registry replacement is atomic" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = NotificationRouter.new()
         let id = jsonrpc.Id.str("stream")
         assert (try router.register(id, "events/stream", termination_params("progress"))).is_err()
@@ -255,7 +255,7 @@ test "standalone routers require validated event bindings and registry replaceme
 }
 
 test "event catalog changes commit only after the requested result decoder succeeds" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (id, _request) = c.extension_request("events/list", Empty {})?
         let values: Vec<events.EventType> = [payload_descriptor("string")?]
@@ -273,7 +273,7 @@ test "event catalog changes commit only after the requested result decoder succe
 }
 
 test "pending poll requests retain their original payload descriptor across catalog refresh" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (id, _request) = c.extension_request("events/poll", events.PollParams { name: "changed" })?
         receive_event_page(mut c, [payload_descriptor("string")?])?
@@ -291,7 +291,7 @@ test "pending poll requests retain their original payload descriptor across cata
 }
 
 test "client event catalogs preserve paginated descriptors and recognize unsupported remote delivery modes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let remote = payload_descriptor("integer")?
         remote.name = "webhook-only"
@@ -313,7 +313,7 @@ test "client event catalogs preserve paginated descriptors and recognize unsuppo
 }
 
 test "event payload binding preserves local references and validates data separately from transport metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let descriptor = payload_descriptor("integer")?
         descriptor.payload_schema = std.json.Value.parse(r##"{"$id":"https://example.test/event","$defs":{"value":{"type":"integer"}},"type":"object","properties":{"value":{"$ref":"#/$defs/value"},"_meta":{"type":"string"}},"required":["value","_meta"],"additionalProperties":false}"##)?
@@ -331,7 +331,7 @@ test "event payload binding preserves local references and validates data separa
 }
 
 test "poll envelope and occurrence batch failures expose no partial results and release pending state" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let good = events.PollResult { events: [events.Occurrence { event_id: "good", name: "changed",
             timestamp: "2026-12-24T00:00:00Z", data: std.json.Value.parse(r#"{"value":1}"#)? }],
@@ -361,7 +361,7 @@ test "poll envelope and occurrence batch failures expose no partial results and 
 }
 
 test "repeated payload mismatches preserve a pending event stream for same ID correction" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
         c.receive_notification(termination_active(id)?)?
@@ -380,7 +380,7 @@ test "repeated payload mismatches preserve a pending event stream for same ID co
 }
 
 test "subprocess event discovery binds payload validation before delivering a corrected same ID occurrence" {
-    provide { std.sys.Host, schema.Native } {
+    provide { std.sys.Host, schema.Native.Pure } {
         let command = std.sys.command("python3")
         command.args = ["-u", "-c", r#"import json,sys
 prefix='io.modelcontextprotocol/'

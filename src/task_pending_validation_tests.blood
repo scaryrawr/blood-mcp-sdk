@@ -53,7 +53,7 @@ priv fn pending_validation_task(requests: std.json.Value) -> tasks.Task {
 }
 
 test "input required tasks reject malformed pending maps and method specific request shapes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for requests in malformed_pending_requests()? {
             let result = try tasks.validate(pending_validation_task(requests))
             assert result is .Err(error) && error.code == -32602
@@ -65,7 +65,7 @@ test "input required tasks reject malformed pending maps and method specific req
 }
 
 test "pending task snapshots reject malformed request maps without modifying files or live state" {
-    provide { schema.Native, std.sys.MemFs } {
+    provide { schema.Native.Pure, std.sys.MemFs } {
         let store = tasks.Store.new()
         let task = store.create("alice", 0, "2026-12-24T00:00:00Z", .None)?
         let requests = valid_pending_requests()?
@@ -97,7 +97,7 @@ test "pending task snapshots reject malformed request maps without modifying fil
 }
 
 test "incoming malformed pending task notifications cannot close or poison subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let c = test_client()
         let (discovery, request) = c.discover()?
@@ -129,7 +129,7 @@ test "incoming malformed pending task notifications cannot close or poison subsc
 }
 
 test "malformed pending task publication preserves matching and unrelated subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         task_delivery_listen(mut server, jsonrpc.Id.int(1), NotificationFilter { task_ids: .Some(["pending-validation"]) }, .None)?
         task_delivery_listen(mut server, jsonrpc.Id.int(2), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
@@ -148,7 +148,7 @@ test "malformed pending task publication preserves matching and unrelated subscr
 }
 
 test "pending task validation accepts all supported request variants and the bounded request limit" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         tasks.validate(pending_validation_task(valid_pending_requests()?))?
         let maximum = std.json.object()
         for i in 0..32 {

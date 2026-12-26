@@ -1,7 +1,7 @@
 namespace mcp.stdio
 
 test "subprocess client exchanges newline messages and reaps child on close" {
-    provide { std.sys.Host, mcp.schema.Native } {
+    provide { std.sys.Host, mcp.schema.Native.Pure } {
         let command = std.sys.command("python3")
         command.args = ["-u", "-c", "import sys,json\nfor line in sys.stdin:\n r=json.loads(line); print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':{'resultType':'complete'}}),flush=True)"]
         let connection = ProcessConnection.open(command, 4096)?
@@ -32,7 +32,7 @@ test "subprocess client exchanges newline messages and reaps child on close" {
 }
 
 test "subprocess request deadlines cancel pending ids without accepting late replies" {
-    provide { std.sys.Host, mcp.schema.Native } {
+    provide { std.sys.Host, mcp.schema.Native.Pure } {
         let command = std.sys.command("python3")
         command.args = ["-u", "-c", "import sys,time\nfor line in sys.stdin: time.sleep(1)"]
         let client = mcp.Client.new(mcp.Implementation { name: "test", version: "1" })

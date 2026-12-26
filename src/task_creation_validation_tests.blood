@@ -28,7 +28,7 @@ priv fn malformed_creation_values() -> Vec<std.json.Value> fails { std.json.Bad 
 }
 
 test "server emits base creation handles in every status without requiring status specific details" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         for status in [tasks.Status.Working, .InputRequired, .Completed, .Failed, .Cancelled] {
             let task = bare_creation_task(status)
@@ -51,7 +51,7 @@ test "server emits base creation handles in every status without requiring statu
 }
 
 test "client accepts base creation handles on every eligible method independently of detailed task invariants" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         for status in [tasks.Status.Working, .InputRequired, .Completed, .Failed, .Cancelled] {
             for method in ["tools/call", "resources/read", "prompts/get"] {
@@ -70,7 +70,7 @@ test "client accepts base creation handles on every eligible method independentl
 }
 
 test "bare creation handles never relax server client or publication detailed task checks" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let c = task_get_client()?
         task_delivery_listen(mut server, jsonrpc.Id.str("unrelated"), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
@@ -96,7 +96,7 @@ test "bare creation handles never relax server client or publication detailed ta
 }
 
 test "client rejects malformed creation base fields and supplied details without disturbing other requests" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let (unrelated, _request) = c.list_tools()?
         for value in malformed_creation_values()? {
@@ -115,7 +115,7 @@ test "client rejects malformed creation base fields and supplied details without
 }
 
 test "creation serializer rejects malformed typed base fields and supplied result or input details" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let base = bare_creation_task(.Working)
         let malformed: Vec<tasks.Task> = []
         let task = base.clone()
@@ -145,7 +145,7 @@ test "creation serializer rejects malformed typed base fields and supplied resul
 }
 
 test "creation handles preserve well formed optional details and their existing capability checks" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         let c = task_get_client()?
         for value in valid_task_get_results()? {
@@ -165,7 +165,7 @@ test "creation handles preserve well formed optional details and their existing 
 }
 
 test "creation result method and extension restrictions remain enforced" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let value = creation_wire(to_value(bare_creation_task(.Working))?)
         for method in ["tools/list", "server/discover", "tasks/get"] {
@@ -185,7 +185,7 @@ test "creation result method and extension restrictions remain enforced" {
 }
 
 test "repeated invalid creation replies release pending and progress slots before a valid bare handle" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let invalid = creation_wire(task_get_field(task_get_fixture("working"), "ttlMs", .None))
         for _i in 0..256 {
@@ -204,7 +204,7 @@ test "repeated invalid creation replies release pending and progress slots befor
 }
 
 test "server creation validation rejects supplied malformed details without closing subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = strict_server()
         server.enable_extension(tasks.ID, empty_object())?
         let c = task_get_client()?

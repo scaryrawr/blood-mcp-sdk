@@ -14,7 +14,7 @@ priv fn input_store() -> (Store, Task) needs { mcp.schema.Native } fails { jsonr
 }
 
 test "known task response keys reject scalar and malformed method result shapes atomically" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let (store, task) = input_store()?
         let before = std.json.encode(store)
         for raw in [
@@ -47,7 +47,7 @@ test "known task response keys reject scalar and malformed method result shapes 
 }
 
 test "mixed valid and invalid task response batch cannot consume any pending input" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let (store, task) = input_store()?
         let before = std.json.encode(store)
         let responses = std.json.Value.parse(r#"{"form":{"action":"accept","content":{"name":"Ada","score":0.5}},"roots":{"roots":"invalid"},"unknown":null}"#)?
@@ -58,7 +58,7 @@ test "mixed valid and invalid task response batch cannot consume any pending inp
 }
 
 test "valid task responses accept fractional form numbers sampling blocks and file roots" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let (store, task) = input_store()?
         store.update("alice", task.task_id, 1, INPUT_TIME, std.json.Value.parse(r#"{"form":{"action":"accept","content":{"name":"Ada","score":0.5}},"unknown":null}"#)?)?
         assert store.get("alice", task.task_id, 1)?.status == .InputRequired
@@ -83,7 +83,7 @@ test "valid task responses accept fractional form numbers sampling blocks and fi
 }
 
 test "task elicitation cancellation decline and URL acceptance have mode correct results" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         for action in ["decline", "cancel"] {
             let (store, task) = input_store()?
             let response = std.json.object()
@@ -105,7 +105,7 @@ test "task elicitation cancellation decline and URL acceptance have mode correct
 }
 
 test "malformed task input update does not persist or publish transaction changes" {
-    provide { mcp.schema.Native, std.sys.MemFs } {
+    provide { mcp.schema.Native.Pure, std.sys.MemFs } {
         let (store, task) = input_store()?
         store.save("/tasks.json")?
         let before = std.sys.Fs.read_text("/tasks.json")?
@@ -127,7 +127,7 @@ test "malformed task input update does not persist or publish transaction change
 }
 
 test "invalid input request configuration does not move a task out of working" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let store = Store.new()
         let task = store.create("alice", 0, INPUT_TIME, .None)?
         for raw in [r#"{"one":{"method":"unknown"}}"#, r#"{"one":{"method":"elicitation/create","params":{"message":"Missing schema"}}}"#] {

@@ -1,0 +1,519 @@
+namespace mcp.schema.ecma
+
+@derive(Copy)
+priv struct Range { lo: u32, hi: u32 }
+priv struct Atom {
+    kind: u8 = 0,
+    children: Vec<u64> = [],
+    ranges: Vec<Range> = [],
+    properties: Vec<u64> = [],
+    negate: bool = false,
+    min: u64 = 0,
+    max: u64 = 0,
+    group: u64 = 0,
+    name: str = "",
+    captures: Vec<u64> = [],
+    lazy: bool = false,
+}
+
+/// A Unicode ECMAScript pattern, with an explicit work budget (including backtracking).
+pub struct Pattern {
+    priv nodes: Vec<Atom> = [],
+    priv root: u64 = 0,
+    priv groups: u64 = 0,
+    priv names: Map<str, u64> = Map.new(),
+    priv properties: Vec<regex.Matcher> = [],
+    priv memory: u64 = 0,
+}
+priv struct Parser { text: str, at: u64 = 0, depth: u64 = 0, pattern: Pattern = Pattern {} }
+priv struct State { at: u64, starts: Vec<u64>, ends: Vec<u64> }
+priv struct RepeatFrame { state: State, count: u64, exit: bool = false }
+@derive(Copy)
+priv struct Work { steps: u64 = 0, states: u64 = 0, memory: u64 = 0 }
+
+priv fn charge(mut work: Work, n: u64) fails { mcp.schema.Error } {
+    if n > 1_000_000 - work.steps { fail mcp.schema.Error { message: "ECMAScript regex work budget exceeded" } }
+    work.steps += n
+}
+priv fn bad() fails { mcp.schema.Error } {
+    fail mcp.schema.Error { message: "Invalid ECMAScript Unicode regular expression" }
+}
+priv fn peek(p: Parser) -> u8 {
+    if p.at < p.text.len() { p.text.byte(p.at) } else { 0 }
+}
+priv fn add(mut p: Parser, move atom: Atom) -> u64 fails { mcp.schema.Error } {
+    if p.pattern.nodes.len() >= 100_000 { fail mcp.schema.Error { message: "ECMAScript regex compile budget exceeded" } }
+    let id = p.pattern.nodes.len()
+    for child in atom.children {
+        for capture in p.pattern.nodes[child].captures { if !atom.captures.contains(capture) { atom.captures.push(capture) } }
+    }
+    if atom.kind == 8 { atom.captures.push(atom.group) }
+    let memory = 512 + atom.children.len() * 16 + atom.captures.len() * 16 + atom.ranges.len() * 16 + atom.name.len()
+    if memory > 32_000_000 - p.pattern.memory { fail mcp.schema.Error { message: "ECMAScript regex compile memory budget exceeded" } }
+    p.pattern.memory += memory
+    p.pattern.nodes.push(move atom)
+    id
+}
+priv fn scalar(mut p: Parser) -> u32 fails { mcp.schema.Error } {
+    if p.at >= p.text.len() { bad()? }
+    let c = std.text.decode_char(p.text, p.at)
+    p.at += c.len
+    let code: u32 = c.c
+    code
+}
+priv fn hex(mut p: Parser, count: u64) -> u32 fails { mcp.schema.Error } {
+    let out: u32 = 0
+    for _ in 0..count {
+        let c = peek(p)
+        let digit: u32 = if c >= 48 && c <= 57 { (c - 48).to_u32() }
+            else if c >= 65 && c <= 70 { (c - 55).to_u32() }
+            else if c >= 97 && c <= 102 { (c - 87).to_u32() }
+            else { bad()?
+                0 }
+        out = out * 16 + digit
+        p.at += 1
+    }
+    out
+}
+priv fn number(mut p: Parser) -> u64 fails { mcp.schema.Error } {
+    let start = p.at
+    let n: u64 = 0
+    while peek(p) >= 48 && peek(p) <= 57 {
+        if n > 100_000 { fail mcp.schema.Error { message: "ECMAScript regex repeat budget exceeded" } }
+        n = n * 10 + (peek(p) - 48).to_u64()
+        p.at += 1
+    }
+    if p.at == start { bad()? }
+    n
+}
+priv fn name(mut p: Parser) -> str fails { mcp.schema.Error } {
+    let start = p.at
+    while peek(p) != 62 {
+        if p.at >= p.text.len() { bad()? }
+        let c = scalar(mut p)?
+        if c < 128 && !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 36 || p.at > start + 1 && c >= 48 && c <= 57) { bad()? }
+    }
+    if p.at == start { bad()? }
+    let result = p.text[start..p.at].clone()
+    p.at += 1
+    result
+}
+priv fn category(s: str) -> bool {
+    for name in ["C", "Other", "Cc", "Control", "cntrl", "Cf", "Format", "Cn", "Unassigned", "Co", "Private_Use", "Cs", "Surrogate",
+        "L", "Letter", "LC", "Cased_Letter", "Ll", "Lowercase_Letter", "Lm", "Modifier_Letter", "Lo", "Other_Letter", "Lt", "Titlecase_Letter", "Lu", "Uppercase_Letter",
+        "M", "Mark", "Mc", "Spacing_Mark", "Me", "Enclosing_Mark", "Mn", "Nonspacing_Mark",
+        "N", "Number", "Nd", "Decimal_Number", "digit", "Nl", "Letter_Number", "No", "Other_Number",
+        "P", "Punctuation", "punct", "Pc", "Connector_Punctuation", "Pd", "Dash_Punctuation", "Pe", "Close_Punctuation", "Pf", "Final_Punctuation", "Pi", "Initial_Punctuation", "Po", "Other_Punctuation", "Ps", "Open_Punctuation",
+        "S", "Symbol", "Sc", "Currency_Symbol", "Sk", "Modifier_Symbol", "Sm", "Math_Symbol", "So", "Other_Symbol",
+        "Z", "Separator", "Zl", "Line_Separator", "Zp", "Paragraph_Separator", "Zs", "Space_Separator"] {
+        if s == name { return true }
+    }
+    false
+}
+priv fn property_name(s: str) -> bool {
+    let eq = s.find("=") ?? s.len()
+    if eq < s.len() {
+        let key = s[..eq]
+        let value = s[eq + 1..]
+        if key == "General_Category" || key == "gc" { return category(value) }
+        if key != "Script" && key != "sc" && key != "Script_Extensions" && key != "scx" { return false }
+        for i in 0..170 { if regex.ucd.SCRIPT_NAMES[i] == value { return true } }
+        // ISO 15924 aliases are case-sensitive four-letter identifiers.
+        return value.len() == 4 && value.byte(0) >= 65 && value.byte(0) <= 90
+            && value.byte(1) >= 97 && value.byte(1) <= 122 && value.byte(2) >= 97 && value.byte(2) <= 122 && value.byte(3) >= 97 && value.byte(3) <= 122
+    }
+    if category(s) { return true }
+    for name in ["ASCII", "ASCII_Hex_Digit", "Alphabetic", "Any", "Assigned", "Bidi_Control", "Bidi_Mirrored",
+        "Case_Ignorable", "Cased", "Changes_When_Casefolded", "Changes_When_Casemapped", "Changes_When_Lowercased", "Changes_When_NFKC_Casefolded", "Changes_When_Titlecased", "Changes_When_Uppercased",
+        "Dash", "Default_Ignorable_Code_Point", "Deprecated", "Diacritic", "Emoji", "Emoji_Component", "Emoji_Modifier", "Emoji_Modifier_Base", "Emoji_Presentation", "Extended_Pictographic", "Extender",
+        "Grapheme_Base", "Grapheme_Extend", "Hex_Digit", "IDS_Binary_Operator", "IDS_Trinary_Operator", "ID_Continue", "ID_Start", "Ideographic", "Join_Control", "Logical_Order_Exception", "Lowercase",
+        "Math", "Noncharacter_Code_Point", "Pattern_Syntax", "Pattern_White_Space", "Quotation_Mark", "Radical", "Regional_Indicator", "Sentence_Terminal", "Soft_Dotted", "Terminal_Punctuation",
+        "Unified_Ideograph", "Uppercase", "Variation_Selector", "White_Space", "XID_Continue", "XID_Start"] { if s == name { return true } }
+    for alias in ["ASCII", "ASCII_Hex_Digit", "AHex", "Any", "Assigned", "Alpha", "Bidi_C", "Bidi_M", "CI", "CWCF", "CWCM", "CWL", "CWKCF", "CWT", "CWU", "DI", "Dep", "Dia", "EComp", "EMod", "EBase", "EPres", "ExtPict", "Ext", "Gr_Base", "Gr_Ext", "Hex", "IDC", "IDS", "Ideo", "Join_C", "LOE", "Lower", "NChar", "Pat_Syn", "Pat_WS", "QMark", "RI", "SD", "STerm", "Term", "UIdeo", "Upper", "VS", "WSpace", "space", "XIDC", "XIDS"] { if s == alias { return true } }
+    false
+}
+priv fn escaped(mut p: Parser, in_class: bool) -> Atom fails { mcp.schema.Error } {
+    if p.at >= p.text.len() { bad()? }
+    let c = scalar(mut p)?
+    let a = Atom { kind: 1 }
+    if c == 100 || c == 68 {
+        a.ranges.push(Range { lo: 48, hi: 57 })
+        a.negate = c == 68
+        return a
+    }
+    if c == 119 || c == 87 {
+        for r in [Range { lo: 48, hi: 57 }, Range { lo: 65, hi: 90 }, Range { lo: 95, hi: 95 }, Range { lo: 97, hi: 122 }] { a.ranges.push(r) }
+        a.negate = c == 87
+        return a
+    }
+    if c == 115 || c == 83 {
+        for r in [Range { lo: 9, hi: 13 }, Range { lo: 32, hi: 32 }, Range { lo: 160, hi: 160 },
+            Range { lo: 5760, hi: 5760 }, Range { lo: 8192, hi: 8202 }, Range { lo: 8232, hi: 8233 },
+            Range { lo: 8239, hi: 8239 }, Range { lo: 8287, hi: 8287 }, Range { lo: 12288, hi: 12288 }, Range { lo: 65279, hi: 65279 }] { a.ranges.push(r) }
+        a.negate = c == 83
+        return a
+    }
+    if (c == 98 || c == 66) && !in_class { return Atom { kind: 5, negate: c == 66 } }
+    if c >= 49 && c <= 57 {
+        if in_class { bad()? }
+        p.at -= 1
+        return Atom { kind: 10, group: number(mut p)? }
+    }
+    if c == 107 {
+        if in_class || peek(p) != 60 { bad()? }
+        p.at += 1
+        return Atom { kind: 10, name: name(mut p)? }
+    }
+    if c == 112 || c == 80 {
+        if peek(p) != 123 { bad()? }
+        p.at += 1
+        let start = p.at
+        while peek(p) != 125 {
+            if p.at >= p.text.len() { bad()? }
+            p.at += 1
+        }
+        let property = p.text[start..p.at].clone()
+        p.at += 1
+        if !property_name(property) { bad()? }
+        // ECMAScript does not allow loose property-name matching or bare script names.
+        let options = regex.CompileOptions { budget: regex.BudgetMode.Runtime }
+        let letter = if c == 112 { "p" } else { "P" }
+        let source = if property == "Changes_When_NFKC_Casefolded" || property == "CWKCF" { normalization_property(c == 80) } else { "^\\$letter{$property}$" }
+        let matcher = regex.Matcher.compile(source, options) catch { regex.Refused { .. } => fail mcp.schema.Error { message: "Invalid Unicode property" } }
+        if p.pattern.memory > 31_000_000 { fail mcp.schema.Error { message: "ECMAScript regex Unicode table memory budget exceeded" } }
+        p.pattern.memory += 1_000_000
+        let id = p.pattern.properties.len()
+        p.pattern.properties.push(move matcher)
+        a.properties.push(id)
+        return a
+    }
+    let literal: u32 = match c {
+        110 => 10, 114 => 13, 116 => 9, 118 => 11, 102 => 12, 98 => 8,
+        48 => {
+            if peek(p) >= 48 && peek(p) <= 57 { bad()? }
+            0
+        },
+        120 => hex(mut p, 2)?,
+        117 => {
+            let v: u32 = 0
+            if peek(p) == 123 {
+                p.at += 1
+                let start = p.at
+                while peek(p) != 125 {
+                    if v > 0x10ffff || p.at >= p.text.len() { bad()? }
+                    v = v * 16 + hex(mut p, 1)?
+                }
+                if p.at == start || v > 0x10ffff { bad()? }
+                p.at += 1
+            } else {
+                v = hex(mut p, 4)?
+                if v >= 0xd800 && v <= 0xdbff && p.at + 6 <= p.text.len() && p.text[p.at..p.at + 2] == "\\u" {
+                    let saved = p.at
+                    p.at += 2
+                    let lo = hex(mut p, 4)?
+                    if lo >= 0xdc00 && lo <= 0xdfff { v = 0x10000 + (v - 0xd800) * 1024 + lo - 0xdc00 }
+                    else { p.at = saved }
+                }
+            }
+            v
+        },
+        99 => {
+            let x = scalar(mut p)?
+            if !(x >= 65 && x <= 90 || x >= 97 && x <= 122) { bad()? }
+            x % 32
+        },
+        x => {
+            let permitted = match x {
+                '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => true,
+                '-' => in_class,
+                _ => false,
+            }
+            if !permitted { bad()? }
+            x
+        },
+    }
+    a.ranges.push(Range { lo: literal, hi: literal })
+    a
+}
+priv fn class_item(mut p: Parser) -> Atom fails { mcp.schema.Error } {
+    if peek(p) == 92 { p.at += 1
+        return escaped(mut p, true)? }
+    let c = scalar(mut p)?
+    Atom { kind: 1, ranges: [Range { lo: c, hi: c }] }
+}
+priv fn character_class(mut p: Parser) -> u64 fails { mcp.schema.Error } {
+    let a = Atom { kind: 11 }
+    if peek(p) == 94 { p.at += 1
+        a.negate = true }
+    while peek(p) != 93 {
+        if p.at >= p.text.len() { bad()? }
+        let first = class_item(mut p)?
+        if peek(p) == 45 && p.at + 1 < p.text.len() && p.text.byte(p.at + 1) != 93 {
+            p.at += 1
+            let last = class_item(mut p)?
+            if first.negate || last.negate || first.ranges.len() != 1 || last.ranges.len() != 1 || !first.properties.is_empty() || !last.properties.is_empty() { bad()? }
+            let lo = first.ranges[0].lo
+            let hi = last.ranges[0].lo
+            if lo > hi { bad()? }
+            a.children.push(add(mut p, Atom { kind: 1, ranges: [Range { lo, hi }] })?)
+        } else { a.children.push(add(mut p, move first)?) }
+    }
+    p.at += 1
+    add(mut p, move a)?
+}
+priv fn term(mut p: Parser) -> u64 fails { mcp.schema.Error } {
+    let c = peek(p)
+    p.at += 1
+    let id = if c == 40 {
+        p.depth += 1
+        if p.depth > 256 { fail mcp.schema.Error { message: "ECMAScript regex compile depth budget exceeded" } }
+        let kind: u8 = 8
+        let neg = false
+        let group: u64 = 0
+        if peek(p) == 63 {
+            p.at += 1
+            let tag = peek(p)
+            p.at += 1
+            if tag == 58 { kind = 0 }
+            else if tag == 61 || tag == 33 { kind = 9
+                neg = tag == 33 }
+            else if tag == 60 {
+                if peek(p) == 61 || peek(p) == 33 { kind = 12
+                    neg = peek(p) == 33
+                    p.at += 1 }
+                else {
+                    let n = name(mut p)?
+                    if p.pattern.names.contains(n) { bad()? }
+                    p.pattern.groups += 1
+                    group = p.pattern.groups
+                    p.pattern.names.insert(n, group)
+                }
+            } else { bad()? }
+        } else { p.pattern.groups += 1
+            group = p.pattern.groups }
+        let child = expression(mut p)?
+        if peek(p) != 41 { bad()? }
+        p.at += 1
+        p.depth -= 1
+        if kind == 0 { child } else { add(mut p, Atom { kind, children: [child], group, negate: neg })? }
+    } else if c == 91 { character_class(mut p)? }
+    else if c == 92 { let a = escaped(mut p, false)?
+        add(mut p, move a)? }
+    else if c == 46 { add(mut p, Atom { kind: 2 })? }
+    else if c == 94 { add(mut p, Atom { kind: 3 })? }
+    else if c == 36 { add(mut p, Atom { kind: 4 })? }
+    else {
+        if c == 42 || c == 43 || c == 63 || c == 123 || c == 125 || c == 93 { bad()? }
+        p.at -= 1
+        let x = scalar(mut p)?
+        add(mut p, Atom { kind: 1, ranges: [Range { lo: x, hi: x }] })?
+    }
+    let q = peek(p)
+    if q != 42 && q != 43 && q != 63 && q != 123 { return id }
+    if p.pattern.nodes[id].kind == 3 || p.pattern.nodes[id].kind == 4 || p.pattern.nodes[id].kind == 5 || p.pattern.nodes[id].kind == 9 || p.pattern.nodes[id].kind == 12 { bad()? }
+    p.at += 1
+    let min: u64 = if q == 43 { 1 } else { 0 }
+    let max: u64 = if q == 63 { 1 } else { std.u64.MAX }
+    if q == 123 {
+        min = number(mut p)?
+        max = min
+        if peek(p) == 44 {
+            p.at += 1
+            max = if peek(p) == 125 { std.u64.MAX } else { number(mut p)? }
+        }
+        if peek(p) != 125 || max < min { bad()? }
+        p.at += 1
+    }
+    let lazy = peek(p) == 63
+    if lazy { p.at += 1 }
+    add(mut p, Atom { kind: 7, children: [id], min, max, lazy })?
+}
+priv fn expression(mut p: Parser) -> u64 fails { mcp.schema.Error } {
+    let choices: Vec<u64> = []
+    loop {
+        let sequence: Vec<u64> = []
+        while p.at < p.text.len() && peek(p) != 41 && peek(p) != 124 { sequence.push(term(mut p)?) }
+        choices.push(add(mut p, Atom { kind: 6, children: sequence })?)
+        if peek(p) != 124 { break }
+        p.at += 1
+    }
+    add(mut p, Atom { kind: 13, children: choices })?
+}
+pub fn compile(text: str) -> Pattern fails { mcp.schema.Error } {
+    if text.len() > 1_000_000 { fail mcp.schema.Error { message: "ECMAScript regex compile budget exceeded" } }
+    let p = Parser { text: text.clone() }
+    p.pattern.memory = text.len() * 2
+    p.pattern.root = expression(mut p)?
+    if p.at != text.len() { bad()? }
+    for i in 0..p.pattern.nodes.len() {
+        if p.pattern.nodes[i].kind == 10 {
+            if !p.pattern.nodes[i].name.is_empty() {
+                p.pattern.nodes[i].group = p.pattern.names.get(p.pattern.nodes[i].name) catch { NotFound => { bad()?
+                        0 } }
+            }
+            if p.pattern.nodes[i].group > p.pattern.groups { bad()? }
+        }
+    }
+    p.pattern
+}
+pub fn storage(p: Pattern) -> u64 { p.memory }
+priv fn word(c: u32) -> bool {
+    c >= 48 && c <= 57 || c >= 65 && c <= 90 || c == 95 || c >= 97 && c <= 122
+}
+priv fn atom_matches(p: Pattern, id: u64, c: u32, text: str) -> bool {
+    let a = p.nodes[id]
+    let yes = false
+    for r in a.ranges { if c >= r.lo && c <= r.hi { yes = true } }
+    for prop in a.properties { if p.properties[prop].matches(text) { yes = true } }
+    if a.kind == 11 { for child in a.children { if atom_matches(p, child, c, text) { yes = true } } }
+    if a.negate { !yes } else { yes }
+}
+priv fn reserve(s: State, mut work: Work) fails { mcp.schema.Error } {
+    charge(mut work, 1)?
+    work.states += 1
+    let memory = 128 + s.starts.len() * 32
+    if work.states > 300_000 || memory > 64_000_000 - work.memory { fail mcp.schema.Error { message: "ECMAScript regex state memory budget exceeded" } }
+    work.memory += memory
+}
+priv fn push(mut out: Vec<State>, move s: State, mut work: Work) fails { mcp.schema.Error } {
+    reserve(s, mut work)?
+    out.push(move s)
+}
+priv fn push_repeat(mut pending: Vec<RepeatFrame>, move frame: RepeatFrame, mut work: Work) fails { mcp.schema.Error } {
+    reserve(frame.state, mut work)?
+    pending.push(move frame)
+}
+priv fn run(p: Pattern, id: u64, text: str, chars: Vec<u32>, offsets: Vec<u64>, state: State, mut work: Work, depth: u64, backwards: bool) -> Vec<State> fails { mcp.schema.Error } {
+    charge(mut work, 1)?
+    if depth > 512 { fail mcp.schema.Error { message: "ECMAScript regex execution depth budget exceeded" } }
+    let a = p.nodes[id]
+    let out: Vec<State> = []
+    if a.kind == 6 {
+        let current: Vec<State> = [state.clone()]
+        for i in 0..a.children.len() {
+            let child = a.children[if backwards { a.children.len() - 1 - i } else { i }]
+            let next: Vec<State> = []
+            for s in current { for result in run(p, child, text, chars, offsets, s, mut work, depth + 1, backwards)? { push(mut next, result.clone(), mut work)? } }
+            current = move next
+            if current.is_empty() { break }
+        }
+        return current
+    }
+    if a.kind == 13 {
+        for child in a.children { for s in run(p, child, text, chars, offsets, state, mut work, depth + 1, backwards)? { push(mut out, s.clone(), mut work)? } }
+        return out
+    }
+    if a.kind == 7 {
+        // Explicit depth-first continuation frames preserve greedy/lazy and alternative priority
+        // without growing the native stack once per repetition.
+        let pending: Vec<RepeatFrame> = []
+        push_repeat(mut pending, RepeatFrame { state: state.clone(), count: 0 }, mut work)?
+        while !pending.is_empty() {
+            let frame = pending.pop() catch { NotFound => fail mcp.schema.Error { message: "Missing regex repetition frame" } }
+            if frame.exit {
+                push(mut out, move frame.state, mut work)?
+                continue
+            }
+            if frame.count >= a.min {
+                if a.lazy { push(mut out, frame.state.clone(), mut work)? }
+                else { push_repeat(mut pending, RepeatFrame { state: frame.state.clone(), count: frame.count, exit: true }, mut work)? }
+            }
+            if frame.count >= a.max { continue }
+            let clean = frame.state.clone()
+            for capture in p.nodes[a.children[0]].captures {
+                clean.starts[capture] = std.u64.MAX
+                clean.ends[capture] = std.u64.MAX
+            }
+            let results = run(p, a.children[0], text, chars, offsets, clean, mut work, depth + 1, backwards)?
+            for i in 0..results.len() {
+                let result = results[results.len() - 1 - i]
+                if result.at == frame.state.at && frame.count >= a.min { continue }
+                push_repeat(mut pending, RepeatFrame { state: result.clone(), count: frame.count + 1 }, mut work)?
+            }
+        }
+        return out
+    }
+    if a.kind == 8 {
+        let s = state.clone()
+        if backwards { s.ends[a.group] = state.at
+            s.starts[a.group] = std.u64.MAX }
+        else { s.starts[a.group] = state.at
+            s.ends[a.group] = std.u64.MAX }
+        for result in run(p, a.children[0], text, chars, offsets, s, mut work, depth + 1, backwards)? {
+            let r = result.clone()
+            if backwards { r.starts[a.group] = result.at } else { r.ends[a.group] = result.at }
+            push(mut out, move r, mut work)?
+        }
+        return out
+    }
+    if a.kind == 9 || a.kind == 12 {
+        // Lookahead always executes forwards; lookbehind always executes backwards,
+        // including when either assertion is nested inside the other.
+        let results = run(p, a.children[0], text, chars, offsets, state, mut work, depth + 1, a.kind == 12)?
+        if a.negate { if results.is_empty() { push(mut out, state.clone(), mut work)? } }
+        else if !results.is_empty() { let s = results[0].clone()
+            s.at = state.at
+            push(mut out, move s, mut work)? }
+        return out
+    }
+    let s = state.clone()
+    let yes = false
+    if a.kind == 1 || a.kind == 11 || a.kind == 2 {
+        if backwards && s.at > 0 || !backwards && s.at < chars.len() {
+            let index = if backwards { s.at - 1 } else { s.at }
+            let c = chars[index]
+            yes = if a.kind == 2 { c != 10 && c != 13 && c != 8232 && c != 8233 }
+                else { atom_matches(p, id, c, text[offsets[index]..offsets[index + 1]]) }
+            if yes { if backwards { s.at -= 1 } else { s.at += 1 } }
+        }
+    } else if a.kind == 3 { yes = s.at == 0 }
+    else if a.kind == 4 { yes = s.at == chars.len() }
+    else if a.kind == 5 {
+        let before = s.at > 0 && word(chars[s.at - 1])
+        let after = s.at < chars.len() && word(chars[s.at])
+        yes = if a.negate { before == after } else { before != after }
+    } else if a.kind == 10 {
+        let start = s.starts[a.group]
+        let end = s.ends[a.group]
+        if start == std.u64.MAX || end == std.u64.MAX { yes = true }
+        else {
+            let length = end - start
+            let available = if backwards { s.at } else { chars.len() - s.at }
+            if length <= available {
+                let from = if backwards { s.at - length } else { s.at }
+                yes = true
+                for i in 0..length { charge(mut work, 1)?
+                    if chars[start + i] != chars[from + i] { yes = false
+                        break } }
+                if yes { if backwards { s.at -= length } else { s.at += length } }
+            }
+        }
+    }
+    if yes { push(mut out, move s, mut work)? }
+    out
+}
+pub fn matches_with_budget(p: Pattern, text: str, mut steps: u64) -> bool fails { mcp.schema.Error } {
+    if text.len() > 16_000_000 { fail mcp.schema.Error { message: "ECMAScript regex input memory budget exceeded" } }
+    let chars: Vec<u32> = []
+    let offsets: Vec<u64> = [0]
+    let offset: u64 = 0
+    for c in text.chars() { let code: u32 = c
+        if p.memory + text.len() + (chars.len() + 2) * 24 > 48_000_000 { fail mcp.schema.Error { message: "ECMAScript regex input memory budget exceeded" } }
+        chars.push(code)
+        offset += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        offsets.push(offset) }
+    let work = Work { steps, memory: p.memory + text.len() + (chars.len() + 1) * 24 }
+    for start in 0..=chars.len() {
+        let s = State { at: start, starts: Vec.filled(p.groups + 1, std.u64.MAX), ends: Vec.filled(p.groups + 1, std.u64.MAX) }
+        if !run(p, p.root, text, chars, offsets, s, mut work, 0, false)?.is_empty() {
+            steps = work.steps
+            return true
+        }
+    }
+    steps = work.steps
+    false
+}
+pub fn matches(p: Pattern, text: str) -> bool fails { mcp.schema.Error } {
+    let steps: u64 = 0
+    matches_with_budget(p, text, mut steps)?
+}

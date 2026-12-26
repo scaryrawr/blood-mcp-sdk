@@ -20,7 +20,7 @@ priv fn answer_history_key(mut store: Store, task: Task) needs { mcp.schema.Nati
 }
 
 test "task answered input keys cannot be reused even for the identical request" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let (store, task) = history_store()?
         answer_history_key(mut store, task)?
         let before = std.json.encode(store)
@@ -35,7 +35,7 @@ test "task answered input keys cannot be reused even for the identical request" 
 }
 
 test "task pending input keys cannot be rebound to a different method or request body" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let (store, task) = history_store()?
         let before = std.json.encode(store)
         for requests in [history_requests("sampling/createMessage")?,
@@ -50,7 +50,7 @@ test "task pending input keys cannot be rebound to a different method or request
 }
 
 test "task history collision rejects the entire new request batch without reserving fresh keys" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let (store, task) = history_store()?
         let before = std.json.encode(store)
         let batch = std.json.Value.parse(r#"{
@@ -71,7 +71,7 @@ test "task history collision rejects the entire new request batch without reserv
 }
 
 test "task input history survives reload and rejects collisions without persisting transaction edits" {
-    provide { mcp.schema.Native, std.sys.MemFs } {
+    provide { mcp.schema.Native.Pure, std.sys.MemFs } {
         for answered in [false, true] {
             let (store, task) = history_store()?
             if answered { answer_history_key(mut store, task)? }
@@ -106,7 +106,7 @@ test "task input history survives reload and rejects collisions without persisti
 }
 
 test "unchanged pending requests can be repeated after reload with reordered members and numeric spelling" {
-    provide { mcp.schema.Native, std.sys.MemFs } {
+    provide { mcp.schema.Native.Pure, std.sys.MemFs } {
         let store = Store.new()
         let task = store.create("alice", 0, HISTORY_TIME, .None)?
         let original = std.json.Value.parse(r#"{"one":{"method":"roots/list","params":{"_meta":{"example.test/n":1,"example.test/label":"same"}}}}"#)?
@@ -125,7 +125,7 @@ test "unchanged pending requests can be repeated after reload with reordered mem
 }
 
 test "task input history is isolated per task and owner" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let (store, task) = history_store()?
         answer_history_key(mut store, task)?
         let second = store.create("alice", 0, HISTORY_TIME, .None)?
@@ -142,7 +142,7 @@ test "task input history is isolated per task and owner" {
 }
 
 test "failed durable task publication does not reserve input keys or alter the saved store" {
-    provide { mcp.schema.Native, std.sys.MemFs } {
+    provide { mcp.schema.Native.Pure, std.sys.MemFs } {
         let (store, task) = history_store()?
         store.save("/tasks.json")?
         let before = std.json.encode(store)
@@ -170,7 +170,7 @@ test "failed durable task publication does not reserve input keys or alter the s
 }
 
 test "task reload rejects malformed missing duplicate and inconsistent key history without rewriting the snapshot" {
-    provide { mcp.schema.Native, std.sys.MemFs } {
+    provide { mcp.schema.Native.Pure, std.sys.MemFs } {
         for answered in [false, true] {
             let (store, task) = history_store()?
             if answered { answer_history_key(mut store, task)? }
@@ -210,7 +210,7 @@ test "task reload rejects malformed missing duplicate and inconsistent key histo
 }
 
 test "task reload rejects duplicate orphan malformed and still pending collected input responses" {
-    provide { mcp.schema.Native, std.sys.MemFs } {
+    provide { mcp.schema.Native.Pure, std.sys.MemFs } {
         let (store, task) = history_store()?
         answer_history_key(mut store, task)?
         let canonical = std.json.encode(store)
@@ -245,7 +245,7 @@ test "task reload rejects duplicate orphan malformed and still pending collected
 }
 
 test "task lifetime input key limit rejects growth without evicting old bindings" {
-    provide { mcp.schema.Native, std.sys.MemFs } {
+    provide { mcp.schema.Native.Pure, std.sys.MemFs } {
         let store = Store.new()
         let task = store.create("alice", 0, HISTORY_TIME, .None)?
         // Build a near-limit fixture directly to avoid thousands of redundant schema evaluations.
@@ -283,7 +283,7 @@ test "task lifetime input key limit rejects growth without evicting old bindings
 }
 
 test "pending key rebinding compares exact JSON numbers without floating point rounding" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         for pair in [
             ["9007199254740992", "9007199254740993.0"],
             ["0.1", "0.1000000000000000000001"]
@@ -345,7 +345,7 @@ test "task request binding comparison enforces depth and work budgets without sc
 }
 
 test "task partial answers remain reserved while unchanged pending keys and new rounds proceed" {
-    provide { mcp.schema.Native, std.sys.MemFs } {
+    provide { mcp.schema.Native.Pure, std.sys.MemFs } {
         let (store, task) = history_store()?
         let both = std.json.Value.parse(r#"{"one":{"method":"roots/list"},"two":{"method":"roots/list"}}"#)?
         store.request_input("alice", task.task_id, 0, HISTORY_TIME, both)?

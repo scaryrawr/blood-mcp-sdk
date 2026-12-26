@@ -73,7 +73,7 @@ priv fn sampling_result() -> std.json.Value fails { std.json.Bad } {
 }
 
 test "server sampling tools and toolChoice presence require the tools sub capability on every MRTR method" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         for input in sampling_tool_inputs()? {
             for method in ["tools/call", "resources/read", "prompts/get"] {
@@ -90,7 +90,7 @@ test "server sampling tools and toolChoice presence require the tools sub capabi
 }
 
 test "missing or malformed sampling tools settings never grant support" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"tools":[]}"#)?)
         let settings: Vec<Option<std.json.Value>> = [.None, .Some(empty_object()), .Some(std.json.Value.parse(r#"{"context":{}}"#)?)]
@@ -110,7 +110,7 @@ test "missing or malformed sampling tools settings never grant support" {
 }
 
 test "client sampling tools preflight rejects before callbacks retry allocation or state replay" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let response = sampling_result()?
         for input in sampling_tool_inputs()? {
             let c = sampling_retry_client(.Some(empty_object()), input)?
@@ -130,7 +130,7 @@ test "client sampling tools preflight rejects before callbacks retry allocation 
 }
 
 test "client sampling tools checks reject malformed subsettings and validate the full batch before any fulfillment" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let params = std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"toolChoice":{"mode":"none"}}"#)?
         let input = retry_input("sampling/createMessage", params)
         let response = sampling_result()?
@@ -166,7 +166,7 @@ test "client sampling tools checks reject malformed subsettings and validate the
 }
 
 test "explicit object sampling tools support preserves tools choices and opaque retry state" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         let response = sampling_result()?
         for tools in [empty_object(), std.json.Value.parse(r#"{"example.test/future":true}"#)?] {
@@ -190,7 +190,7 @@ test "explicit object sampling tools support preserves tools choices and opaque 
 }
 
 test "sampling sub capability checks protect inline task creation and detailed get results on every request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         for input in sampling_tool_inputs()? {
             let task = input_required_task(input)
@@ -219,7 +219,7 @@ priv fn sampling_listen(mut server: Server<TaskDeliveryHandler>, id: jsonrpc.Id,
 }
 
 test "sampling tools failures close only incompatible task subscriptions using their own capability context" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"toolChoice":{}}"#)?)
         let task = input_required_task(input)
@@ -268,7 +268,7 @@ test "sampling tools failures close only incompatible task subscriptions using t
 }
 
 test "malformed sampling task data rejects publication before any subscriber closure" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"tools":[]}"#)?)
         let good = input_required_task(input)
@@ -287,7 +287,7 @@ test "malformed sampling task data rejects publication before any subscriber clo
 }
 
 test "plain sampling does not infer tools use from unrelated metadata or require the tools sub capability" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"metadata":{"tools":["application metadata"],"toolChoice":{"mode":"none"}}}"#)?)
         let request = sampling_request("tools/call", .Some(empty_object()))?
@@ -316,7 +316,7 @@ test "plain sampling does not infer tools use from unrelated metadata or require
 }
 
 test "sampling tools support is rechecked for each request and before client fulfillment" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"tools":[]}"#)?)
         let supported = sampling_settings(.Some(empty_object()))
@@ -353,7 +353,7 @@ test "sampling tools support is rechecked for each request and before client ful
 }
 
 test "working task status cannot bypass sampling tools checks for serialized pending inputs" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16,"toolChoice":{"mode":"none"}}"#)?)
         let task = input_required_task(input)
@@ -372,7 +372,7 @@ test "working task status cannot bypass sampling tools checks for serialized pen
 }
 
 test "subprocess MRTR sampling tools rejection occurs before client run fulfillment or retry I O" {
-    provide { std.sys.Host, schema.Native } {
+    provide { std.sys.Host, schema.Native.Pure } {
         let command = std.sys.command("python3")
         command.args = ["-u", "-c", r#"import json,sys
 for line in sys.stdin:

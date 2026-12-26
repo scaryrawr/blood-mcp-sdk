@@ -45,7 +45,7 @@ priv fn reject_method_task_result<R: std.Json>(method: str, body: std.json.Value
 }
 
 test "resource task results validate contents cache metadata and bytes through every get decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_resource_task_results()? {
             reject_method_task_result<tasks.Task>("resources/read", value)?
             reject_method_task_result<std.json.Value>("resources/read", value)?
@@ -54,7 +54,7 @@ test "resource task results validate contents cache metadata and bytes through e
     }
 }
 test "prompt task results validate messages roles and content through every get decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_prompt_results()? {
             reject_method_task_result<tasks.Task>("prompts/get", value)?
             reject_method_task_result<std.json.Value>("prompts/get", value)?
@@ -63,7 +63,7 @@ test "prompt task results validate messages roles and content through every get 
     }
 }
 test "invalid resource and prompt task notifications preserve subscriptions and repaired delivery" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let server = task_delivery_server()?
         create_method_async(mut c, "resource-notify", "resources/read")?
@@ -89,7 +89,7 @@ test "invalid resource and prompt task notifications preserve subscriptions and 
     }
 }
 test "supplied resource and prompt creation results validate before storing or exposing handles" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/read", "prompts/get"] {
             for status in [tasks.Status.Working, tasks.Status.Completed] {
                 let c = task_get_client()?
@@ -104,7 +104,7 @@ test "supplied resource and prompt creation results validate before storing or e
     }
 }
 test "task results cannot select another operation type through result fields or metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for (method, other) in [("resources/read", "prompts/get"), ("prompts/get", "resources/read")] {
             let wrong = valid_method_result(other)?
             let wrong = control_field(wrong, "method", .Some(.Str(other.clone())))
@@ -115,7 +115,7 @@ test "task results cannot select another operation type through result fields or
     }
 }
 test "nonterminal statuses cannot expose malformed supplied resource or prompt task results" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/read", "prompts/get"] {
             let c = task_get_client()?
             create_method_async(mut c, "partial", method)?
@@ -129,7 +129,7 @@ test "nonterminal statuses cannot expose malformed supplied resource or prompt t
     }
 }
 test "base only terminal resource and prompt handles retain method checks for later detail reads" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/read", "prompts/get"] {
             let c = task_get_client()?
             let (call, _request) = c.request(method, async_method_params(method)?)?
@@ -143,7 +143,7 @@ test "base only terminal resource and prompt handles retain method checks for la
     }
 }
 test "terminal observations do not discard retained non tool task result methods" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/read", "prompts/get"] {
             let c = task_get_client()?
             create_method_async(mut c, "retained-method", method)?
@@ -158,7 +158,7 @@ test "terminal observations do not discard retained non tool task result methods
 }
 
 test "saved resource and prompt contexts restore method validation on fresh clients" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/read", "prompts/get"] {
             let c = task_get_client()?
             create_method_async(mut c, "resumed-method", method)?
@@ -180,7 +180,7 @@ test "saved resource and prompt contexts restore method validation on fresh clie
 }
 
 test "resource and prompt task results require completed envelopes and valid common metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/read", "prompts/get"] {
             let good = valid_method_result(method)?
             for raw in [r#""task""#, r#""input_required""#, "null", "false"] {
@@ -196,7 +196,7 @@ test "resource and prompt task results require completed envelopes and valid com
 }
 
 test "valid asynchronous resource and prompt bodies preserve bytes roles metadata and raw fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let metadata = std.json.Value.parse(r#"{"example.test/future":[null,0.5]}"#)?
         let resource = resource_body([std.json.Value.parse(r#"{"uri":"custom:text","text":"hello","_meta":{"example.test/source":"text"}}"#)?,
@@ -228,7 +228,7 @@ test "valid asynchronous resource and prompt bodies preserve bytes roles metadat
 }
 
 test "large resource task replies retain configured transport limits instead of native schema byte caps" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = Client.with_max_reply_bytes(Implementation { name: "large-resource-task", version: "1" }, 8_388_608)?
         let server = task_delivery_server()?
         let (discovery, request) = c.discover()?
@@ -250,7 +250,7 @@ test "large resource task replies retain configured transport limits instead of 
 }
 
 test "shared synchronous resource checks match retained asynchronous resource structure requirements" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_resource_task_results()? {
             assert_bad_core_payload<ReadResourceResult>("resources/read", value)?
             assert_bad_core_payload<std.json.Value>("resources/read", value)?
@@ -264,7 +264,7 @@ test "shared synchronous resource checks match retained asynchronous resource st
 }
 
 test "task IDs cannot be rebound across resource prompt and tool operation families" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_method_async(mut c, "fixed-method", "resources/read")?
         let before = c.routes.task_origin_bytes
@@ -285,7 +285,7 @@ test "task IDs cannot be rebound across resource prompt and tool operation famil
 }
 
 test "restored method contexts validate identity and never accept peer selected unsupported operations" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let created_at = async_handle("restore").created_at
         for method in ["tools/call", "tasks/get", "completion/complete", "unknown"] {
@@ -305,7 +305,7 @@ test "restored method contexts validate identity and never accept peer selected 
 }
 
 test "resource and prompt failed cancelled and supplied partial results preserve task lifecycle distinctions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/read", "prompts/get"] {
             let c = task_get_client()?
             create_method_async(mut c, "lifecycle", method)?

@@ -86,7 +86,7 @@ priv fn assert_elicitation_mode_allowed(settings: std.json.Value, input: InputRe
 }
 
 test "URL only elicitation rejects explicit and default form mode before fulfillment or retry ids" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let url = std.json.object()
         url.push("url", empty_object())
         let settings = url.finish()
@@ -97,7 +97,7 @@ test "URL only elicitation rejects explicit and default form mode before fulfill
 }
 
 test "form only elicitation rejects URL mode before fulfillment or retry ids" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let form = std.json.object()
         form.push("form", empty_object())
         let settings = form.finish()
@@ -108,7 +108,7 @@ test "form only elicitation rejects URL mode before fulfillment or retry ids" {
 }
 
 test "empty legacy elicitation capability permits only form with explicit or omitted mode" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         assert_elicitation_mode_allowed(empty_object(), elicitation_form_input(true))?
         assert_elicitation_mode_allowed(empty_object(), elicitation_form_input(false))?
         assert_elicitation_mode_rejected(empty_object(), elicitation_url_input(), "url")?
@@ -116,7 +116,7 @@ test "empty legacy elicitation capability permits only form with explicit or omi
 }
 
 test "declaring both elicitation modes permits each and malformed subsettings never grant support" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let both = std.json.object()
         both.push("form", empty_object())
         both.push("url", empty_object())
@@ -141,7 +141,7 @@ test "declaring both elicitation modes permits each and malformed subsettings ne
 }
 
 test "shared elicitation validator preflights every mode before invoking any callback in a batch" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let first = elicitation_form_input(true).input_requests.clone().unwrap_or(empty_object())
         let second = elicitation_url_input().input_requests.clone().unwrap_or(empty_object())
         let requests = std.json.object()
@@ -155,7 +155,7 @@ test "shared elicitation validator preflights every mode before invoking any cal
 }
 
 test "server rejects unsupported elicitation modes with mode specific required capabilities" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for mode in ["form", "url"] {
             let settings = std.json.object()
             settings.push(if mode == "form" { "url" } else { "form" }, empty_object())

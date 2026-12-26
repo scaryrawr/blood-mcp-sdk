@@ -41,7 +41,7 @@ priv fn strict_server() -> Server<StrictHandler> {
 }
 
 test "server validates tool arguments automatically before invoking application" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = strict_server()
         let raw = s.handle_str(test_request("tools/call", r#"{"name":"strict","arguments":{"text":3}}"#)?) ?? ""
         assert jsonrpc.parse_response(raw)?.decode_result<CallToolResult>()?.is_error
@@ -53,7 +53,7 @@ test "server validates tool arguments automatically before invoking application"
 }
 
 test "effectful operation callbacks can access host filesystem effects" {
-    provide { schema.Native, std.sys.MemFs } {
+    provide { schema.Native.Pure, std.sys.MemFs } {
         let s = strict_server()
         let request = test_request("tools/call", r#"{"name":"strict","arguments":{"text":"ok"}}"#)?
         let raw = s.handle_with(request) { _h, context =>
@@ -68,7 +68,7 @@ test "effectful operation callbacks can access host filesystem effects" {
 }
 
 test "pagination templates and completions use modern wire shapes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = strict_server()
         s.set_page_size(1)?
         let raw = s.handle_str(test_request("tools/list", "{}")?) ?? ""
@@ -90,7 +90,7 @@ test "pagination templates and completions use modern wire shapes" {
 }
 
 test "subscriptions acknowledge first filter changes and cancel silently" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = strict_server()
         let request = test_request("subscriptions/listen", r#"{"notifications":{"toolsListChanged":true,"promptsListChanged":true,"resourceSubscriptions":["memory://one"]}}"#)?
         let raw = s.handle_str(request) ?? ""
@@ -108,7 +108,7 @@ test "subscriptions acknowledge first filter changes and cancel silently" {
 }
 
 test "MRTR server enforces capabilities and handles stateless retries" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = strict_server()
         let requests = std.json.Value.parse(r#"{"confirm":{"method":"elicitation/create","params":{"mode":"form","message":"Continue?","requestedSchema":{"type":"object","properties":{}}}}}"#)?
         let request = test_request("tools/call", r#"{"name":"strict","arguments":{"text":"ok"}}"#)?

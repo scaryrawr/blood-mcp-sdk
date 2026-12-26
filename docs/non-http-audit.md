@@ -1,5 +1,9 @@
 # Non-HTTP protocol surface audit
 
+The native-engine and sanitizer results below are historical evidence from
+2026-12-24. The SDK now uses Blood 0.0.23 with pure Blood schema/regex validation,
+stdlib SHA-256, and a Blood concurrent reader; see the current [verification commands](../README.md#verification).
+
 Audit date: 2026-12-24. Sources are the exact core/events/skills/tasks snapshots in
 [`specifications.md`](specifications.md), including extension prose, not just the
 JSON Schema test suite. This is a source review and targeted regression inventory,

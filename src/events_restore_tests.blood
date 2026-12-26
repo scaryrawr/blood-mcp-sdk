@@ -35,7 +35,7 @@ priv fn snapshot_field(value: std.json.Value, name: str, replacement: Option<std
 }
 
 test "journal restore rejects invalid descriptor names input schemas and payload schemas" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = restore_fixture()?
         let bad = journal.clone()
         bad.types[0].name = ""
@@ -57,7 +57,7 @@ test "journal restore rejects invalid descriptor names input schemas and payload
 }
 
 test "journal restore rejects duplicate descriptor names empty duplicate and unsupported delivery modes" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = restore_fixture()?
         let bad = journal.clone()
         bad.types.push(journal.types[0].clone())
@@ -71,7 +71,7 @@ test "journal restore rejects duplicate descriptor names empty duplicate and uns
 }
 
 test "journal restore rejects unknown event types empty IDs and payload schema mismatches" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = restore_fixture()?
         let bad = journal.clone()
         bad.entries[0].event.name = "unknown"
@@ -89,7 +89,7 @@ test "journal restore rejects unknown event types empty IDs and payload schema m
 }
 
 test "journal restore rejects duplicate retained event identities within an event type" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = restore_fixture()?
         let bad = journal.clone()
         bad.entries[1].event.event_id = bad.entries[0].event.event_id.clone()
@@ -98,7 +98,7 @@ test "journal restore rejects duplicate retained event identities within an even
 }
 
 test "journal restore rejects zero duplicate reversed and gapped sequence positions" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = restore_fixture()?
         let cases: Vec<Vec<u64>> = [[0, 2], [1, 1], [2, 1], [1, 3], [3, 2]]
         for sequences in cases {
@@ -116,7 +116,7 @@ test "journal restore rejects zero duplicate reversed and gapped sequence positi
 }
 
 test "journal restore rejects inconsistent next sequence counters and impossible empty history" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = restore_fixture()?
         let counters: Vec<u64> = [0, 1, 2, 4, std.u64.MAX]
         for next in counters {
@@ -135,7 +135,7 @@ test "journal restore rejects inconsistent next sequence counters and impossible
 }
 
 test "journal snapshots require explicit state and descriptor delivery fields instead of silent defaults" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let empty = Journal.new(3)?
         let value = std.json.Value.parse(empty.snapshot())?
         for name in ["types", "entries", "next_sequence", "capacity"] {
@@ -161,7 +161,7 @@ test "journal snapshots require explicit state and descriptor delivery fields in
 }
 
 test "valid retained journal suffix restores unchanged and resumes poll push and appends" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = Journal.new(2)?
         journal.register(restore_descriptor("changed")?)?
         let start = journal.poll(PollParams { name: "changed" }, 0) { _args, _event => true }?.cursor
@@ -185,7 +185,7 @@ test "valid retained journal suffix restores unchanged and resumes poll push and
 }
 
 test "journal restoration accepts empty state independent event identities and exhausted counters safely" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let empty = Journal.new(2)?
         assert Journal.restore(empty.snapshot())?.snapshot() == empty.snapshot()
         let journal = Journal.new(2)?
@@ -214,7 +214,7 @@ test "journal restoration accepts empty state independent event identities and e
 }
 
 test "failed journal restoration cannot replace live replay state or disrupt an existing push stream" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = restore_fixture()?
         let start = "0|{\"name\":\"changed\",\"arguments\":{}}"
         let streams = Streams.new()
@@ -237,7 +237,7 @@ test "failed journal restoration cannot replace live replay state or disrupt an 
 }
 
 test "journal restore rejects malformed state field kinds and registry count overflow" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let empty = Journal.new(3)?
         let root = std.json.Value.parse(empty.snapshot())?
         for name in ["types", "entries", "next_sequence", "capacity"] {
@@ -256,7 +256,7 @@ test "journal restore rejects malformed state field kinds and registry count ove
 }
 
 test "event registration shares descriptor guards with restore without partially publishing invalid types" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = Journal.new(2)?
         let before = journal.snapshot()
         let descriptor = restore_descriptor("changed")?

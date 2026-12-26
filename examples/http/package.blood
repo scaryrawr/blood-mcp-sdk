@@ -2,11 +2,10 @@ Package {
     name: "mcp_http_example"
     entry: "mcp.http_example.main"
     src: "."
-    ffi: Ffi { symbols: ["blood_mcp_schema", "blood_mcp_sha256"] }
     deps: [
-        Dep { name: "mcp", source: .Path { path: "../.." }, caps: [.Stdio], allow_ffi: true }
-        Dep { name: "mcp_http", source: .Path { path: "../../transports/http" }, caps: [.Stdio, .Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "mcp_echo", source: .Path { path: "../echo" }, caps: [.Stdio], allow_ffi: true }
+        Dep { name: "mcp", source: .Path { path: "../.." }, caps: [.Stdio, .Fs, .Clock, .Process, .Net, .Scheduler] }
+        Dep { name: "mcp_http", source: .Path { path: "../../transports/http" }, caps: [.Stdio, .Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp_echo", source: .Path { path: "../echo" }, caps: [.Stdio, .Fs, .Clock, .Process, .Net, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood }
     ]
 }

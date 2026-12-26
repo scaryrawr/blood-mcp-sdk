@@ -42,7 +42,7 @@ test "tool optional titles icons and metadata survive direct typed round trips" 
     assert_display_fields(original, to_value(decoded)?, ["name", "description", "inputSchema", "outputSchema", "title", "icons", "annotations", "_meta"])?
 }
 test "typed discovery receipt preserves optional implementation display metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let original = display_implementation()?
         let metadata = control_field(empty_object(), "io.modelcontextprotocol/serverInfo", .Some(original.clone()))
@@ -55,7 +55,7 @@ test "typed discovery receipt preserves optional implementation display metadata
     }
 }
 test "client request emission retains optional implementation display fields in client info" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let original = display_implementation()?
         let c = Client.new(std.json.decode<Implementation>(original.encode())?)
         let (_id, raw) = c.list_tools()?
@@ -66,7 +66,7 @@ test "client request emission retains optional implementation display fields in 
     }
 }
 test "server discovery and ordinary reply emission preserve configured implementation display metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let original = display_implementation()?
         let server = Server.new(std.json.decode<Implementation>(original.encode())?, Features { tools: true }, TestHandler {})
         for method in ["server/discover", "tools/list"] {
@@ -77,7 +77,7 @@ test "server discovery and ordinary reply emission preserve configured implement
     }
 }
 test "server tool emission and typed client list receipt preserve titles icons and descriptor metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let original = display_tool()?
         let tool = std.json.decode<Tool>(original.encode())?
         let server = Server.new(Implementation { name: "display-server", version: "1" }, Features { tools: true }, PayloadHandler { tools: [tool] })
@@ -91,7 +91,7 @@ test "server tool emission and typed client list receipt preserve titles icons a
     }
 }
 test "validated tool catalogs and asynchronous snapshots retain optional display fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let original = display_tool()?
         let (page, _request) = c.list_tools()?
@@ -138,7 +138,7 @@ test "tool display metadata preserves absent versus explicitly empty fields" {
 }
 
 test "server typed request metadata receives all configured implementation display values" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let original = display_implementation()?
         let c = Client.new(std.json.decode<Implementation>(original.encode())?)
         let s = test_server()
@@ -155,7 +155,7 @@ test "server typed request metadata receives all configured implementation displ
 }
 
 test "malformed optional client implementation values cannot disappear into nullable typed fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = test_server()
         let seen: u64 = 0
         for (field, raw) in [("title", "null"), ("icons", "null"), ("description", "null"), ("websiteUrl", "null"),
@@ -179,7 +179,7 @@ test "malformed optional client implementation values cannot disappear into null
 }
 
 test "invalid tool display fields reject atomically before catalog replacement or exposure" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let original = display_tool()?
         c.set_tools([std.json.decode<Tool>(original.encode())?])?
@@ -202,7 +202,7 @@ test "icon enum codecs reject unknown theme types while raw future fields remain
         r#"{"src":"custom:x","theme":42}"#, r#"{"src":"custom:x","sizes":[false]}"#] {
         assert (try std.json.decode<Icon>(raw)).is_err()
     }
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let tool = display_tool()?
         let icon = std.json.Value.parse(r#"{"src":"custom:future","future":{"value":[null,0.5]}}"#)?
@@ -215,7 +215,7 @@ test "icon enum codecs reject unknown theme types while raw future fields remain
 }
 
 test "display titles and icon URLs do not rename tools advertise capabilities or grant authority" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let info = std.json.decode<Implementation>(display_implementation()?.encode())?
         let tool = std.json.decode<Tool>(display_tool()?.encode())?
         let server = Server.new(info.clone(), Features { tools: true }, PayloadHandler { tools: [tool] })
@@ -232,7 +232,7 @@ test "display titles and icon URLs do not rename tools advertise capabilities or
 }
 
 test "display metadata is owned and cosmetic catalog changes cannot rebind task validation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let original = display_tool()?
         let caller = std.json.decode<Tool>(original.encode())?

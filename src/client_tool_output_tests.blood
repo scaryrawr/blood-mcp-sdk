@@ -26,7 +26,7 @@ priv fn assert_bound_output_rejected<R: std.Json>(output: std.json.Value, value:
 }
 
 test "known tool output schema violations are rejected before typed raw and Empty exposure" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let output = std.json.Value.parse(r#"{"type":"integer"}"#)?
         for raw in [r#""wrong""#, "null", "[]", "{}", "false", "0.5"] {
             let value = std.json.Value.parse(raw)?
@@ -37,7 +37,7 @@ test "known tool output schema violations are rejected before typed raw and Empt
     }
 }
 test "known schemas require structured content and distinguish present null from omission" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for output in [empty_object(), std.json.Value.parse(r#"{"type":"null"}"#)?] {
             assert_bound_output_rejected<CallToolResult>(output, .None)?
             assert_bound_output_rejected<std.json.Value>(output, .None)?
@@ -49,7 +49,7 @@ test "known schemas require structured content and distinguish present null from
     }
 }
 test "catalog schema removal or weakening cannot authorize an already transmitted invalid output" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let integer = std.json.Value.parse(r#"{"type":"integer"}"#)?
         for replacement in [Option<std.json.Value>.None, .Some(empty_object())] {
             let c = known_output_client(integer)?
@@ -65,7 +65,7 @@ test "catalog schema removal or weakening cannot authorize an already transmitte
     }
 }
 test "catalog strengthening affects future calls but does not retroactively constrain prior requests" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = known_output_client(empty_object())?
         let (old, _request) = c.call_tool("bound", empty_object())?
         receive_output_tools(mut c, [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
@@ -78,7 +78,7 @@ test "catalog strengthening affects future calls but does not retroactively cons
     }
 }
 test "concurrent calls retain distinct request time schemas across later catalog replacements" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let (integer, _request) = c.call_tool("bound", empty_object())?
         receive_output_tools(mut c, [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))])?
@@ -93,7 +93,7 @@ test "concurrent calls retain distinct request time schemas across later catalog
     }
 }
 test "failed caller decoding of a valid tool page cannot replace the last validated catalog" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let (page, _request) = c.list_tools()?
         let body = ListToolsResult { result: ResultInfo {}, cache: CacheInfo {}, tools: [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))] }
@@ -105,7 +105,7 @@ test "failed caller decoding of a valid tool page cannot replace the last valida
     }
 }
 test "output schema rejection releases matched pending and progress without disturbing subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let server = task_delivery_server()?
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -127,7 +127,7 @@ test "output schema rejection releases matched pending and progress without dist
     }
 }
 test "unknown tools remain callable and later discovery cannot retroactively bind their outputs" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (unknown, _request) = c.call_tool("bound", empty_object())?
         receive_output_tools(mut c, [output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
@@ -141,7 +141,7 @@ test "unknown tools remain callable and later discovery cannot retroactively bin
 }
 
 test "explicit tool catalog replacement validates atomically clones caller data and consumes no request ID" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let integer = std.json.Value.parse(r#"{"type":"integer"}"#)?
         let c = test_client()
         let control = test_client()
@@ -169,7 +169,7 @@ test "explicit tool catalog replacement validates atomically clones caller data 
 }
 
 test "malformed or ambiguous remote tool pages cannot partially overwrite the existing catalog" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let original = std.json.encode(c.tool_catalog)
         let changed = output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"string"}"#)?))
@@ -189,7 +189,7 @@ test "malformed or ambiguous remote tool pages cannot partially overwrite the ex
 }
 
 test "paginated tool discovery upserts names without treating other pages or empty pages as removals" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let integer = output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))
         let (page, _request) = c.list_tools()?
@@ -208,7 +208,7 @@ test "paginated tool discovery upserts names without treating other pages or emp
 }
 
 test "explicit catalog clearing affects future calls without erasing already pinned schemas" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let (old, _request) = c.call_tool("bound", empty_object())?
         c.set_tools([])?
@@ -222,7 +222,7 @@ test "explicit catalog clearing affects future calls without erasing already pin
 }
 
 test "bound schemas preserve execution error policy remote errors and mandatory payload checks" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let (id, _request) = c.call_tool("bound", empty_object())?
         assert c.receive<CallToolResult>(envelope_wire(id, bound_result(.None, true)?)?, id)? is .Complete(value) && value.is_error
@@ -238,7 +238,7 @@ test "bound schemas preserve execution error policy remote errors and mandatory 
 }
 
 test "wrong IDs cannot consume a tool schema snapshot or retroactively bind an unrelated call" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = known_output_client(std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let (known, _request) = c.call_tool("bound", empty_object())?
         let (unknown, _request) = c.call_tool("plain", empty_object())?
@@ -254,7 +254,7 @@ test "wrong IDs cannot consume a tool schema snapshot or retroactively bind an u
 }
 
 test "tool descriptor count limits are inclusive and overflowing refreshes preserve the full catalog" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let tools: Vec<Tool> = []
         for i in 0..1024 { tools.push(output_tool("tool-$i", .None)) }
@@ -272,7 +272,7 @@ test "tool descriptor count limits are inclusive and overflowing refreshes prese
 }
 
 test "tool descriptor byte limits are inclusive and rejected replacements retain owned catalog data" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let tools: Vec<Tool> = []
         for i in 0..5 { tools.push(output_tool("tool-$i", .None)) }
@@ -295,7 +295,7 @@ test "tool descriptor byte limits are inclusive and rejected replacements retain
 }
 
 test "bound output validation preserves schema references and per RPC MRTR and task variant handling" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let referenced = std.json.Value.parse(r##"{"$defs":{"Output":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}},"$ref":"#/$defs/Output"}"##)?
         let c = known_output_client(referenced)?
         let (id, _request) = c.call_tool("bound", empty_object())?

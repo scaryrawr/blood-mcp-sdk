@@ -34,7 +34,7 @@ priv fn assert_occurrence_repair(mut router: NotificationRouter, id: jsonrpc.Id,
 }
 
 test "invalid incoming occurrence timestamps cannot reserve an event ID or mutate stream cursors" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let id = jsonrpc.Id.str("target")
         let valid = incoming_occurrence(id, "retry-event")?
         for timestamp in invalid_incoming_timestamps() {
@@ -49,7 +49,7 @@ test "invalid incoming occurrence timestamps cannot reserve an event ID or mutat
 }
 
 test "malformed incoming occurrence cursors and duplicate cursor members cannot poison deduplication" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let id = jsonrpc.Id.str("target")
         let valid = incoming_occurrence(id, "retry-event")?
         let malformed: Vec<std.json.Value> = []
@@ -68,7 +68,7 @@ test "malformed incoming occurrence cursors and duplicate cursor members cannot 
 }
 
 test "incoming occurrence metadata required fields and duplicate members are validated before state changes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let id = jsonrpc.Id.str("target")
         let valid = incoming_occurrence(id, "retry-event")?
         let malformed: Vec<std.json.Value> = []
@@ -98,7 +98,7 @@ test "incoming occurrence metadata required fields and duplicate members are val
 }
 
 test "malformed duplicate occurrences are rejected rather than silently bypassing validation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = control_router()?
         let id = jsonrpc.Id.str("target")
         let valid = incoming_occurrence(id, "one")?
@@ -116,7 +116,7 @@ test "malformed duplicate occurrences are rejected rather than silently bypassin
 }
 
 test "invalid client occurrences preserve unrelated streams requests and subscriptions and accept same ID repair" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let (first, _request) = c.extension_request("events/stream", termination_params("first-progress"))?
         let (second, _request) = c.extension_request("events/stream", termination_params("second-progress"))?
@@ -156,7 +156,7 @@ test "invalid client occurrences preserve unrelated streams requests and subscri
 }
 
 test "rejected incoming occurrences cannot rotate a full deduplication ring or evict an existing ID" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = event_test_router()?
         let id = jsonrpc.Id.str("target")
         router.register(id, "events/stream", termination_params("stream-progress"))?
@@ -182,7 +182,7 @@ test "rejected incoming occurrences cannot rotate a full deduplication ring or e
 }
 
 test "valid occurrence timestamps opaque null and omitted cursors and extension fields remain accepted" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = event_test_router()?
         let id = jsonrpc.Id.str("target")
         router.register(id, "events/stream", termination_params("stream-progress"))?
@@ -208,7 +208,7 @@ test "valid occurrence timestamps opaque null and omitted cursors and extension 
 }
 
 test "client repeated malformed occurrences leave the same event ID available without leaking pending routes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
         c.receive_notification(termination_active(id)?)?
@@ -230,7 +230,7 @@ test "client repeated malformed occurrences leave the same event ID available wi
 }
 
 test "occurrence routing and acknowledgment checks precede any event ID reservation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = event_test_router()?
         let id = jsonrpc.Id.int(1)
         router.register(id, "events/stream", termination_params("stream-progress"))?

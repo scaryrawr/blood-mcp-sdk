@@ -22,7 +22,7 @@ test "completion context malformed shapes cannot round trip as valid typed reque
     }
 }
 test "client completion context validation rejects before request IDs or pending routes are allocated" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let control = test_client()
         for context in invalid_completion_contexts()? {
@@ -36,7 +36,7 @@ test "client completion context validation rejects before request IDs or pending
     }
 }
 test "server completion contexts reject malformed optionals before typed decode or callback invocation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = strict_server()
         let calls: u64 = 0
         for context in invalid_completion_contexts()? {
@@ -61,7 +61,7 @@ test "completion contexts preserve omission empty objects empty dictionaries and
     }
 }
 test "completion request context survives client emission and server typed operation dispatch" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let server = strict_server()
         let context = std.json.Value.parse(r#"{"arguments":{"language":"en","region":"US","empty":""}}"#)?
@@ -80,7 +80,7 @@ test "completion request context survives client emission and server typed opera
     }
 }
 test "invalid completion contexts preserve existing subscriptions ordinary progress and RPC state" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let server = strict_server()
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -100,7 +100,7 @@ test "invalid completion contexts preserve existing subscriptions ordinary progr
     }
 }
 test "completion context complexity limits apply before raw request emission" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let nodes: Vec<std.json.Value> = []
         for _i in 0..32_767 { nodes.push(.Null) }
@@ -111,7 +111,7 @@ test "completion context complexity limits apply before raw request emission" {
     }
 }
 test "completion totals preserve pinned number values instead of narrowing to unsigned integers" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for raw in ["0.5", "-0", "-1.25", "18446744073709551616", "1.2345678901234567890123456789"] {
             let completion = control_field(std.json.Value.parse(r#"{"values":[]}"#)?, "total", .Some(std.json.Value.parse(raw)?))
@@ -160,7 +160,7 @@ impl Handler for ContextCompletionHandler {
 }
 
 test "ordinary completion handlers receive typed context and emit exact numeric totals" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = Server.new(Implementation { name: "context-handler", version: "1" }, Features { completions: true }, ContextCompletionHandler {})
         let c = test_client()
         let params = CompleteParams { reference: .Resource { uri: "custom:{id}" }, argument: CompletionArgument { name: "id", value: "pre" },
@@ -176,7 +176,7 @@ test "ordinary completion handlers receive typed context and emit exact numeric 
 test "completion context bounds duplicate typed bindings and enclosing depth remain checked" {
     let duplicate = CompletionContext { arguments: .Some([CompletionArgument { name: "x", value: "one" }, CompletionArgument { name: "x", value: "two" }]) }
     assert (try duplicate.validate()).is_err()
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let params = CompleteParams { reference: .Prompt { name: "p" }, argument: CompletionArgument { name: "x", value: "" }, context: .Some(duplicate) }
         let rejected = try c.request("completion/complete", params)
@@ -202,7 +202,7 @@ test "completion context bounds duplicate typed bindings and enclosing depth rem
 }
 
 test "raw completion contexts keep future data and do not supply client capabilities or argument identity" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let context = std.json.Value.parse(r#"{"arguments":{"language":"en","clientCapabilities":"data only"},"future":{"value":[null,0.5]}}"#)?
         let params = completion_context_params(.Some(context.clone()))?

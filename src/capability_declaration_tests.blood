@@ -46,7 +46,7 @@ priv fn bad_server_declarations() -> Vec<std.json.Value> fails { std.json.Bad } 
 }
 
 test "client capability setters reject malformed subsettings atomically before allocating any request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let control = test_client()
         let good = std.json.Value.parse(r#"{"tools":{},"context":{}}"#)?
@@ -71,7 +71,7 @@ test "client capability setters reject malformed subsettings atomically before a
 }
 
 test "malformed request declarations fail before server callbacks on every dispatch path" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = task_delivery_server()?
         let calls: u64 = 0
         for capabilities in bad_client_declarations()? {
@@ -90,7 +90,7 @@ test "malformed request declarations fail before server callbacks on every dispa
 }
 
 test "server extension settings reject malformed flags and task fields before storage" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         for pair in [(events.ID, r#"{"listChanged":null}"#), (events.ID, r#"{"listChanged":"true"}"#),
             (skills.ID, r#"{"directoryRead":1}"#), (skills.ID, r#"{"directoryRead":null}"#),
@@ -108,7 +108,7 @@ test "server extension settings reject malformed flags and task fields before st
 }
 
 test "malformed discovery capabilities reject even raw decoders without replacing the prior catalog" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let before = c.server_extensions.clone()
         for capabilities in bad_server_declarations()? {
@@ -126,7 +126,7 @@ test "malformed discovery capabilities reject even raw decoders without replacin
 priv struct RejectDiscovery { priv absent_required_field: str }
 
 test "valid discovery capabilities only commit after the caller decoder succeeds" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let before = c.server_extensions.clone()
         let replacement = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?
@@ -143,7 +143,7 @@ test "valid discovery capabilities only commit after the caller decoder succeeds
 }
 
 test "request emission revalidates retained capabilities before allocating IDs or watches" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let control = test_client()
         for capabilities in bad_client_declarations()? {
@@ -160,7 +160,7 @@ test "request emission revalidates retained capabilities before allocating IDs o
 }
 
 test "standalone notification registration rejects malformed declarations without poisoning existing routes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = NotificationRouter.new()
         router.register(jsonrpc.Id.int(1), "tools/list", run_failure_params("existing-progress"))?
         for capabilities in bad_client_declarations()? {
@@ -174,7 +174,7 @@ test "standalone notification registration rejects malformed declarations withou
 }
 
 test "invalid declaration and extension updates preserve existing subscriptions and progress" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = task_delivery_server()?
         let c = test_client()
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -195,7 +195,7 @@ test "invalid declaration and extension updates preserve existing subscriptions 
 }
 
 test "open core capabilities and extension settings preserve supported future fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         let c = test_client()
         c.set_capability("sampling", std.json.Value.parse(r#"{"tools":{"future":1},"context":{},"future":true}"#)?)?
@@ -214,7 +214,7 @@ test "open core capabilities and extension settings preserve supported future fi
 }
 
 test "discovery emission rejects internally corrupted extension settings instead of publishing them" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         s.extensions.push(Extension { id: events.ID, settings: std.json.Value.parse(r#"{"listChanged":null}"#)? })
         let result = test_reply(mut s, "server/discover", "{}")?
@@ -224,7 +224,7 @@ test "discovery emission rejects internally corrupted extension settings instead
 }
 
 test "extension opt in refuses invalid advertised settings without mutating enabled declarations" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let before = c.capabilities.clone()
         c.server_extensions = std.json.Value.parse(r#"{"io.modelcontextprotocol/tasks":{},"io.modelcontextprotocol/events":{"listChanged":null}}"#)?
@@ -270,7 +270,7 @@ test "capability validation bounds depth node count and bytes inclusively before
 }
 
 test "unknown discovery extensions remain lossless while failed or wrong ID replies cannot replace state" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let original = c.server_extensions.clone()
         let capabilities = std.json.Value.parse(r#"{"future":42,"logging":{"future":true},"extensions":{"example.test/future":{"flag":[true,null,1.5]}}}"#)?
@@ -286,7 +286,7 @@ test "unknown discovery extensions remain lossless while failed or wrong ID repl
 }
 
 test "repeated invalid discovery releases only the matched route and preserves subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let server = task_delivery_server()?
         let before = c.server_extensions.clone()
@@ -311,7 +311,7 @@ test "repeated invalid discovery releases only the matched route and preserves s
 }
 
 test "duplicate request capability metadata cannot be normalized into an accepted declaration" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = test_server()
         let router = NotificationRouter.new()
         let base = to_value(RequestMeta { protocol_version: PROTOCOL_VERSION, client_capabilities: empty_object() })?

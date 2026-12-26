@@ -1,5 +1,10 @@
 # Pinned non-HTTP boundary review
 
+Native/sanitizer results below describe the original 2026-12-24 implementation.
+The current Blood reader reuses the same cancellation preflight; its direct safety
+cases run through `tests/io_cancellation_safety.py` and the existing compiled
+lifecycle/interop tests, without a C++ harness or sanitizer flag.
+
 Reviewed against the four commits in [specifications.md](specifications.md), on
 2026-12-24. The machine-readable inventory is [protocol-boundaries.json](protocol-boundaries.json).
 It links each pinned method/notification group to ingress, egress and regression files.

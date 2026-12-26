@@ -1,0 +1,97 @@
+namespace mcp.stdio
+
+priv fn cancellation_state(params: str) -> ReaderState {
+    let state = ReaderState { active: [ActiveRequest { id: "1" }] }
+    queue_line(mut state, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":$params}")
+    state
+}
+
+test "concurrent reader applies only validated cancellation to the exact live ID" {
+    for params in [r#"{"requestId":1}"#, r#"{"requestId":1,"reason":"done"}"#,
+        r#"{"requestId":1,"_meta":{"example.test/key":null,"":true}}"#,
+        r#"{"requestId":1,"future":{"value":[null,0.5]}}"#] {
+        let state = cancellation_state(params)
+        assert state.active[0].cancelled
+        assert !state.failed
+        assert state.lines.len() == 1
+    }
+    for params in ["null", "false", "42", "[]", "{}",
+        r#"{"requestId":1,"reason":null}"#, r#"{"requestId":1,"reason":false}"#,
+        r#"{"requestId":1,"_meta":null}"#, r#"{"requestId":1,"_meta":{"bad key":true}}"#,
+        r#"{"requestId":1,"_meta":{"1bad.test/key":true}}"#, r#"{"requestId":1,"_meta":{"bad./key":true}}"#,
+        r#"{"requestId":1,"_meta":{"test/name/other":true}}"#, r#"{"requestId":1,"_meta":{"_bad":true}}"#,
+        r#"{"requestId":1,"_meta":{"io.modelcontextprotocol/subscriptionId":null}}"#,
+        r#"{"requestId":1,"requestId":1}"#, r#"{"requestId":1,"request\u0049d":1}"#,
+        r#"{"requestId":1,"future":{"x":1,"x":2}}"#, r#"{"requestId":null}"#,
+        r#"{"requestId":true}"#, r#"{"requestId":"1"}"#] {
+        let state = cancellation_state(params)
+        assert !state.active[0].cancelled
+        assert !state.failed
+        assert state.lines.len() == 1
+    }
+}
+
+test "concurrent reader rejects ambiguous envelopes before cancellation" {
+    for line in [r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1},"id":9}"#,
+        r#"{"jsonrpc":"2.0","method":"other","method":"notifications/cancelled","params":{"requestId":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}} trailing"#] {
+        let state = ReaderState { active: [ActiveRequest { id: "1" }] }
+        queue_line(mut state, line)
+        assert !state.active[0].cancelled
+    }
+}
+
+test "concurrent cancellation retains inclusive depth and node budgets" {
+    let depths: [u64; 2] = [63, 64]
+    for depth in depths {
+        let value = "null"
+        for _i in 0..depth { value = "[$value]" }
+        let state = cancellation_state("{\"requestId\":1,\"future\":$value}")
+        assert state.active[0].cancelled == (depth == 63)
+    }
+    let counts: [u64; 2] = [32765, 32766]
+    for count in counts {
+        let value = "[null"
+        for _i in 1..count { value.push(",null") }
+        value.push("]")
+        let state = cancellation_state("{\"requestId\":1,\"future\":$value}")
+        assert state.active[0].cancelled == (count == 32765)
+    }
+}
+
+test "concurrent reader refuses duplicate live IDs without replacing cancellation state" {
+    let state = ReaderState { active: [ActiveRequest { id: "1", cancelled: true }] }
+    queue_line(mut state, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#)
+    assert state.failed
+    assert state.active.len() == 1
+    assert state.active[0].cancelled
+    assert state.lines.is_empty()
+}
+
+test "concurrent reader bounds queued frames and resets storage after drain" {
+    let state = ReaderState { generation: 1 }
+    for _i in 0..128 { queue_line(mut state, r#"{"jsonrpc":"2.0","method":"future"}"#) }
+    assert !state.failed
+    let out: [u8; 100] = [0; 100]
+    for _i in 0..128 { assert copy_frame(take_frame(mut state, 1), mut out) > 0 }
+    assert state.lines.is_empty()
+    assert copy_frame(take_frame(mut state, 1), mut out) == -2
+    state.eof = true
+    assert copy_frame(take_frame(mut state, 1), mut out) == 0
+    assert copy_frame(take_frame(mut state, 2), mut out) == -1
+    state.eof = false
+    for _i in 0..129 { queue_line(mut state, r#"{"jsonrpc":"2.0","method":"future"}"#) }
+    assert state.failed
+    assert copy_frame(take_frame(mut state, 1), mut out) == -1
+}
+
+test "concurrent reader reclaims consumed frames while the queue remains busy" {
+    let state = ReaderState { generation: 1 }
+    for _i in 0..128 { queue_line(mut state, r#"{"jsonrpc":"2.0","method":"future"}"#) }
+    for _i in 0..1024 {
+        assert take_frame(mut state, 1) is .Line(_)
+        queue_line(mut state, r#"{"jsonrpc":"2.0","method":"future"}"#)
+        assert !state.failed
+        assert state.lines.len() == 128
+    }
+}
