@@ -1,0 +1,45 @@
+namespace mcp.test_driver
+
+@derive(std.Json)
+priv struct Reply {
+    priv status: i32,
+    priv error: str,
+}
+
+priv fn evaluate(line: [u8]) -> Reply needs { mcp.schema.Native } {
+    let value = std.json.Value.parse_bytes(line) catch {
+        std.json.Bad { .. } => return Reply { status: 2, error: "Invalid driver input" },
+    }
+    let .Some(schema) = value.get_view("schema") else {
+        return Reply { status: 2, error: "Missing schema" }
+    }
+    let instance = value.get_view("instance").map { move value => value.to_owned() } ?? .Null
+    let mode = value.get_view("mode").map { move value => value.encode() } ?? "1"
+    try {
+        mcp.schema.check(schema)?
+        if mode == "0" || mcp.schema.validate(schema, instance)? {
+            Reply { status: 0, error: "" }
+        } else {
+            Reply { status: 1, error: "Value does not satisfy JSON Schema" }
+        }
+    } catch {
+        mcp.schema.Error { message } => Reply { status: 2, error: message },
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, mcp.stdio.FramingError } {
+    provide { std.sys.Host, mcp.schema.Native.Pure } {
+        let lines = mcp.stdio.Lines.new(2_097_152)?
+        let input = std.bytes.Bytes.new()
+        loop {
+            input.clear()
+            if std.sys.Stdio.read_in(mut input)? == 0 { break }
+            lines.feed(input) { line =>
+                let result = std.json.encode(evaluate(line))
+                std.sys.Stdio.write_out("$result\n")?
+            }?
+        }
+        lines.finish()?
+        0
+    }
+}

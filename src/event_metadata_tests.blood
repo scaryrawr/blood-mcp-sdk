@@ -17,7 +17,7 @@ test "event type title and metadata survive direct typed round trips" {
     assert_event_metadata(original, std.json.decode<events.EventType>(original.encode())?)?
 }
 test "typed event discovery receipt retains title metadata and registry descriptors" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let original = metadata_event()?
         let (id, _request) = c.request("events/list", empty_object())?
@@ -28,7 +28,7 @@ test "typed event discovery receipt retains title metadata and registry descript
     }
 }
 test "explicit event registries preserve metadata through checked client and router replacement" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let original = metadata_event()?
         let descriptor = std.json.decode<events.EventType>(original.encode())?
         let c = termination_client()?
@@ -40,7 +40,7 @@ test "explicit event registries preserve metadata through checked client and rou
     }
 }
 test "event stream requests retain complete metadata snapshots across later registry changes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let original = metadata_event()?
         c.set_event_types([std.json.decode<events.EventType>(original.encode())?])?
@@ -54,7 +54,7 @@ test "event stream requests retain complete metadata snapshots across later regi
     }
 }
 test "event poll requests retain metadata snapshots independently of discovery refreshes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let original = metadata_event()?
         let (page, _request) = c.request("events/list", empty_object())?
@@ -70,7 +70,7 @@ test "event poll requests retain metadata snapshots independently of discovery r
     }
 }
 test "event journal discovery emission preserves configured title and metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let original = metadata_event()?
         let journal = events.Journal.new(16)?
         journal.register(std.json.decode<events.EventType>(original.encode())?)?
@@ -87,7 +87,7 @@ test "event journal discovery emission preserves configured title and metadata" 
     }
 }
 test "event journal restoration preserves optional descriptor metadata rather than discarding it" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let original = metadata_event()?
         let journal = events.Journal.new(16)?
         let document = std.json.Value.parse(journal.snapshot())?
@@ -108,7 +108,7 @@ test "event title and metadata distinguish absent fields from explicit empty val
 }
 
 test "invalid local and remote event metadata preserves catalogs snapshots and unrelated progress" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let original = metadata_event()?
         c.set_event_types([std.json.decode<events.EventType>(original.encode())?])?
@@ -143,7 +143,7 @@ test "invalid local and remote event metadata preserves catalogs snapshots and u
 }
 
 test "journal metadata restoration rejects malformed supplied optionals before nullable DTO decoding" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let journal = events.Journal.new(16)?
         let original = metadata_event()?
         journal.register(std.json.decode<events.EventType>(original.encode())?)?
@@ -166,7 +166,7 @@ test "journal metadata restoration rejects malformed supplied optionals before n
 }
 
 test "metadata preserving registry refreshes keep active streams on their original payload schemas" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let original = metadata_event()?
         c.set_event_types([std.json.decode<events.EventType>(original.encode())?])?
@@ -192,7 +192,7 @@ test "metadata preserving registry refreshes keep active streams on their origin
 }
 
 test "event metadata constructors are owned data and display labels are not event identities" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let original = metadata_event()?
         let descriptor = std.json.decode<events.EventType>(original.encode())?

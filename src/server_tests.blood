@@ -71,7 +71,7 @@ priv fn test_reply(mut s: Server<TestHandler>, method: str, params: str) -> json
 }
 
 test "discovery advertises the current version capabilities identity and caching" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     let response = test_reply(mut s, "server/discover", "{}")?
     let result = response.decode_result<DiscoverResult>()?
@@ -87,7 +87,7 @@ test "discovery advertises the current version capabilities identity and caching
 }
 
 test "requests do not require discovery or initialization" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     assert test_reply(mut s, "tools/list", "{}")?.is_ok()
     assert test_reply(mut s, "prompts/list", "{}")?.is_ok()
@@ -95,7 +95,7 @@ test "requests do not require discovery or initialization" {
 }
 
 test "required request metadata is validated on every request" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     assert test_reply(mut s, "tools/list", "{}")?.is_ok()
     for params in ["{}", r#"{"_meta":{}}"#,
@@ -111,7 +111,7 @@ test "required request metadata is validated on every request" {
 }
 
 test "unsupported versions return -32022 with supported and requested versions" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     let request = test_request("server/discover", "{}")?.replace(PROTOCOL_VERSION, "1900-01-01")
     let raw = s.handle_str(request) ?? ""
@@ -129,7 +129,7 @@ test "unsupported versions return -32022 with supported and requested versions" 
 }
 
 test "legacy initialization and removed ping are not implemented" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     let raw = s.handle_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#) ?? ""
     assert raw.contains(PROTOCOL_VERSION)
@@ -140,7 +140,7 @@ test "legacy initialization and removed ping are not implemented" {
 }
 
 test "tools list and call return typed complete results" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     let listed = test_reply(mut s, "tools/list", "{}")?.decode_result<ListToolsResult>()?
     assert listed.tools.len() == 1
@@ -154,7 +154,7 @@ test "tools list and call return typed complete results" {
 }
 
 test "tool execution errors differ from protocol errors" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     let response = test_reply(mut s, "tools/call", r#"{"name":"echo","arguments":{"text":"__fail"}}"#)?
     assert response.is_ok()
@@ -164,7 +164,7 @@ test "tool execution errors differ from protocol errors" {
 }
 
 test "invalid tool arguments and missing names are protocol errors" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     assert test_reply(mut s, "tools/call", r#"{"name":"echo","arguments":[]}"#)?.is_err()
     assert test_reply(mut s, "tools/call", r#"{"name":"echo","arguments":null}"#)?.is_err()
@@ -174,7 +174,7 @@ test "invalid tool arguments and missing names are protocol errors" {
 }
 
 test "resources list read and missing resource use current error code" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     let listed = test_reply(mut s, "resources/list", "{}")?.decode_result<ListResourcesResult>()?
     assert listed.resources[0].uri == "memory://hello"
@@ -189,7 +189,7 @@ test "resources list read and missing resource use current error code" {
 }
 
 test "prompts list and get enforce string arguments" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     let listed = test_reply(mut s, "prompts/list", "{}")?.decode_result<ListPromptsResult>()?
     assert listed.prompts[0].name == "greet"
@@ -202,7 +202,7 @@ test "prompts list and get enforce string arguments" {
 }
 
 test "unknown methods and unsupported list cursors are rejected" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     assert test_reply(mut s, "missing", "{}")?.is_err()
     assert test_reply(mut s, "tools/list", r#"{"cursor":"next"}"#)?.is_err()
@@ -210,7 +210,7 @@ test "unknown methods and unsupported list cursors are rejected" {
 }
 
 test "notifications never invoke tools or produce responses" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     assert s.handle_str(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo","arguments":{"text":"ignore"}}}"#).is_none()
     assert s.handler.calls == 0
@@ -220,7 +220,7 @@ test "notifications never invoke tools or produce responses" {
 }
 
 test "malformed envelopes batches and null ids produce errors without null id" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     for payload in ["{", "[]", r#"[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]"#,
         r#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#,
@@ -235,7 +235,7 @@ test "malformed envelopes batches and null ids produce errors without null id" {
 }
 
 test "message limits are enforced" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     s.set_max_message_bytes(8)?
     assert s.max_message_bytes() == 8
@@ -246,7 +246,7 @@ test "message limits are enforced" {
 }
 
 test "unadvertised capabilities cannot be invoked" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = Server.new(Implementation { name: "none", version: "1" }, Features {}, TestHandler {})
     let result = test_reply(mut s, "server/discover", "{}")?.decode_result<DiscoverResult>()?
     assert result.capabilities.tools.is_none()
@@ -256,7 +256,7 @@ test "unadvertised capabilities cannot be invoked" {
 }
 
 test "string request identifiers are echoed exactly" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     let s = test_server()
     let payload = test_request("tools/list", "{}")?.replace(r#""id":1"#, r#""id":"a\"b""#)
     let raw = s.handle_str(payload) ?? ""
@@ -265,7 +265,7 @@ test "string request identifiers are echoed exactly" {
 }
 
 test "stdio serves messages immediately and exits cleanly at EOF" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     provide { std.sys.Stdio.Capture } {
         let s = test_server()
         let request = test_request("server/discover", "{}")?
@@ -281,7 +281,7 @@ test "stdio serves messages immediately and exits cleanly at EOF" {
 }
 
 test "stdio rejects truncated input without executing it" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     provide { std.sys.Stdio.Capture } {
         let s = test_server()
         std.sys.Stdio.Capture.feed_text(test_request("tools/list", "{}")?)
@@ -299,7 +299,7 @@ test "stdio rejects truncated input without executing it" {
 }
 
 test "stdio errors on oversize input without allocating an unbounded line" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     provide { std.sys.Stdio.Capture } {
         let s = test_server()
         s.set_max_message_bytes(8)?
@@ -318,7 +318,7 @@ test "stdio errors on oversize input without allocating an unbounded line" {
 }
 
 test "stdio writes no response to notifications" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
     provide { std.sys.Stdio.Capture } {
         let s = test_server()
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n")

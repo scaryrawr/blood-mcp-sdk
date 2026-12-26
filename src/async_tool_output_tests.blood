@@ -33,14 +33,14 @@ priv fn assert_async_output_rejected<R: std.Json>() needs { schema.Native, std.r
 }
 
 test "completed asynchronous tool results use originating output schemas across all decoders" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         assert_async_output_rejected<tasks.Task>()?
         assert_async_output_rejected<std.json.Value>()?
         assert_async_output_rejected<Empty>()?
     }
 }
 test "task origins capture call time descriptors rather than catalogs current at handle receipt" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
         let (call, _request) = c.call_tool("bound", empty_object())?
@@ -55,7 +55,7 @@ test "task origins capture call time descriptors rather than catalogs current at
     }
 }
 test "supplied results in asynchronous creation handles validate before exposure in every status" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for status in [tasks.Status.Working, tasks.Status.Completed] {
             let c = task_get_client()?
             c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
@@ -69,7 +69,7 @@ test "supplied results in asynchronous creation handles validate before exposure
     }
 }
 test "invalid completed task notifications preserve listeners progress and repaired delivery" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let server = task_delivery_server()?
         create_bound_async(mut c, "notify-tool", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
@@ -91,7 +91,7 @@ test "invalid completed task notifications preserve listeners progress and repai
     }
 }
 test "validated terminal observations do not erase schemas needed for later task get replies" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_bound_async(mut c, "repeat-completed", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let (get, _request) = c.request("tasks/get", async_get_params("repeat-completed"))?
@@ -104,7 +104,7 @@ test "validated terminal observations do not erase schemas needed for later task
     }
 }
 test "task get response IDs and creation identity cannot bypass originating tool schemas" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_bound_async(mut c, "requested", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let (get, _request) = c.request("tasks/get", async_get_params("requested"))?
@@ -120,7 +120,7 @@ test "task get response IDs and creation identity cannot bypass originating tool
     }
 }
 test "reused asynchronous task IDs cannot replace the originating tool output contract" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_bound_async(mut c, "collision", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         c.set_tools([output_tool("bound", .Some(empty_object()))])?
@@ -134,7 +134,7 @@ test "reused asynchronous task IDs cannot replace the originating tool output co
     }
 }
 test "base only terminal task handles still bind later detailed results without requiring eager content" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
         let (call, _request) = c.call_tool("bound", empty_object())?
@@ -149,7 +149,7 @@ test "base only terminal task handles still bind later detailed results without 
 }
 
 test "exported task contexts restore original schemas on fresh clients without trusting current catalogs" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_bound_async(mut c, "resumed", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let .Some(saved) = c.task_tool_context("resumed") else { fail jsonrpc.RpcError.internal_error("Missing saved context") }
@@ -174,7 +174,7 @@ test "exported task contexts restore original schemas on fresh clients without t
 }
 
 test "unknown and schema free task origins never acquire later catalog constraints or allow rebinding" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let (call, _request) = c.call_tool("bound", empty_object())?
         assert c.receive<Empty>(envelope_wire(call, tasks.creation_result(async_handle("unknown-origin"))?)?, call)? is .Task(_)
@@ -194,7 +194,7 @@ test "unknown and schema free task origins never acquire later catalog constrain
 }
 
 test "asynchronous tool result schemas support arrays explicit null and execution errors" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         for (id, schema, value) in [("nullable", r#"{"type":"null"}"#, "null"), ("array", r#"{"type":"array","items":{"type":"integer"}}"#, "[1,2]")] {
             create_bound_async(mut c, id, std.json.Value.parse(schema)?)?
@@ -218,7 +218,7 @@ test "asynchronous tool result schemas support arrays explicit null and executio
 }
 
 test "task origin count limit refuses new handles without evicting older validation contexts" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         c.set_tools([output_tool("bound", .Some(std.json.Value.parse(r#"{"type":"integer"}"#)?))])?
         for i in 0..1024 {
@@ -241,7 +241,7 @@ test "task origin count limit refuses new handles without evicting older validat
 }
 
 test "task origin byte limits preserve prior contexts and exact encoded accounting on release" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let description = "x"
         for _i in 0..19 { description.push(description.clone()) }
@@ -266,7 +266,7 @@ test "task origin byte limits preserve prior contexts and exact encoded accounti
 }
 
 test "explicit task context release cannot weaken active operations or task subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let server = task_delivery_server()?
         create_bound_async(mut c, "release", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
@@ -294,7 +294,7 @@ test "explicit task context release cannot weaken active operations or task subs
 }
 
 test "failed creations and conflicting origins cannot poison the retained task contract" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_bound_async(mut c, "original", std.json.Value.parse(r#"{"type":"integer"}"#)?)?
         let bytes = c.routes.task_origin_bytes
@@ -312,7 +312,7 @@ test "failed creations and conflicting origins cannot poison the retained task c
 }
 
 test "task schema origins stay isolated per client and cannot be replaced by notification metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let integers = task_get_client()?
         let strings = task_get_client()?
         let integer_server = task_delivery_server()?
@@ -338,7 +338,7 @@ test "task schema origins stay isolated per client and cannot be replaced by not
 }
 
 test "known asynchronous tool results retain complete payload checks in nonterminal and terminal details" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_bound_async(mut c, "wrapped", empty_object())?
         for raw in [r#"{"resultType":"input_required","requestState":"opaque"}"#, r#"{"resultType":"task"}"#,

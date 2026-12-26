@@ -36,8 +36,9 @@ route; that is distinct from claiming a fully lossless typed DTO surface.
 cover every name in the four pinned snapshots: 39 unique names, 37 non-HTTP/MRTR
 surfaces and two explicitly deferred webhook methods. Fifteen regressions reproduce
 and fix the remaining generic result, notification ingress, parameter and stream
-identity gaps. Native concurrent cancellation also has independent sanitized tests
-and a compiled interop regression.
+identity gaps. Concurrent cancellation has direct Blood safety tests and compiled
+interop/lifecycle regressions. Historical native sanitizer counts below are retained
+as evidence of the earlier implementation, not current build requirements.
 
 There is no remaining known implementation item from this bounded checklist.
 This is not a claim of exhaustive conformance, support for arbitrary future

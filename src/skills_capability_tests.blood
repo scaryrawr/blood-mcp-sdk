@@ -30,7 +30,7 @@ priv fn assert_directory_blocked(mut c: Client) needs { std.r#test.Asserts, sche
 }
 
 test "skills directoryRead absent blocks both client request APIs without allocating ids" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = directory_client(empty_object())?
     assert_directory_blocked(mut c)
     assert c.pending_count() == 0
@@ -46,7 +46,7 @@ test "skills directoryRead absent blocks both client request APIs without alloca
 }
 
 test "skills directoryRead false blocks directory reads but preserves other skills methods" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let settings = std.json.object()
     settings.push("directoryRead", .Bool(false))
     let settings = settings.finish()
@@ -61,7 +61,7 @@ test "skills directoryRead false blocks directory reads but preserves other skil
 }
 
 test "skills directoryRead true permits direct and extension requests with unchanged parameters" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let settings = std.json.object()
     settings.push("directoryRead", .Bool(true))
     let c = directory_client(settings.finish())?
@@ -84,7 +84,7 @@ test "skills directoryRead true permits direct and extension requests with uncha
 }
 
 test "skills directoryRead non boolean values never authorize directory reads" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     for value in [std.json.Value.Null, std.json.Value.Str("true"), std.json.Value.from_i64(1), empty_object()] {
         let settings = std.json.object()
         settings.push("directoryRead", value)
@@ -97,7 +97,7 @@ test "skills directoryRead non boolean values never authorize directory reads" {
 }
 
 test "skills directoryRead follows refreshed discovery rather than previous enablement" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let settings = std.json.object()
     settings.push("directoryRead", .Bool(true))
     let c = directory_client(settings.finish())?

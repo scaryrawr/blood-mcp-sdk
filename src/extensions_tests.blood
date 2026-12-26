@@ -1,7 +1,7 @@
 namespace mcp
 
 test "tasks have owner isolation terminal invariants input updates and TTL" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let store = tasks.Store.new()
     let task = store.create("alice", 100, "2026-12-23T00:00:00Z", .Some(1000))?
     assert (try store.get("bob", task.task_id, 100)).is_err()
@@ -21,7 +21,7 @@ test "tasks have owner isolation terminal invariants input updates and TTL" {
 }
 
 test "task transactions persist before publishing handles and survive reload" {
-    provide { std.sys.MemFs, schema.Native } {
+    provide { std.sys.MemFs, schema.Native.Pure } {
         let store = tasks.Store.new()
         let task = store.transact("/tasks.json") { next =>
             next.create("alice", 0, "2026-12-23T00:00:00Z", .None)?
@@ -32,7 +32,7 @@ test "task transactions persist before publishing handles and survive reload" {
 }
 
 test "event poll starts at now supports replay bounds filters and stable IDs" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let journal = events.Journal.new(2)?
         journal.register(events.EventType { name: "changed", description: "changes", input_schema: object_schema(), payload_schema: empty_object() })?
         let first = journal.poll(events.PollParams { name: "changed" }, 0) { _args, _event => true }?
@@ -55,7 +55,7 @@ test "event poll starts at now supports replay bounds filters and stable IDs" {
 }
 
 test "extensions require explicit opt in on every request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = strict_server()
         s.enable_extension(tasks.ID, empty_object())?
         let request = test_request("tasks/get", r#"{"taskId":"task-1"}"#)?

@@ -1,7 +1,7 @@
 namespace mcp
 
 test "notification router enforces acknowledgment filters and cancellation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let router = NotificationRouter.new()
     router.register(jsonrpc.Id.int(1), "subscriptions/listen", std.json.Value.parse(r#"{"notifications":{"toolsListChanged":true}}"#)?)?
     let changed = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":1}}}"#
@@ -15,7 +15,7 @@ test "notification router enforces acknowledgment filters and cancellation" {
 }
 
 test "notification router deduplicates events and retains cursor per stream" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let router = event_test_router()?
     router.register(jsonrpc.Id.str("stream"), "events/stream", termination_params("stream-progress"))?
     router.receive(r#"{"jsonrpc":"2.0","method":"notifications/events/active","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"stream"},"cursor":"start","truncated":false,"heartbeatMs":1000}}"#)?
@@ -27,7 +27,7 @@ test "notification router deduplicates events and retains cursor per stream" {
 }
 
 test "client preserves progress metadata and rejects notifications after completion" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let c = test_client()
     let (id, raw) = c.request("tools/call", std.json.Value.parse(r#"{"name":"echo","_meta":{"progressToken":"token"}}"#)?)?
     assert raw.contains("progressToken")
@@ -41,7 +41,7 @@ test "client preserves progress metadata and rejects notifications after complet
 }
 
 test "client automatically retries MRTR with new ids exact state and bounded rounds" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
     let client = test_client()
     client.set_capability("elicitation", empty_object())?
     let count: u64 = 0

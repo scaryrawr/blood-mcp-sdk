@@ -91,7 +91,7 @@ priv fn task_get_params() -> std.json.Value {
 }
 
 test "server rejects malformed detailed tasks get results before publishing task payloads" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let c = task_get_client()?
         task_delivery_listen(mut server, jsonrpc.Id.str("unrelated-subscription"), NotificationFilter { tools_list_changed: .Some(true) }, .None)?
@@ -118,7 +118,7 @@ test "server rejects malformed detailed tasks get results before publishing task
 }
 
 test "client validates tasks get independently of the caller chosen result type and preserves other requests" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let c = task_get_client()?
         let (subscription, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -146,7 +146,7 @@ test "client validates tasks get independently of the caller chosen result type 
 }
 
 test "typed tasks get receipt enforces completed input required and failed status invariants" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         for status in ["completed", "input_required", "failed"] {
             let (id, _request) = c.extension_request("tasks/get", task_get_params())?
@@ -159,7 +159,7 @@ test "typed tasks get receipt enforces completed input required and failed statu
 }
 
 test "repeated invalid tasks get replies release RPC and progress routes beyond pending limits" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         for _i in 0..256 {
             let params = task_get_field(task_get_params(), "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"get-progress"}"#)?))
@@ -176,7 +176,7 @@ test "repeated invalid tasks get replies release RPC and progress routes beyond 
 }
 
 test "tasks get preserves valid status variants nested results arbitrary error data and extension fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let c = task_get_client()?
         for task in valid_task_get_results()? {
@@ -200,7 +200,7 @@ test "tasks get preserves valid status variants nested results arbitrary error d
 }
 
 test "tasks get still checks supported elicitation modes before exposing valid pending requests" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let c = task_get_client()?
         let pending = task_get_field(task_get_fixture("input_required"), "inputRequests", elicitation_url_input().input_requests.clone())
@@ -222,7 +222,7 @@ test "tasks get still checks supported elicitation modes before exposing valid p
 }
 
 test "mismatched malformed tasks get reply cannot consume another request or its progress route" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let params = task_get_field(task_get_params(), "_meta", .Some(std.json.Value.parse(r#"{"progressToken":"get-progress"}"#)?))
         let (first, _request) = c.extension_request("tasks/get", params)?
@@ -242,7 +242,7 @@ test "mismatched malformed tasks get reply cannot consume another request or its
 }
 
 test "task duration bounds protect typed validation and creation without consuming an ID" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let store = tasks.Store.new()
         let before = std.json.encode(store)
         let rejected = try store.create("alice", 0, "2026-12-24T00:00:00Z", .Some(9007199254740992))

@@ -1,0 +1,5 @@
+Package {
+    name: "mcp_test_driver"
+    src: "."
+    deps: [Dep { name: "mcp", source: .Path { path: "../.." }, caps: [.Stdio, .Fs, .Clock, .Process, .Net, .Scheduler] }]
+}

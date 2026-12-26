@@ -1,7 +1,7 @@
 namespace mcp.schema
 
 test "ECMAScript patterns support groups backreferences lookarounds and multiple quantifiers" {
-    provide { Native } {
+    provide { Native.Pure } {
         let grouped = std.json.Value.parse(r#"{"pattern":"^(?:ab|cd)+(x*)$"}"#)?
         check(grouped)?
         assert validate(grouped, std.json.Value.Str("abcdxx"))?
@@ -19,7 +19,7 @@ test "ECMAScript patterns support groups backreferences lookarounds and multiple
 }
 
 test "ECMAScript regexes preserve Unicode code points and embedded NUL length" {
-    provide { Native } {
+    provide { Native.Pure } {
         let dot = std.json.Value.parse(r#"{"pattern":"^.$"}"#)?
         assert validate(dot, std.json.Value.Str("😀"))?
         assert !validate(dot, std.json.Value.Str("ab"))?
@@ -34,7 +34,7 @@ test "ECMAScript regexes preserve Unicode code points and embedded NUL length" {
 }
 
 test "patternProperties uses bounded ECMAScript groups and applies every matching schema" {
-    provide { Native } {
+    provide { Native.Pure } {
         let schema = std.json.Value.parse(r#"{"patternProperties":{"^(a+)\\1$":{"type":"integer"},"^a{2,4}$":{"minimum":2},"^b(c|d)+$":{"type":"string"}},"additionalProperties":false}"#)?
         check(schema)?
         assert validate(schema, std.json.Value.parse(r#"{"aaaa":3,"bcd":"ok"}"#)?)?
@@ -45,7 +45,7 @@ test "patternProperties uses bounded ECMAScript groups and applies every matchin
 }
 
 test "regex validation has no old 256 byte pattern 4096 byte input or 1024 repeat bans" {
-    provide { Native } {
+    provide { Native.Pure } {
         let long = ""
         for _i in 0..10_000 { long.push("a") }
         assert validate(std.json.Value.parse(r#"{"pattern":"^a+$"}"#)?, std.json.Value.Str(long))?
@@ -62,7 +62,7 @@ test "regex validation has no old 256 byte pattern 4096 byte input or 1024 repea
 }
 
 test "valid catastrophic patterns compile but execution exhausts a budget instead of returning false" {
-    provide { Native } {
+    provide { Native.Pure } {
         let pattern = std.json.Value.parse(r#"{"pattern":"^(a+)+$"}"#)?
         check(pattern)?
         let input = ""
@@ -82,7 +82,7 @@ test "valid catastrophic patterns compile but execution exhausts a budget instea
 }
 
 test "regex compile recursion is bounded without banning nested noncapturing groups" {
-    provide { Native } {
+    provide { Native.Pure } {
         let pattern = ""
         for _i in 0..5000 { pattern.push("(?:") }
         pattern.push("a")

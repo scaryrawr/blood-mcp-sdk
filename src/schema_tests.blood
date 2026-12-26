@@ -1,7 +1,7 @@
 namespace mcp.schema
 
 test "schema validates 2020-12 required type and unevaluated properties" {
-    provide { Native } {
+    provide { Native.Pure } {
     let schema = std.json.Value.parse(r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"unevaluatedProperties":false}"#)?
     check(schema)?
     assert validate(schema, std.json.Value.parse(r#"{"name":"Ada"}"#)?)?
@@ -11,7 +11,7 @@ test "schema validates 2020-12 required type and unevaluated properties" {
 }
 
 test "schema rejects invalid dialects and unresolved external refs" {
-    provide { Native } {
+    provide { Native.Pure } {
     for raw in [r#"{"type":"not-a-type"}"#, r#"{"minLength":-1}"#,
         r#"{"$schema":"https://invalid.example/schema"}"#, r#"{"$ref":"https://example.com/schema"}"#,
         r#"{"pattern":"["}"#] {
@@ -21,7 +21,7 @@ test "schema rejects invalid dialects and unresolved external refs" {
 }
 
 test "schema resolves scoped anchors and nested absolute and relative resource ids" {
-    provide { Native } {
+    provide { Native.Pure } {
         let schema = std.json.Value.parse(r##"{"$id":"https://example.test/root.json","$defs":{"one":{"$id":"one/","$defs":{"target":{"$id":"target.json","$anchor":"value","type":"integer"}}},"two":{"$id":"two/","$defs":{"target":{"$id":"target.json","$anchor":"value","type":"string"}}}},"type":"array","prefixItems":[{"$ref":"one/target.json#value"},{"$ref":"https://example.test/two/target.json#value"}],"items":false,"minItems":2}"##)?
         check(schema)?
         assert validate(schema, std.json.Value.parse(r#"[1,"yes"]"#)?)?
@@ -31,7 +31,7 @@ test "schema resolves scoped anchors and nested absolute and relative resource i
 }
 
 test "schema supports recursive dynamic refs and strict dynamic scope rebinding" {
-    provide { Native } {
+    provide { Native.Pure } {
         let tree = std.json.Value.parse(r##"{"$id":"https://example.test/tree","$dynamicAnchor":"node","type":"object","properties":{"value":{"type":"integer"},"children":{"type":"array","items":{"$dynamicRef":"#node"}}},"required":["value"]}"##)?
         check(tree)?
         assert validate(tree, std.json.Value.parse(r#"{"value":1,"children":[{"value":2,"children":[{"value":3}]}]}"#)?)?
@@ -43,7 +43,7 @@ test "schema supports recursive dynamic refs and strict dynamic scope rebinding"
 }
 
 test "schema validates nested resources using their declared dialect" {
-    provide { Native } {
+    provide { Native.Pure } {
         let schema = std.json.Value.parse(r##"{"$id":"https://example.test/root","$ref":"child","$defs":{"child":{"$id":"child","$schema":"http://json-schema.org/draft-07/schema#","type":"array","items":[{"type":"integer"}],"additionalItems":false}}}"##)?
         check(schema)?
         assert validate(schema, std.json.Value.parse("[1]")?)?
@@ -53,7 +53,7 @@ test "schema validates nested resources using their declared dialect" {
 }
 
 test "schema bounds evaluation cycles without rejecting recursive schema compilation" {
-    provide { Native } {
+    provide { Native.Pure } {
         for raw in [r##"{"$ref":"#"}"##, r##"{"$anchor":"loop","$ref":"#loop"}"##] {
             let schema = std.json.Value.parse(raw)?
             check(schema)?
@@ -66,7 +66,7 @@ test "schema bounds evaluation cycles without rejecting recursive schema compila
 }
 
 test "schema supports 2020 prefixItems dependentSchemas conditionals and bounded patterns" {
-    provide { Native } {
+    provide { Native.Pure } {
         let tuple = std.json.Value.parse(r#"{"prefixItems":[{"type":"string"},{"type":"integer"}],"items":false}"#)?
         assert validate(tuple, std.json.Value.parse(r#"["x",1]"#)?)?
         assert !validate(tuple, std.json.Value.parse(r#"["x","bad"]"#)?)?
@@ -82,7 +82,7 @@ test "schema supports 2020 prefixItems dependentSchemas conditionals and bounded
 }
 
 test "schema supports boolean schemas compositions and local refs" {
-    provide { Native } {
+    provide { Native.Pure } {
     assert validate(std.json.Value.Bool(true), std.json.Value.Null)?
     assert !validate(std.json.Value.Bool(false), std.json.Value.Null)?
     let schema = std.json.Value.parse(r##"{"$defs":{"positive":{"type":"number","exclusiveMinimum":0}},"allOf":[{"$ref":"#/$defs/positive"},{"maximum":10}]}"##)?

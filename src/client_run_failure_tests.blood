@@ -22,7 +22,7 @@ priv fn run_failure_progress(token: str) -> str fails { jsonrpc.Error } {
 }
 
 test "Client.run exchange failure clears pending RPC and progress route preserving original error" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let exchanges: u64 = 0
         let fulfills: u64 = 0
@@ -67,7 +67,7 @@ test "Client.run exchange failure clears pending RPC and progress route preservi
 }
 
 test "Client.run remains reusable after more transport failures than the pending limit" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let exchanges: u64 = 0
         for attempt in 0..256 {
@@ -103,7 +103,7 @@ test "Client.run remains reusable after more transport failures than the pending
 }
 
 test "Client.run cleans the current MRTR retry id when its second exchange fails" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         c.set_capability("elicitation", empty_object())?
         let input = retry_input("elicitation/create", retry_form_params()?)
@@ -151,7 +151,7 @@ test "Client.run cleans the current MRTR retry id when its second exchange fails
 }
 
 test "Client.run exchange cleanup does not clear unrelated pending RPCs or notification routes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (other, _request) = c.request("tools/list", run_failure_params("other-token"))?
         let preserved = try {
@@ -175,7 +175,7 @@ test "Client.run exchange cleanup does not clear unrelated pending RPCs or notif
 }
 
 test "Client.run also abandons owned requests when exchange returns malformed or uncorrelated data" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for raw in ["{", r#"{"jsonrpc":"2.0","id":99999,"result":{"resultType":"complete"}}"#] {
             assert (try c.run<Empty>("tools/call", run_failure_params("decode-token"), 1,

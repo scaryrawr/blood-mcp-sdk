@@ -1,0 +1,152 @@
+namespace mcp.schema
+
+test "pure SHA256 standard vectors" {
+    assert sha256([])? == "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256(std.bytes.of_str("abc"))? == "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "pure schemas preserve JSON numeric and object equality" {
+    let schema = std.json.Value.parse(r#"{"const":{"a":1.0,"b":[9007199254740993]}}"#)?
+    assert validate(schema, std.json.Value.parse(r#"{"b":[9007199254740993],"a":1e0}"#)?)?
+    assert !validate(schema, std.json.Value.parse(r#"{"b":[9007199254740992],"a":1}"#)?)?
+    assert !validate(std.json.Value.parse(r#"{"type":"integer"}"#)?, std.json.Value.parse("0.5")?)?
+    assert validate(std.json.Value.parse(r#"{"type":"integer"}"#)?, std.json.Value.parse("1.0")?)?
+    assert validate(std.json.Value.parse(r#"{"const":10}"#)?, std.json.Value.parse("1e+1")?)?
+    let multiples = std.json.Value.parse(r#"{"multipleOf":0.0000000000000000000000000000000003}"#)?
+    assert validate(multiples, std.json.Value.parse("0.0000000000000000000000000000000009")?)?
+    assert !validate(multiples, std.json.Value.parse("0.000000000000000000000000000000001")?)?
+    let huge = std.json.Value.parse(r#"{"multipleOf":9007199254740993}"#)?
+    assert validate(huge, std.json.Value.parse("18014398509481986")?)?
+    assert !validate(huge, std.json.Value.parse("18014398509481985")?)?
+}
+
+test "pure schemas merge only successful applicator annotations" {
+    let schema = std.json.Value.parse(r#"{"anyOf":[{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"b":true},"required":["b"]}],"unevaluatedProperties":false}"#)?
+    assert validate(schema, std.json.Value.parse(r#"{"a":1,"b":2}"#)?)?
+    assert !validate(schema, std.json.Value.parse(r#"{"a":"bad","b":2}"#)?)?
+    let array = std.json.Value.parse(r#"{"contains":{"type":"integer"},"unevaluatedItems":false}"#)?
+    assert validate(array, std.json.Value.parse("[1,2]")?)?
+    assert !validate(array, std.json.Value.parse(r#"[1,"a"]"#)?)?
+    assert !validate(std.json.Value.parse(r#"{"enum":[]}"#)?, .Null)?
+    assert validate(std.json.Value.parse(r#"{"enum":[1,1.0]}"#)?, std.json.Value.from_i64(1))?
+}
+
+test "pure schemas enforce regex Unicode syntax and ignore literal schema-like data" {
+    for text in [r"\q", r"a++", r"(?i)a", r"[z-a]", r"\1", r"\p{letter}", r"\p{Latin}", r"\p{Script=latin}"] {
+        assert (try ecma.compile(text)).is_err()
+    }
+    check(std.json.Value.parse(r#"{"default":{"$ref":"offline","pattern":"["},"examples":[{"type":"bad"}]}"#)?)?
+    assert ecma.matches(ecma.compile(r"^[^]$")?, "😀")?
+    assert !ecma.matches(ecma.compile(r"^\w$")?, "é")?
+    assert ecma.matches(ecma.compile(r"^\s$")?, "\u{feff}")?
+}
+
+test "pure regex lookaheads are atomic and quantified captures reset" {
+    assert !ecma.matches(ecma.compile(r"^(?=(a+))a*b\1$")?, "aaaba")?
+    assert ecma.matches(ecma.compile(r"^(?=(a+))a*b\1$")?, "aaabaaa")?
+    assert ecma.matches(ecma.compile(r"^(a|(b))+\2$")?, "ba")?
+    assert !ecma.matches(ecma.compile(r"^(a|(b))+\2$")?, "bab")?
+}
+
+test "pure schema legacy ref siblings and recursive anchor boundaries" {
+    let legacy = std.json.Value.parse(r##"{"$schema":"http://json-schema.org/draft-07/schema#","$id":"https://example.test/base/","definitions":{"a":{"$id":"a","type":"integer"},"other":{"$id":"https://example.test/a","type":"string"}},"allOf":[{"$id":"https://example.test/","$ref":"a"}]}"##)?
+    assert validate(legacy, std.json.Value.from_i64(1))?
+    assert !validate(legacy, .Str("wrong"))?
+    let recursive = std.json.Value.parse(r##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://example.test/main","$defs":{"inner":{"$id":"inner","$recursiveAnchor":true,"additionalProperties":{"$recursiveRef":"#"}},"integer":{"$id":"integer","$recursiveAnchor":true,"type":["integer","object"],"$ref":"inner"}},"$ref":"integer"}"##)?
+    assert validate(recursive, std.json.Value.parse(r#"{"x":1}"#)?)?
+    assert !validate(recursive, std.json.Value.parse(r#"{"x":1.1}"#)?)?
+}
+
+test "pure schemas validate dialect vocabulary and annotation keyword shapes" {
+    for text in [r#"{"properties":{"x":{"type":"bad"}}}"#, r#"{"required":["x","x"]}"#,
+        r#"{"dependentRequired":{"x":1}}"#, r#"{"prefixItems":[1]}"#,
+        r#"{"$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/unknown":true}}"#,
+        r#"{"$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/format-assertion":true}}"#] {
+        assert (try check(std.json.Value.parse(text)?)).is_err()
+    }
+    check(std.json.Value.parse(r#"{"$vocabulary":{"https://example.test/optional":false},"format":"unknown"}"#)?)?
+    check(std.json.Value.parse(r##"{"$schema":"http://json-schema.org/draft-07/schema#","$dynamicRef":1,"unevaluatedProperties":42}"##)?)?
+    assert validate(std.json.Value.parse(r#"{"format":"date"}"#)?, .Str("not a date"))?
+}
+
+test "pure regex Unicode normalization casefold property" {
+    let p = ecma.compile(r"^\p{Changes_When_NFKC_Casefolded}+$")?
+    assert ecma.matches(p, "A①\u{ad}\u{1d400}")?
+    assert !ecma.matches(p, "a")?
+    let negative = ecma.compile(r"^[\P{CWKCF}]+$")?
+    assert ecma.matches(negative, "a世")?
+    assert !ecma.matches(negative, "①")?
+}
+
+test "pure schema shares regexp work budget across matching properties" {
+    let text = ""
+    for _ in 0..30_000 { text.push("a") }
+    let schema = std.json.Value.parse(r#"{"patternProperties":{"^a+$":true,"^(?:a)+$":true,"^(?:(?:a))+$":true,"^(?:(?:(?:a)))+$":true}}"#)?
+    let instance = std.json.object()
+    instance.push(text, .Null)
+    let result = try validate(schema, instance.finish())
+    assert result is .Err(error) && error.message.contains("budget")
+    assert validate(std.json.Value.parse(r#"{"pattern":"^a+$"}"#)?, .Str(text))?
+}
+
+priv fn nested_json(depth: u64) -> std.json.Value {
+    let value = std.json.Value.Null
+    for _ in 0..depth { value = .List { items: std.buf.one(move value) } }
+    value
+}
+
+test "pure schema ingress byte boundaries reject excess and recover" {
+    let empty = std.json.object()
+    empty.push("description", .Str(""))
+    let padding = ""
+    for _ in 0..262_144 - empty.finish().encode().len() { padding.push("a") }
+    let schema = std.json.object()
+    schema.push("description", .Str(padding.clone()))
+    check(schema.finish())?
+    padding.push("a")
+    let schema = std.json.object()
+    schema.push("description", .Str(padding))
+    let oversized = schema.finish()
+    assert (try check(oversized)).is_err()
+    assert (try validate(oversized, .Null)).is_err()
+    check(.Bool(true))?
+
+    let text = ""
+    for _ in 0..1_048_574 { text.push("a") }
+    assert validate(.Bool(true), .Str(text.clone()))?
+    text.push("a")
+    assert (try validate(.Bool(true), .Str(text))).is_err()
+    assert validate(.Bool(true), .Null)?
+}
+
+test "pure schema ingress counts literal JSON nodes and recovers" {
+    let schema = std.json.object()
+    schema.push("ignored", .List { items: std.buf.filled(4094, std.json.Value.Null) })
+    check(schema.finish())?
+    let schema = std.json.object()
+    schema.push("ignored", .List { items: std.buf.filled(4095, std.json.Value.Null) })
+    let oversized = schema.finish()
+    assert (try check(oversized)).is_err()
+    assert (try validate(oversized, .Null)).is_err()
+    check(.Bool(true))?
+
+    assert validate(.Bool(true), .List { items: std.buf.filled(32_767, std.json.Value.Null) })?
+    assert (try validate(.Bool(true), .List { items: std.buf.filled(32_768, std.json.Value.Null) })).is_err()
+    assert validate(.Bool(true), .Null)?
+}
+
+test "pure schema ingress bounds literal JSON structural depth and recovers" {
+    let schema = std.json.object()
+    schema.push("ignored", nested_json(63))
+    check(schema.finish())?
+    let schema = std.json.object()
+    schema.push("ignored", nested_json(64))
+    let oversized = schema.finish()
+    assert (try check(oversized)).is_err()
+    assert (try validate(oversized, .Null)).is_err()
+    check(.Bool(true))?
+
+    assert validate(.Bool(true), nested_json(64))?
+    assert (try validate(.Bool(true), nested_json(65))).is_err()
+    assert validate(.Bool(true), .Null)?
+}

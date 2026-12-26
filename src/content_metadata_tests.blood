@@ -23,7 +23,7 @@ test "all content block variants preserve annotations and metadata in direct typ
     }
 }
 test "typed tool result receipt retains content block annotations and metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for kind in ["text", "image", "audio", "resource", "resource_link"] {
             let value = metadata_content(kind)?
@@ -34,7 +34,7 @@ test "typed tool result receipt retains content block annotations and metadata" 
     }
 }
 test "typed prompt result receipt retains content block annotations and metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for kind in ["text", "image", "audio", "resource", "resource_link"] {
             let value = metadata_content(kind)?
@@ -45,7 +45,7 @@ test "typed prompt result receipt retains content block annotations and metadata
     }
 }
 test "typed tool emission retains content annotations and metadata before checked serialization" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         let request = test_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
         for kind in ["text", "image", "audio", "resource", "resource_link"] {
@@ -60,7 +60,7 @@ test "typed tool emission retains content annotations and metadata before checke
     }
 }
 test "typed prompt emission retains annotations and metadata on every content variant" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         let request = test_request("prompts/get", r#"{"name":"greet"}"#)?
         for kind in ["text", "image", "audio", "resource", "resource_link"] {
@@ -93,7 +93,7 @@ test "embedded resource contents and wrapper annotations retain distinct metadat
     assert actual.get("_meta")?.get_view("example.test/inner").is_none()
 }
 test "completed task payloads retain annotations when decoded as typed tool content" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_bound_async(mut c, "content-metadata", empty_object())?
         let value = metadata_content("text")?
@@ -129,7 +129,7 @@ test "named content constructors preserve optional metadata while defaults keep 
 }
 
 test "typed content metadata cannot bypass emission validation even on execution errors" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = test_server()
         let request = test_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
         let invalid: Vec<Content> = [
@@ -155,7 +155,7 @@ test "content metadata copies remain owned and raw future fields stay unchanged"
     let second = Content.Text { text: "changed", meta: .Some(empty_object()), annotations: .Some(Annotations.new()) }
     assert_content_metadata(original, first)?
     assert to_value(second)?.get("_meta")?.len() == 0
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let value = control_field(original, "future", .Some(std.json.Value.parse(r#"{"value":[null,0.5]}"#)?))
         let body = tool_call_content(value)?
@@ -165,7 +165,7 @@ test "content metadata copies remain owned and raw future fields stay unchanged"
 }
 
 test "content metadata remains data and never grants optional client capabilities" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let content = Content.Text { text: "data only",
             annotations: .Some(Annotations.decode(std.json.Value.parse(r#"{"future":{"elicitation":true}}"#)?)?),

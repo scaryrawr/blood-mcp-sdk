@@ -76,7 +76,7 @@ test "typed mixed text binary and empty resource contents preserve their wire re
 }
 
 test "typed resource handlers emit binary results that the client can decode while retaining text reads" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = Server.new(Implementation { name: "binary", version: "1" }, Features { resources: true }, BinaryReadHandler {})
         let c = test_client()
         let (id, request) = c.read_resource("memory://bytes")?
@@ -94,7 +94,7 @@ test "typed resource handlers emit binary results that the client can decode whi
 }
 
 test "malformed resource contents are rejected on client receipt independently of the chosen result decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for invalid in invalid_resource_contents()? {
             let (id, _request) = c.read_resource("memory://bad")?
@@ -107,7 +107,7 @@ test "malformed resource contents are rejected on client receipt independently o
 }
 
 test "generic resource backends cannot emit malformed content as successful resource reads" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = strict_server()
         for invalid in invalid_resource_contents()? {
             let request = test_request("resources/read", r#"{"uri":"memory://bad"}"#)?
@@ -137,7 +137,7 @@ test "existing text contents retain empty unicode NUL and metadata values throug
 }
 
 test "typed clients can decode the existing binary skill resource backend" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let catalog = skills.Catalog.new()
         let bytes: Vec<u8> = [0, 255, 128, 10]
         catalog.register("skill://binary", [skills.File.text("SKILL.md", "---\nname: binary\ndescription: Binary fixture\n---\n# Binary\n"),
@@ -155,7 +155,7 @@ test "typed clients can decode the existing binary skill resource backend" {
 }
 
 test "repeated invalid resource results release pending RPC and progress routes before a valid binary read" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let bad = resource_body([std.json.Value.parse(r#"{"uri":"memory://bad","blob":"invalid"}"#)?])
         for _i in 0..256 {
@@ -191,7 +191,7 @@ test "text and binary resource constructors expose the correct variants and exac
 }
 
 test "typed malformed resource results fail before any partial resource content is serialized" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = strict_server()
         let invalid = ResourceContents.Blob(BlobResourceContents { uri: "memory://bad", blob: "invalid" })
         let result = ReadResourceResult { result: ResultInfo {}, cache: CacheInfo {},
@@ -207,7 +207,7 @@ test "typed malformed resource results fail before any partial resource content 
 }
 
 test "invalid resource reply cleanup preserves unrelated subscriptions pending requests and progress" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let c = test_client()
         let (subscription, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { resource_subscriptions: .Some(["memory://bytes"]) } })?
@@ -233,7 +233,7 @@ test "invalid resource reply cleanup preserves unrelated subscriptions pending r
 }
 
 test "skill typed reads reuse the same text binary and metadata compatible wire model" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let catalog = skills.Catalog.new()
         let bytes: Vec<u8> = [0, 255, 128, 10]
         catalog.register("skill://binary", [skills.File.text("SKILL.md", "---\nname: binary\ndescription: Binary fixture\n---\n# Binary\n"),
@@ -261,7 +261,7 @@ test "custom resource codec enforces JSON depth for skipped extension fields" {
 }
 
 test "configured reply limits support typed binary resources above the JSON RPC default limit" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let bytes: Vec<u8> = Vec.with_capacity<u8>(12_582_912)
         for _i in 0..12_582_912 { bytes.push(255) }
         let content = ResourceContents.from_bytes("memory://large", bytes, "application/octet-stream")

@@ -42,7 +42,7 @@ priv fn bad_tool_call_fields() -> Vec<std.json.Value> fails { std.json.Bad, NotF
 }
 
 test "tools call content validation applies to typed raw and Empty decoders atomically" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_tool_call_content()? {
             assert_bad_core_payload<CallToolResult>("tools/call", value)?
             assert_bad_core_payload<std.json.Value>("tools/call", value)?
@@ -51,7 +51,7 @@ test "tools call content validation applies to typed raw and Empty decoders atom
     }
 }
 test "tools call error flags and structured JSON ambiguity cannot bypass any result decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_tool_call_fields()? {
             assert_bad_core_payload<CallToolResult>("tools/call", value)?
             assert_bad_core_payload<std.json.Value>("tools/call", value)?
@@ -60,7 +60,7 @@ test "tools call error flags and structured JSON ambiguity cannot bypass any res
     }
 }
 test "tools call typed decoding distinguishes absent structured content from explicit JSON null" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let present = control_field(tool_call_body()?, "structuredContent", .Some(.Null))
         let direct = std.json.decode<CallToolResult>(present.encode())?
@@ -74,7 +74,7 @@ test "tools call typed decoding distinguishes absent structured content from exp
     }
 }
 test "server tool error results still reject malformed content and structured JSON before emission" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         let request = test_request("tools/call", r#"{"name":"echo","arguments":{"text":"ok"}}"#)?
         for error in [false, true] {
@@ -91,7 +91,7 @@ test "server tool error results still reject malformed content and structured JS
     }
 }
 test "raw checked tool result emission rejects invalid flags or content before writing any bytes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let values = bad_tool_call_content()?
         for value in bad_tool_call_fields()? { values.push(value.clone()) }
         for value in values {
@@ -102,7 +102,7 @@ test "raw checked tool result emission rejects invalid flags or content before w
     }
 }
 test "tool execution errors remain successful results while protocol errors retain remote classification" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let s = test_server()
         let (id, request) = c.call_tool("echo", std.json.Value.parse(r#"{"text":"__fail"}"#)?)?
@@ -114,7 +114,7 @@ test "tool execution errors remain successful results while protocol errors reta
     }
 }
 test "repeated invalid tool results preserve unrelated subscriptions and progress routing" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let s = task_delivery_server()?
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -135,7 +135,7 @@ test "repeated invalid tool results preserve unrelated subscriptions and progres
     }
 }
 test "tools call structured results accept all JSON categories without treating them as content blocks" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for raw in ["{}", "[]", r#""text""#, "0.5", "true", "null", r#"{"type":"unknown","_meta":false,"nested":[null,0.5]}"#] {
             let structured = std.json.Value.parse(raw)?
@@ -149,7 +149,7 @@ test "tools call structured results accept all JSON categories without treating 
 }
 
 test "tool execution error flags never bypass malformed content or structured value checks" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_tool_call_content()? {
             let body = control_field(value, "isError", .Some(.Bool(true)))
             assert_bad_core_payload<CallToolResult>("tools/call", body)?
@@ -162,7 +162,7 @@ test "tool execution error flags never bypass malformed content or structured va
 }
 
 test "tools call valid media embedded resources links and future fields survive raw receipt" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for raw in [r#"{"type":"text","text":"ok","annotations":{"priority":0.125,"audience":["user","assistant"]},"_meta":{"example.test/future":[null,0.5]}}"#,
             r#"{"type":"image","data":"AP+A","mimeType":"image/png"}"#,
@@ -181,7 +181,7 @@ test "tools call valid media embedded resources links and future fields survive 
 }
 
 test "structured tool content shares exact node limits and validates before raw emission" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let body = std.json.Value.parse(r#"{"content":[]}"#)?
         let values: Vec<std.json.Value> = []
         for _i in 0..32_765 { values.push(.Null) }
@@ -199,7 +199,7 @@ test "structured tool content shares exact node limits and validates before raw 
 }
 
 test "structured tool content respects shared depth limits and the enclosing typed JSON budget" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let nested = std.json.Value.Bool(true)
         for _i in 0..63 {
             let items: Vec<std.json.Value> = [nested]
@@ -218,7 +218,7 @@ test "structured tool content respects shared depth limits and the enclosing typ
 }
 
 test "wrong response IDs retain tool request state until matched payload validation runs" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (tool, _request) = c.request("tools/call", run_failure_params("tool-context"))?
         let (other, _request) = c.list_tools()?
@@ -236,7 +236,7 @@ test "wrong response IDs retain tool request state until matched payload validat
 }
 
 test "actual tool emission failure leaves subscriptions and unrelated client progress usable" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = strict_server()
         let c = test_client()
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -258,7 +258,7 @@ test "actual tool emission failure leaves subscriptions and unrelated client pro
 }
 
 test "server output schemas continue accepting structured scalar array and explicit null results" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for raw in ["null", "[]", r#"[null,true,0.5]"#, r#""text""#, "0.5", "true", "{}"] {
             let value = std.json.Value.parse(raw)?
             let tool = Tool { name: "structured", input_schema: object_schema(), output_schema: .Some(empty_object()) }
@@ -285,7 +285,7 @@ test "server output schemas continue accepting structured scalar array and expli
 }
 
 test "tool result payload validation does not reinterpret MRTR or task creation variants" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let (id, _request) = c.request("tools/call", retry_original())?
         let input = to_value(InputRequiredResult { result_type: .InputRequired, request_state: .Some("opaque") })?

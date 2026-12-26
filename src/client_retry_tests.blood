@@ -57,7 +57,7 @@ priv fn assert_retry_result_rejected(input: InputRequiredResult, callback_result
 }
 
 test "MRTR retry rejects malformed sampling callback results before allocating a retry id" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let input = retry_input("sampling/createMessage", std.json.Value.parse(r#"{"messages":[],"maxTokens":16}"#)?)
         for raw in [
             "null", "false", "42", "[]", "{}",
@@ -76,7 +76,7 @@ test "MRTR retry rejects malformed sampling callback results before allocating a
 }
 
 test "MRTR retry rejects malformed roots callback results before allocating a retry id" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let input = retry_input("roots/list", empty_object())
         for raw in ["null", "[]", "{}", r#"{"roots":null}"#, r#"{"roots":"wrong"}"#,
             r#"{"roots":[{}]}"#, r#"{"roots":[{"uri":42}]}"#,
@@ -88,7 +88,7 @@ test "MRTR retry rejects malformed roots callback results before allocating a re
 }
 
 test "MRTR retry rejects invalid form results and content on declined or cancelled elicitation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let input = retry_input("elicitation/create", retry_form_params()?)
         for raw in ["null", "[]", "{}", r#"{"action":"unknown"}"#,
             r#"{"action":"accept"}"#, r#"{"action":"accept","content":[]}"#,
@@ -105,7 +105,7 @@ test "MRTR retry rejects invalid form results and content on declined or cancell
 }
 
 test "MRTR retry rejects content on URL mode elicitation responses" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let input = retry_input("elicitation/create", std.json.Value.parse(r#"{"mode":"url","message":"Continue in browser","url":"https://example.test/approval"}"#)?)
         for raw in [r#"{"action":"accept","content":{}}"#,
             r#"{"action":"decline","content":{}}"#, r#"{"action":"cancel","content":{}}"#] {
@@ -115,7 +115,7 @@ test "MRTR retry rejects content on URL mode elicitation responses" {
 }
 
 test "MRTR retry validates an entire fulfilled batch before constructing a new request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let requests = std.json.object()
         requests.push("first", std.json.Value.parse(r#"{"method":"roots/list"}"#)?)
         requests.push("second", std.json.Value.parse(r#"{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}}"#)?)
@@ -141,7 +141,7 @@ test "MRTR retry validates an entire fulfilled batch before constructing a new r
 }
 
 test "MRTR retry accepts valid sampling roots form and URL results with exact state replay" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let requests = std.json.Value.parse(r#"{
             "form":{"method":"elicitation/create","params":{"message":"Approve?","requestedSchema":{"type":"object","properties":{"approved":{"type":"boolean"}},"required":["approved"]}}},
             "sample":{"method":"sampling/createMessage","params":{"messages":[],"maxTokens":16}},
@@ -185,7 +185,7 @@ test "MRTR retry accepts valid sampling roots form and URL results with exact st
 }
 
 test "MRTR retry preserves valid elicitation decline and cancellation without form content" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for action in ["decline", "cancel"] {
             let input = retry_input("elicitation/create", retry_form_params()?)
             let c = retry_ready(input)?

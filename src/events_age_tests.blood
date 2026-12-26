@@ -15,7 +15,7 @@ priv fn age_note_params(message: str) -> std.json.Value fails { std.json.Bad, No
 }
 
 test "poll replay ages delayed ingestion by occurrence timestamp not arrival time" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = age_journal(10)?
         let start = journal.poll(PollParams { name: "changed" }, 10_000) { _args, _event => true }?.cursor
         // All four arrive now; occurrence order is deliberately not timestamp order.
@@ -43,7 +43,7 @@ test "poll replay ages delayed ingestion by occurrence timestamp not arrival tim
 }
 
 test "poll replay timestamp cutoff honors offsets fractions and exact age boundaries" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = age_journal(10)?
         let start = journal.poll(PollParams { name: "changed" }, 10_000) { _args, _event => true }?.cursor
         journal.append(age_event("offset-boundary", "1970-01-01T01:00:09+01:00"), 10_000)?
@@ -60,7 +60,7 @@ test "poll replay timestamp cutoff honors offsets fractions and exact age bounda
 }
 
 test "poll replay handles pre epoch timestamps zero age and unsigned clock limits" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = age_journal(10)?
         let start = journal.poll(PollParams { name: "changed" }, 0) { _args, _event => true }?.cursor
         journal.append(age_event("before", "1969-12-31T23:59:59.998999999Z"), 0)?
@@ -82,7 +82,7 @@ test "poll replay handles pre epoch timestamps zero age and unsigned clock limit
 }
 
 test "push replay excludes delayed old occurrences and fixes age floor when opened" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = age_journal(10)?
         let start = journal.poll(PollParams { name: "changed" }, 10_000) { _args, _event => true }?.cursor
         journal.append(age_event("old-delayed", "1970-01-01T00:00:01Z"), 10_000)?
@@ -106,7 +106,7 @@ test "push replay excludes delayed old occurrences and fixes age floor when open
 }
 
 test "push replay advances past an entirely expired backlog without repeated gaps" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = age_journal(10)?
         let start = journal.poll(PollParams { name: "changed" }, 10_000) { _args, _event => true }?.cursor
         journal.append(age_event("old", "1970-01-01T00:00:01Z"), 10_000)?
@@ -123,7 +123,7 @@ test "push replay advances past an entirely expired backlog without repeated gap
 }
 
 test "null cursor push ignores max age for subsequent live delayed occurrences" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = age_journal(10)?
         journal.append(age_event("before-subscription", "1970-01-01T00:00:01Z"), 10_000)?
         let streams = Streams.new()
@@ -137,7 +137,7 @@ test "null cursor push ignores max age for subsequent live delayed occurrences" 
 }
 
 test "malformed occurrence timestamps cannot evict data advance cursors or enter poll and push replay" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = age_journal(1)?
         let start = journal.poll(PollParams { name: "changed" }, 5000) { _args, _event => true }?.cursor
         journal.append(age_event("valid", "1970-01-01T00:00:04Z"), 5000)?
@@ -158,7 +158,7 @@ test "malformed occurrence timestamps cannot evict data advance cursors or enter
 }
 
 test "malformed timestamps in snapshots and replay state fail closed for poll and push" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = age_journal(10)?
         let start = journal.poll(PollParams { name: "changed" }, 5000) { _args, _event => true }?.cursor
         journal.append(age_event("valid", "1970-01-01T00:00:04Z"), 5000)?

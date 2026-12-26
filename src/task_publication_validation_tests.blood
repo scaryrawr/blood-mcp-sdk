@@ -7,7 +7,7 @@ priv fn completed_publication_task() -> tasks.Task {
 }
 
 test "invalid completed task publication preserves matching and unrelated subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let good = completed_publication_task()
         task_delivery_listen(mut server, jsonrpc.Id.str("first"), NotificationFilter { task_ids: .Some([good.task_id.clone()]) }, .None)?
@@ -43,7 +43,7 @@ test "invalid completed task publication preserves matching and unrelated subscr
 }
 
 test "client rejects malformed completed task notifications without closing a valid task subscription" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_delivery_server()?
         let c = test_client()
         let (discovery, request) = c.discover()?

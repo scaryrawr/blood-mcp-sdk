@@ -121,7 +121,7 @@ priv fn assert_control_state(router: NotificationRouter) needs { std.r#test.Asse
 }
 
 test "malformed event active frames cannot acknowledge a stream before full validation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let id = jsonrpc.Id.str("target")
         for params in malformed_control_params("notifications/events/active", id)? {
             let router = event_test_router()?
@@ -141,7 +141,7 @@ test "malformed event active frames cannot acknowledge a stream before full vali
 }
 
 test "malformed active gap frames preserve existing cursors deduplication and unrelated subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = control_router()?
         let id = jsonrpc.Id.str("target")
         for params in malformed_control_params("notifications/events/active", id)? {
@@ -156,7 +156,7 @@ test "malformed active gap frames preserve existing cursors deduplication and un
 }
 
 test "malformed heartbeat frames cannot erase or advance a stream cursor" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = control_router()?
         let id = jsonrpc.Id.str("target")
         for params in malformed_control_params("notifications/events/heartbeat", id)? {
@@ -171,7 +171,7 @@ test "malformed heartbeat frames cannot erase or advance a stream cursor" {
 }
 
 test "malformed recoverable event errors preserve client streams ordinary requests and list subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let (first, _request) = c.extension_request("events/stream", termination_params("first-progress"))?
         let (second, _request) = c.extension_request("events/stream", termination_params("second-progress"))?
@@ -203,7 +203,7 @@ test "malformed recoverable event errors preserve client streams ordinary reques
 }
 
 test "valid event control frames support null cursors gap reactivation and forward compatible fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = event_test_router()?
         let id = jsonrpc.Id.str("target")
         router.register(id, "events/stream", termination_params("target-progress"))?
@@ -241,7 +241,7 @@ test "valid event control frames support null cursors gap reactivation and forwa
 }
 
 test "unacknowledged unknown and non stream IDs cannot receive event control frames" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = event_test_router()?
         let id = jsonrpc.Id.int(1)
         router.register(id, "events/stream", termination_params("stream-progress"))?
@@ -264,7 +264,7 @@ test "unacknowledged unknown and non stream IDs cannot receive event control fra
 }
 
 test "client survives repeated malformed active frames without acknowledging or closing its pending stream" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
         let invalid = control_field(control_params("notifications/events/active", id)?, "heartbeatMs", .Some(std.json.Value.from_u64(0)))
@@ -297,7 +297,7 @@ test "exact integer classification remains independent of fractional heartbeat g
         assert event_integer(std.json.Value.parse(raw)?, false)
     }
     assert !event_integer(std.json.Value.parse("-0.9999999999999999999")?, false)
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = event_test_router()?
         let id = jsonrpc.Id.str("target")
         router.register(id, "events/stream", termination_params("stream-progress"))?
@@ -310,7 +310,7 @@ test "exact integer classification remains independent of fractional heartbeat g
 }
 
 test "shared event error validation rejects malformed terminal metadata without closing a pending stream" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         let (id, _request) = c.extension_request("events/stream", termination_params("stream-progress"))?
         c.receive_notification(termination_active(id)?)?

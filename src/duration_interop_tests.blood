@@ -7,7 +7,7 @@ priv fn duration_task(ttl: str, interval: str) -> std.json.Value fails { std.jso
 }
 
 test "task duration codecs accept exact integer decimal exponent and negative zero spellings" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for raw in ["1000.0", "1e3", "10E+2", "10000e-1", "1.000e3", "0.01e5"] {
             let value = duration_task(raw, raw)?
             let task = std.json.decode<tasks.Task>(value.encode())?
@@ -23,7 +23,7 @@ test "task duration codecs accept exact integer decimal exponent and negative ze
 }
 
 test "task duration decoding is exact at safe integer boundaries and rejects fractional lookalikes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for raw in ["9007199254740991.0", "90071992547409910e-1", "9.007199254740991e15"] {
             let task = tasks.decode_detailed(duration_task(raw, raw)?)?
             assert task.ttl_ms == .Some(9007199254740991) && task.poll_interval_ms == .Some(9007199254740991)
@@ -38,7 +38,7 @@ test "task duration decoding is exact at safe integer boundaries and rejects fra
 }
 
 test "task creation and get client receipt accept noncanonical integer durations across decoders" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["tools/call", "resources/read", "prompts/get", "tasks/get"] {
             let c = task_get_client()?
             let value = duration_task("1e3", "250.00")?
@@ -72,7 +72,7 @@ test "cache duration codecs accept integer numeric spellings without losing u64 
 }
 
 test "flattened cache duration decoding accepts numeric variants while raw results stay unchanged" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let base = control_field(envelope_tools()?, "ttlMs", .Some(std.json.Value.parse("1e3")?))
         let (id, _request) = c.list_tools()?
@@ -99,7 +99,7 @@ test "event poll duration codecs accept equivalent integer encodings" {
 }
 
 test "invalid raw cache durations are rejected with matched cleanup rather than exposed through Empty" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for raw in ["-1", "-0.000000000000000001", "18446744073709551616.0", "null", r#""1000""#] {
             let (id, _request) = c.request("tools/list", run_failure_params("duration-progress"))?
@@ -112,7 +112,7 @@ test "invalid raw cache durations are rejected with matched cleanup rather than 
 }
 
 test "task notifications accept valid duration variants and invalid values preserve subscription isolation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let s = task_delivery_server()?
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { task_ids: .Some(["get-task"]) } })?
@@ -181,7 +181,7 @@ test "duration adapters reject duplicate fields and retain the enclosing JSON de
 }
 
 test "task duration variants survive durable reload without modifying disk and still enforce safe boundaries" {
-    provide { std.sys.MemFs, schema.Native } {
+    provide { std.sys.MemFs, schema.Native.Pure } {
         let store = tasks.Store.new()
         let task = store.create("alice", 0, "2026-12-24T00:00:00Z", .Some(1000))?
         store.save("/duration-tasks.json")?
@@ -202,7 +202,7 @@ test "task duration variants survive durable reload without modifying disk and s
 }
 
 test "event request duration validation precedes ID allocation and does not disturb existing streams" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let control = payload_client()?
         let params = control_field(termination_params("valid-duration-progress"), "maxAgeMs", .Some(std.json.Value.parse("1e3")?))
@@ -225,7 +225,7 @@ test "event request duration validation precedes ID allocation and does not dist
 }
 
 test "server event duration params and generic cache results validate before callback or emission" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         s.enable_extension(events.ID, empty_object())?
         s.enable_extension(skills.ID, std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
@@ -250,7 +250,7 @@ test "server event duration params and generic cache results validate before cal
 }
 
 test "typed and raw event poll replies use exact duration bounds without losing numeric spelling" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let body = std.json.Value.parse(r#"{"resultType":"complete","events":[],"cursor":null,"truncated":false,"hasMore":false,"nextPollMs":1e3}"#)?
         let (id, _request) = c.request("events/poll", termination_params("poll-duration-progress"))?

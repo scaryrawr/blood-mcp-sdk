@@ -91,7 +91,7 @@ priv fn assert_bad_core_payload<R: std.Json>(method: str, body: std.json.Value)
 }
 
 test "tools list validates required optional schema and pagination fields through every client decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_tools_pages()? {
             assert_bad_core_payload<ListToolsResult>("tools/list", value)?
             assert_bad_core_payload<std.json.Value>("tools/list", value)?
@@ -100,7 +100,7 @@ test "tools list validates required optional schema and pagination fields throug
     }
 }
 test "prompts get validates content variants annotations and embedded bytes through every client decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_prompt_results()? {
             assert_bad_core_payload<GetPromptResult>("prompts/get", value)?
             assert_bad_core_payload<std.json.Value>("prompts/get", value)?
@@ -109,7 +109,7 @@ test "prompts get validates content variants annotations and embedded bytes thro
     }
 }
 test "completion complete validates values count optional fields and duplicates through every client decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_completion_results()? {
             assert_bad_core_payload<CompleteResult>("completion/complete", value)?
             assert_bad_core_payload<std.json.Value>("completion/complete", value)?
@@ -129,7 +129,7 @@ impl Handler for PayloadHandler {
 }
 
 test "server refuses malformed tool descriptors anywhere in the catalog before emitting a page" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for annotations in [std.json.Value.parse(r#"{"readOnlyHint":"yes"}"#)?, .Null] {
             let good = Tool { name: "good", description: "", input_schema: object_schema() }
             // Typed fields cannot represent these malformed hints. Exercise the
@@ -147,7 +147,7 @@ test "server refuses malformed tool descriptors anywhere in the catalog before e
     }
 }
 test "server refuses malformed prompt embedded resources before serializing a result" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         for raw in ["{}", r#"{"uri":"memory://x","blob":"AB=="}"#,
             r#"{"uri":"memory://x","text":"x","blob":"AA=="}"#] {
@@ -160,7 +160,7 @@ test "server refuses malformed prompt embedded resources before serializing a re
     }
 }
 test "completion emission enforces the hundred value limit without disturbing subscriptions" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = strict_server()
         let c = test_client()
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -179,7 +179,7 @@ test "completion emission enforces the hundred value limit without disturbing su
 }
 
 test "repeated invalid core payloads preserve unrelated subscriptions and progress routes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let s = task_delivery_server()?
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -201,7 +201,7 @@ test "repeated invalid core payloads preserve unrelated subscriptions and progre
 }
 
 test "valid empty core results and untyped tool descriptions remain interoperable" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let minimal = payload_tools_page(std.json.Value.parse(r#"{"name":"minimal","inputSchema":{"type":"object"}}"#)?)?
         let (id, _request) = c.list_tools()?
@@ -214,7 +214,7 @@ test "valid empty core results and untyped tool descriptions remain interoperabl
 }
 
 test "valid prompt content variants and open metadata remain intact through raw receipt" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let contents: Vec<std.json.Value> = []
         for raw in [r#"{"type":"text","text":"hello","annotations":{"priority":0.125,"audience":["user","assistant"],"lastModified":"2026-12-24T00:00:00Z"},"_meta":{"example.test/future":[null,0.5]},"future":true}"#,
@@ -237,7 +237,7 @@ test "valid prompt content variants and open metadata remain intact through raw 
 }
 
 test "tool pages support valid composed schemas optional descriptions and opaque future fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let tool = std.json.Value.parse(r##"{"name":"composed","inputSchema":{"type":"object","$defs":{"Args":{"type":"object","properties":{"x":{"type":"string"}}}},"$ref":"#/$defs/Args"},"outputSchema":{"oneOf":[{"type":"array"},{"type":"object"}]},"annotations":{"readOnlyHint":true,"future":null},"icons":[{"src":"custom:icon","sizes":["any"]}],"_meta":{"example.test/future":[null,0.5]},"future":true}"##)?
         let page = payload_tools_page(tool)?
@@ -255,7 +255,7 @@ test "tool pages support valid composed schemas optional descriptions and opaque
 }
 
 test "completion accepts exactly one hundred values and preserves broader raw numeric totals" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let values: Vec<str> = []
         for _i in 0..100 { values.push("x") }
@@ -274,7 +274,7 @@ test "completion accepts exactly one hundred values and preserves broader raw nu
 }
 
 test "annotation numeric bounds metadata keys and embedded representation checks cannot be rounded away" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for raw in [r#"{"type":"text","text":"x","annotations":{"priority":1.00000000000000000000000001}}"#,
             r#"{"type":"text","text":"x","annotations":{"priority":-1e-10000}}"#,
             r#"{"type":"text","text":"x","_meta":{"bad key":true}}"#,
@@ -288,7 +288,7 @@ test "annotation numeric bounds metadata keys and embedded representation checks
 }
 
 test "wrong response IDs do not consume pending context before method payload validation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (tools, _request) = c.list_tools()?
         let (prompt, _request) = c.request("prompts/get", empty_object())?
@@ -304,7 +304,7 @@ test "wrong response IDs do not consume pending context before method payload va
 }
 
 test "completed payload checks do not reinterpret prompt MRTR or task creation variants" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let input = to_value(InputRequiredResult { result_type: .InputRequired, request_state: .Some("opaque") })?
         let (id, _request) = c.request("prompts/get", empty_object())?
@@ -317,7 +317,7 @@ test "completed payload checks do not reinterpret prompt MRTR or task creation v
 }
 
 test "core payload duplicate and node limits are checked before arbitrary result decoders" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let body = control_field(envelope_tools()?, "future", .Some(std.json.Value.parse(r#"{"x":1,"x":2}"#)?))
         assert_bad_core_payload<Empty>("tools/list", body)?
         // root + tools array + ttl/cacheScope/resultType + this array + its items
@@ -332,7 +332,7 @@ test "core payload duplicate and node limits are checked before arbitrary result
 }
 
 test "server refuses rootless input schemas boolean output schemas and invalid annotations" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let tools: Vec<Tool> = [Tool { name: "rootless", input_schema: empty_object() },
             Tool { name: "output", input_schema: object_schema(), output_schema: .Some(.Bool(true)) },
             Tool { name: "annotation", input_schema: object_schema(), annotations: .Some(ToolAnnotations { extensions: std.json.Value.parse(r#"{"openWorldHint":"true"}"#)? }) }]

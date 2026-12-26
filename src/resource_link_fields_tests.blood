@@ -13,7 +13,7 @@ test "resource link optional display description MIME and numeric size fields su
     assert_link_fields(value, std.json.decode<Content>(value.encode())?)?
 }
 test "resource link size retains fractional signed large and exponent numeric encodings" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for raw in ["0", "-0", "0.125", "-1.25", "1.2300e+4", "1e-300", "9007199254740993", "18446744073709551616", "1.2345678901234567890123456789"] {
             let value = control_field(complete_resource_link()?, "size", .Some(std.json.Value.parse(raw)?))
@@ -35,7 +35,7 @@ test "resource link optional fields preserve omission and explicit empty or zero
     for value in cases { assert_link_fields(value, std.json.decode<Content>(value.encode())?)? }
 }
 test "typed tool content receipt preserves complete resource link descriptors" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let value = complete_resource_link()?
         let (id, _request) = c.call_tool("unknown", empty_object())?
@@ -44,7 +44,7 @@ test "typed tool content receipt preserves complete resource link descriptors" {
     }
 }
 test "typed prompt content receipt preserves complete resource link descriptors" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let value = complete_resource_link()?
         let (id, _request) = c.request("prompts/get", empty_object())?
@@ -53,7 +53,7 @@ test "typed prompt content receipt preserves complete resource link descriptors"
     }
 }
 test "typed tool emission preserves resource link descriptors without fetching or narrowing size" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = test_server()
         let value = complete_resource_link()?
         let content = std.json.decode<Content>(value.encode())?
@@ -65,7 +65,7 @@ test "typed tool emission preserves resource link descriptors without fetching o
     }
 }
 test "typed prompt emission preserves resource link descriptors" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = test_server()
         let value = complete_resource_link()?
         let content = std.json.decode<Content>(value.encode())?
@@ -77,7 +77,7 @@ test "typed prompt emission preserves resource link descriptors" {
     }
 }
 test "asynchronous tool result decoding retains complete typed resource links" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         create_bound_async(mut c, "linked-task", empty_object())?
         let value = complete_resource_link()?
@@ -120,7 +120,7 @@ test "JSON numeric scalar rejects invalid tokens and nonnumbers without narrowin
 }
 
 test "invalid resource link optionals remain rejected before nullable typed decoding can hide them" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for (field, raw) in [("title", "null"), ("icons", "null"), ("icons", r#"[{"src":false}]"#),
             ("description", "null"), ("mimeType", "null"), ("size", "null"), ("size", r#""1""#), ("size", "true")] {
             let link = control_field(complete_resource_link()?, field, .Some(std.json.Value.parse(raw)?))
@@ -133,7 +133,7 @@ test "invalid resource link optionals remain rejected before nullable typed deco
 }
 
 test "resource descriptor sizes reuse exact numeric representation through typed list receipt and emission" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for raw in ["0.125", "-0", "-1.25", "18446744073709551616", "1.2345678901234567890123456789"] {
             let descriptor = Resource { uri: "custom:size", name: "size", size: .Some(JsonNumber.parse(raw)?) }
             let server = Server.new(Implementation { name: "resource-size", version: "1" }, Features { resources: true },

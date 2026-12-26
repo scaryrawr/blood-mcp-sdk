@@ -51,7 +51,7 @@ priv fn remote_result(method: str, entry: Skill) -> std.json.Value fails { jsonr
 }
 
 test "duplicate manifest URIs are rejected before resolving or verifying any approved file" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         let files = manifest_files(entry)?
         files.push(files[0].clone())
@@ -64,7 +64,7 @@ test "duplicate manifest URIs are rejected before resolving or verifying any app
 }
 
 test "out of root lookalike traversal and encoded manifest URIs cannot be verified or retained for use" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         let bytes = "outside data"
         let digest = mcp.schema.sha256(bytes)?
@@ -83,7 +83,7 @@ test "out of root lookalike traversal and encoded manifest URIs cannot be verifi
 }
 
 test "invalid digest fields in an unread manifest file reject the entire approval on use" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
         let digests: Vec<std.json.Value> = [.Null, .Bool(true), std.json.Value.from_i64(42), .Str(""),
@@ -104,7 +104,7 @@ test "invalid digest fields in an unread manifest file reject the entire approva
 }
 
 test "invalid or excessive declared manifest sizes reject approval before reading files" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         let digest = mcp.schema.sha256("")?
         for raw in ["18446744073709551615", "16777217", "-1", "0.5", r#""0""#, "null", "false", "[]"] {
@@ -125,7 +125,7 @@ test "invalid or excessive declared manifest sizes reject approval before readin
 }
 
 test "static manifests require their own SKILL md and obey the complete manifest entry limit" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         let files: Vec<ManifestFile> = [ManifestFile { uri: "skill://review/support.md", digest: mcp.schema.sha256("support")?, size: 7 }]
         let missing_self = Approval { origin: "peer", entry: with_manifest(entry, files)? }
@@ -140,7 +140,7 @@ test "static manifests require their own SKILL md and obey the complete manifest
 }
 
 test "client skill get and list reject malformed manifests even through raw JSON decoders" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         let files = manifest_files(entry)?
         files.push(ManifestFile { uri: "skill://elsewhere/file", digest: mcp.schema.sha256("known")?, size: 5 })
@@ -157,7 +157,7 @@ test "client skill get and list reject malformed manifests even through raw JSON
 }
 
 test "valid nested supporting files empty files and per origin approval remain usable" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let catalog = Catalog.new()
         let bytes: Vec<u8> = [0, 255, 128]
         let entry = catalog.register("github://owner/skills/review", [File.text("SKILL.md", sample()), File.text("empty.md", ""),
@@ -172,7 +172,7 @@ test "valid nested supporting files empty files and per origin approval remain u
 }
 
 test "malformed remote entries cannot alter a separately retained valid approval" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         let approval = Approval.new("peer", entry)?
         let files = manifest_files(entry)?
@@ -185,7 +185,7 @@ test "malformed remote entries cannot alter a separately retained valid approval
 }
 
 test "approval construction rejects malformed manifests and retains an immutable origin bound copy" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         assert (try Approval.new("", entry)).is_err()
         let files = manifest_files(entry)?
@@ -205,7 +205,7 @@ test "approval construction rejects malformed manifests and retains an immutable
 }
 
 test "manifest validation accepts exact file count and total size limits including zero length support files" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         let files = manifest_files(entry)?
         let zero = mcp.schema.sha256("")?
@@ -225,7 +225,7 @@ test "manifest validation accepts exact file count and total size limits includi
 }
 
 test "dynamic entries remain valid discovery data but cannot create or bypass content bound approval" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         entry.resources = .Str("dynamic")
         validate(entry)?
@@ -243,7 +243,7 @@ test "dynamic entries remain valid discovery data but cannot create or bypass co
 }
 
 test "remote skill shape and path identity checks do not infer identity from scheme or name alone" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let original = remote_entry()?
         let c = remote_client()?
         for root in ["skill://team-a/review", "skill://team-b/review", "file:///skills/review", "custom:/team/review", "urn:review"] {
@@ -293,7 +293,7 @@ impl mcp.Handler for ManifestHandler {
 }
 
 test "malformed skill publication rejects the entire list or get before emitting a manifest" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let server = mcp.Server.new(mcp.Implementation { name: "manifest-server", version: "1" }, mcp.Features { resources: true }, ManifestHandler {})
         server.enable_extension(ID, mcp.empty_object())?
         let c = remote_client()?
@@ -316,7 +316,7 @@ test "malformed skill publication rejects the entire list or get before emitting
 }
 
 test "repeated invalid skill ingress releases matched request and progress state before valid retry" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let c = remote_client()?
         let entry = remote_entry()?
         let files = manifest_files(entry)?
@@ -343,7 +343,7 @@ test "repeated invalid skill ingress releases matched request and progress state
 }
 
 test "remote skill decoding rejects malformed entry frontmatter and resource container shapes" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let entry = remote_entry()?
         for raw in ["null", "false", "42", "{}", "[]", r#""static""#] {
             let invalid = entry.clone()

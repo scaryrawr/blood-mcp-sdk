@@ -73,7 +73,7 @@ priv fn assert_task_mode_allowed(method: str, settings: Option<std.json.Value>, 
 }
 
 test "URL only clients cannot receive form inputs in task creation results" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let settings = std.json.object()
         settings.push("url", empty_object())
         let settings = settings.finish()
@@ -85,7 +85,7 @@ test "URL only clients cannot receive form inputs in task creation results" {
 }
 
 test "form only clients cannot receive URL inputs in task creation results" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let settings = std.json.object()
         settings.push("form", empty_object())
         let settings = settings.finish()
@@ -97,7 +97,7 @@ test "form only clients cannot receive URL inputs in task creation results" {
 }
 
 test "task creation preserves supported modes legacy form default and working tasks without inputs" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let form = std.json.object()
         form.push("form", empty_object())
         let form = form.finish()
@@ -119,7 +119,7 @@ test "task creation preserves supported modes legacy form default and working ta
 }
 
 test "task creation validates every serialized pending input even on a working task" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let first = elicitation_url_input().input_requests.clone().unwrap_or(empty_object())
         let second = elicitation_form_input(true).input_requests.clone().unwrap_or(empty_object())
         let requests = std.json.object()
@@ -138,7 +138,7 @@ test "task creation validates every serialized pending input even on a working t
 }
 
 test "task creation checks capabilities anew for each request on the same server" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         let task = input_required_task(elicitation_form_input(true))
         let url = std.json.object()

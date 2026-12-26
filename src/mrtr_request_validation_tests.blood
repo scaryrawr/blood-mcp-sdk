@@ -18,7 +18,7 @@ priv fn mrtr_validation_request(method: str) -> str fails { jsonrpc.Error, std.j
 }
 
 test "server refuses malformed MRTR requests instead of publishing an input required result" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         for method in ["tools/call", "resources/read", "prompts/get"] {
             let request = mrtr_validation_request(method)?
@@ -40,7 +40,7 @@ test "server refuses malformed MRTR requests instead of publishing an input requ
 }
 
 test "client rejects malformed MRTR request shapes at receipt and preserves unrelated pending requests" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = mrtr_validation_client()?
         let (unrelated, _request) = c.list_tools()?
         for method in ["tools/call", "resources/read", "prompts/get"] {
@@ -62,7 +62,7 @@ test "client rejects malformed MRTR request shapes at receipt and preserves unre
 }
 
 test "MRTR retry preflights every request shape before any host callback or retry ID allocation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = mrtr_validation_client()?
         let control = mrtr_validation_client()?
         let requests = std.json.Value.parse(r#"{
@@ -88,7 +88,7 @@ test "MRTR retry preflights every request shape before any host callback or retr
 }
 
 test "repeated malformed MRTR results do not exhaust client request or notification route limits" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = mrtr_validation_client()?
         for _i in 0..256 {
             let (id, _request) = c.request("tools/call", Empty {})?
@@ -107,7 +107,7 @@ test "repeated malformed MRTR results do not exhaust client request or notificat
 }
 
 test "MRTR preserves state only and empty maps while accepting all supported request shapes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = task_capability_server()?
         let c = mrtr_validation_client()?
         for input in [

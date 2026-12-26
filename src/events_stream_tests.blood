@@ -1,7 +1,7 @@
 namespace mcp.events
 
 test "event push acknowledges before replay heartbeats and supports silent cancellation" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let journal = Journal.new(10)?
         journal.register(EventType { name: "changed", description: "changes", input_schema: mcp.object_schema(), payload_schema: mcp.empty_object() })?
         let streams = Streams.new()

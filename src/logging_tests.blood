@@ -13,7 +13,7 @@ priv fn logging_body(level: str, data: std.json.Value) -> std.json.Value {
 }
 
 test "invalid per request log levels are rejected before client IDs pending state or routes" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let control = test_client()
         for raw in ["null", "false", "42", "[]", "{}", r#""verbose""#, r#""WARN""#] {
@@ -27,7 +27,7 @@ test "invalid per request log levels are rejected before client IDs pending stat
     }
 }
 test "invalid log level metadata fails server dispatch before operation callbacks even without logging support" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = test_server()
         let calls: u64 = 0
         for raw in ["null", "false", "42", r#""verbose""#] {
@@ -45,7 +45,7 @@ test "invalid log level metadata fails server dispatch before operation callback
     }
 }
 test "malformed logging notifications are rejected before host dispatch" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (_id, _request) = c.request("tools/list", logging_params(.Str("debug")))?
         for raw in ["{}", r#"{"level":"info"}"#, r#"{"data":null}"#, r#"{"level":"verbose","data":"x"}"#,
@@ -60,7 +60,7 @@ test "malformed logging notifications are rejected before host dispatch" {
     }
 }
 test "log notifications require an active per request opt in rather than connection history" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let note = logging_note(logging_body("warning", .Str("no opt in")))?
         assert (try c.receive_notification(note)).is_err()
@@ -79,7 +79,7 @@ test "typed discovery capabilities retain the optional logging declaration" {
     assert to_value(result)?.get("capabilities")?.get_view("logging").is_some()
 }
 test "log severity filtering uses immutable levels sent with active requests" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (warning, _request) = c.request("tools/list", logging_params(.Str("warning")))?
         assert (try c.receive_notification(logging_note(logging_body("info", .Null))?)).is_err()
@@ -92,7 +92,7 @@ test "log severity filtering uses immutable levels sent with active requests" {
     }
 }
 test "invalid logs preserve unrelated subscriptions progress and pending RPC cleanup" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let server = strict_server()
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -112,7 +112,7 @@ test "invalid logs preserve unrelated subscriptions progress and pending RPC cle
     }
 }
 test "valid opted in log data remains opaque JSON and preserves optional fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (_id, _request) = c.request("tools/list", logging_params(.Str("debug")))?
         for raw in ["null", "false", "0.5", r#""text""#, "[]", r#"{"type":"anything","_meta":false}"#] {
@@ -142,7 +142,7 @@ test "typed logging levels and message codecs preserve all severities null data 
 }
 
 test "logging capability advertisement is explicit and legacy log level RPC remains absent" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for enabled in [false, true] {
             let server = Server.new(Implementation { name: "logging-feature", version: "1" }, Features { logging: enabled }, TestHandler {})
             let reply = jsonrpc.parse_response(server.handle_str(test_request("server/discover", "{}")?) ?? "")?.decode_result<DiscoverResult>()?
@@ -175,7 +175,7 @@ test "server logging emission requires feature and per request opt in with every
 }
 
 test "request context logging is gated by server feature and captures typed request metadata" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for enabled in [false, true] {
             let server = Server.new(Implementation { name: "context-log", version: "1" }, Features { tools: true, logging: enabled }, TestHandler {})
             let c = test_client()
@@ -196,7 +196,7 @@ test "request context logging is gated by server feature and captures typed requ
 }
 
 test "typed log request helper can override or remove one call opt in without sticky settings" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let original = logging_params(.Str("debug"))
         let (disabled, wire) = c.request_with_log_level("tools/list", original, .None)?
@@ -216,7 +216,7 @@ test "typed log request helper can override or remove one call opt in without st
 }
 
 test "logging subscription metadata requires an acknowledged opted in matching stream" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let server = strict_server()
         let (listen, request) = c.request_with_log_level("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } }, .Some(.Warning))?
@@ -264,7 +264,7 @@ test "logging payload and metadata enforce bounded validation without interpreti
 }
 
 test "callback metadata edits cannot enable logging or lower the captured request threshold" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let server = Server.new(Implementation { name: "logging-snapshot", version: "1" }, Features { tools: true, logging: true }, TestHandler {})
         let c = test_client()
         let params = CallToolParams { name: "echo", arguments: .Some(std.json.Value.parse(r#"{"text":"ok"}"#)?) }

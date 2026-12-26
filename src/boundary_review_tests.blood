@@ -21,7 +21,7 @@ priv fn boundary_poll() -> std.json.Value fails { std.json.Bad } {
 }
 
 test "directory results cannot bypass resource page validation through raw or Empty decoders" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = directory_client(std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
         for body in bad_list_payloads("resources/list")? {
             let (id, _request) = c.request("resources/directory/read", ReadResourceParams { uri: "skill://root" })?
@@ -34,7 +34,7 @@ test "directory results cannot bypass resource page validation through raw or Em
     }
 }
 test "generic directory and event list backends cannot emit malformed method payloads" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = boundary_server()?
         for method in ["resources/directory/read", "events/list"] {
             let params = if method == "events/list" { empty_object() } else { to_value(ReadResourceParams { uri: "skill://root" })? }
@@ -49,7 +49,7 @@ test "generic directory and event list backends cannot emit malformed method pay
     }
 }
 test "generic event poll backend validates required fields occurrences and requested event name" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = boundary_server()?
         let request = boundary_request("events/poll", to_value(events.PollParams { name: "changed" })?)?
         let bodies: Vec<std.json.Value> = [control_field(boundary_poll()?, "truncated", .None),
@@ -63,7 +63,7 @@ test "generic event poll backend validates required fields occurrences and reque
     }
 }
 test "generic event stream acknowledgments must be valid active frames for the originating request" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = boundary_server()?
         let request = boundary_request("events/stream", termination_params("stream"))?
         let frames: Vec<str> = [control_note("notifications/anything", empty_object()), termination_active(jsonrpc.Id.int(99))?,
@@ -76,7 +76,7 @@ test "generic event stream acknowledgments must be valid active frames for the o
     }
 }
 test "invalid progress optional fields metadata and duplicates do not advance a watch" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (id, _request) = c.request("tools/list", run_failure_params("boundary-progress"))?
         for raw in [r#"{"total":null}"#, r#"{"total":1e10000}"#, r#"{"message":null}"#,
@@ -92,7 +92,7 @@ test "invalid progress optional fields metadata and duplicates do not advance a 
     }
 }
 test "subscription acknowledgments reject duplicate filters null flags and invalid metadata atomically" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let router = NotificationRouter.new()
         let params = std.json.Value.parse(r#"{"notifications":{"toolsListChanged":true}}"#)?
         router.register(jsonrpc.Id.int(31), "subscriptions/listen", params)?
@@ -112,7 +112,7 @@ test "subscription acknowledgments reject duplicate filters null flags and inval
     }
 }
 test "request metadata and duplicate argument objects fail before operation callbacks" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         let calls: u64 = 0
         for raw in [r#"{"name":"echo","arguments":{"text":"first","text":"second"}}"#,
@@ -132,7 +132,7 @@ test "request metadata and duplicate argument objects fail before operation call
     }
 }
 test "stream final results require the exact originating subscription identity even with Empty decoders" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = termination_client()?
         for method in ["events/stream", "subscriptions/listen"] {
             let params = if method == "events/stream" { termination_params("stream") } else { to_value(ListenParams { notifications: NotificationFilter {} })? }
@@ -147,7 +147,7 @@ test "stream final results require the exact originating subscription identity e
 }
 
 test "discovery requires complete cache fields and validates optional instructions for raw decoders" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let base = declaration_discovery(empty_object())?
         let bodies: Vec<std.json.Value> = [control_field(base, "ttlMs", .None), control_field(base, "cacheScope", .None),
@@ -160,7 +160,7 @@ test "discovery requires complete cache fields and validates optional instructio
     }
 }
 test "generic extension request shapes fail before backend effects" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = boundary_server()?
         let calls: u64 = 0
         for (method, raw) in [("events/poll", "{}"), ("events/stream", r#"{"name":"changed","arguments":null}"#),
@@ -178,7 +178,7 @@ test "generic extension request shapes fail before backend effects" {
     }
 }
 test "directory read requires local advertised support before a generic backend callback" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         s.enable_extension(skills.ID, empty_object())?
         let calls: u64 = 0
@@ -193,7 +193,7 @@ test "directory read requires local advertised support before a generic backend 
     }
 }
 test "invalid cancellation is silent and cannot reach a host callback or close a live subscription" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = boundary_server()?
         s.handle_str(test_request("subscriptions/listen", r#"{"notifications":{"toolsListChanged":true}}"#)?)
         assert s.subscription_count() == 1
@@ -209,7 +209,7 @@ test "invalid cancellation is silent and cannot reach a host callback or close a
 }
 
 test "valid generic extension pages polls and active frames retain opaque fields and fractional intervals" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = boundary_server()?
         let directory = directory_client(std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
         let descriptor = std.json.Value.parse(r#"{"name":"entry","uri":"skill://root/entry","size":0.125,"annotations":{"priority":0.1234567890123456789012345}}"#)?
@@ -244,7 +244,7 @@ test "valid generic extension pages polls and active frames retain opaque fields
     }
 }
 test "repeated invalid notifications preserve unrelated acknowledged streams and progress slots" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let s = boundary_server()?
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -266,7 +266,7 @@ test "repeated invalid notifications preserve unrelated acknowledged streams and
 }
 
 test "skills generic results require cache policy and check nested metadata before raw exposure or emission" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = directory_client(std.json.Value.parse(r#"{"directoryRead":true}"#)?)?
         let s = boundary_server()?
         let entry = std.json.Value.parse(r#"{"uri":"skill://review/SKILL.md","frontmatter":{"name":"review","description":"Review"},"resources":"dynamic","_meta":{"example.test/info":[null,0.5]}}"#)?

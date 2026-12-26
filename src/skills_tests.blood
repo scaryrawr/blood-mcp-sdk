@@ -5,7 +5,7 @@ priv fn sample() -> str {
 }
 
 test "skills publish complete manifests preserve frontmatter and verify origin bound content" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let catalog = Catalog.new()
         let entry = catalog.register("skill://review", [File.text("SKILL.md", sample()), File.text("references/checklist.md", "Check tests.\n")])?
         assert entry.frontmatter.get_view("metadata").is_some()
@@ -29,7 +29,7 @@ test "skills publish complete manifests preserve frontmatter and verify origin b
 }
 
 test "skills reject traversal missing frontmatter duplicates and mismatched parent names" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         let catalog = Catalog.new()
         assert (try catalog.register("skill://wrong", [File.text("SKILL.md", sample())])).is_err()
         assert (try catalog.register("skill://review", [File.text("SKILL.md", "# no frontmatter")])).is_err()
@@ -39,7 +39,7 @@ test "skills reject traversal missing frontmatter duplicates and mismatched pare
 }
 
 test "skill SHA256 is interoperable with standard digest vectors" {
-    provide { mcp.schema.Native } {
+    provide { mcp.schema.Native.Pure } {
         assert mcp.schema.sha256("abc")? == "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     }
 }

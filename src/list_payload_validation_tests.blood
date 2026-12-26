@@ -55,7 +55,7 @@ priv fn bad_list_payloads(method: str) -> Vec<std.json.Value> fails { std.json.B
 }
 
 test "resources list validates descriptors cache fields and pagination independently of client decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_list_payloads("resources/list")? {
             assert_bad_core_payload<ListResourcesResult>("resources/list", value)?
             assert_bad_core_payload<std.json.Value>("resources/list", value)?
@@ -64,7 +64,7 @@ test "resources list validates descriptors cache fields and pagination independe
     }
 }
 test "resources templates list validates descriptors cache fields and pagination independently of decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_list_payloads("resources/templates/list")? {
             assert_bad_core_payload<ListResourceTemplatesResult>("resources/templates/list", value)?
             assert_bad_core_payload<std.json.Value>("resources/templates/list", value)?
@@ -73,7 +73,7 @@ test "resources templates list validates descriptors cache fields and pagination
     }
 }
 test "prompts list validates prompt arguments metadata and pagination independently of client decoder" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for value in bad_list_payloads("prompts/list")? {
             assert_bad_core_payload<ListPromptsResult>("prompts/list", value)?
             assert_bad_core_payload<std.json.Value>("prompts/list", value)?
@@ -82,7 +82,7 @@ test "prompts list validates prompt arguments metadata and pagination independen
     }
 }
 test "shared server result emission refuses malformed resource template and prompt list payloads before writing" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             for value in bad_list_payloads(method)? {
                 let out = std.bytes.Bytes.new()
@@ -94,7 +94,7 @@ test "shared server result emission refuses malformed resource template and prom
     }
 }
 test "missing resource template pages cannot become successful empty defaulted typed results" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (id, _request) = c.request("resources/templates/list", empty_object())?
         let body = std.json.Value.parse(r#"{"resultType":"complete","ttlMs":0,"cacheScope":"private"}"#)?
@@ -104,7 +104,7 @@ test "missing resource template pages cannot become successful empty defaulted t
     }
 }
 test "repeated invalid list replies release only matched routes while subscriptions and progress continue" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let s = task_delivery_server()?
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -127,7 +127,7 @@ test "repeated invalid list replies release only matched routes while subscripti
     }
 }
 test "valid list pages retain raw future fields and support minimal empty and fractional cache data" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             let descriptor = list_payload_descriptor(method)?
@@ -147,7 +147,7 @@ test "valid list pages retain raw future fields and support minimal empty and fr
     }
 }
 test "wrong IDs cannot consume a pending list route before malformed payload rejection" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (resources, _request) = c.list_resources()?
         let (prompts, _request) = c.list_prompts()?
@@ -187,7 +187,7 @@ priv fn list_catalog_server(metadata: std.json.Value) -> Server<ListCatalogHandl
 }
 
 test "actual server catalog failures on hidden pages preserve existing subscriptions and matched cleanup" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for metadata in [std.json.Value.Null, std.json.Value.parse(r#"{"bad key":true}"#)?] {
             for method in ["resources/list", "resources/templates/list", "prompts/list"] {
                 let c = test_client()
@@ -211,7 +211,7 @@ test "actual server catalog failures on hidden pages preserve existing subscript
 }
 
 test "resource and template annotation bounds reject invalid unread catalog entries before pagination" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for raw in ["1.000000000000000000000001", "-1e-10000"] {
             let annotations = Annotations { priority: .Some(JsonNumber.parse(raw)?) }
             let s = Server.new(Implementation { name: "annotations", version: "1" }, Features { resources: true }, ListCatalogHandler {
@@ -229,7 +229,7 @@ test "resource and template annotation bounds reject invalid unread catalog entr
 }
 
 test "valid server list catalogs paginate without losing metadata and decode through each typed result" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let metadata = std.json.Value.parse(r#"{"example.test/future":[null,0.5]}"#)?
         let s = list_catalog_server(metadata)
         s.set_page_size(1)?
@@ -256,7 +256,7 @@ test "valid server list catalogs paginate without losing metadata and decode thr
 }
 
 test "typed resource template annotations and prompt arguments preserve supported values during receipt" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let annotations = std.json.Value.parse(r#"{"audience":["user","assistant"],"priority":0.125,"lastModified":"2026-12-24T00:00:00Z","future":null}"#)?
         for method in ["resources/list", "resources/templates/list"] {
@@ -280,7 +280,7 @@ test "typed resource template annotations and prompt arguments preserve supporte
 }
 
 test "resource size numbers and opaque templates remain unmodified in raw checked list results" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let resource = std.json.Value.parse(r#"{"name":"same label","uri":"custom:one","size":0.5,"title":"Display","future":[null,0.5]}"#)?
         let body = list_payload_page("resources/list", resource)?
@@ -295,7 +295,7 @@ test "resource size numbers and opaque templates remain unmodified in raw checke
 }
 
 test "typed and raw list decoders agree that empty pages are valid but missing null arrays are not" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             let body = list_payload_page(method, list_payload_descriptor(method)?)?
@@ -313,7 +313,7 @@ test "typed and raw list decoders agree that empty pages are valid but missing n
 }
 
 test "list payload validation honors shared inclusive node limits for each added method" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             let base = list_payload_page(method, list_payload_descriptor(method)?)?
             let base = control_field(base, list_payload_field(method), .Some(std.json.Value.parse("[]")?))
@@ -329,7 +329,7 @@ test "list payload validation honors shared inclusive node limits for each added
 }
 
 test "added list emission checks support legacy complete discriminators without repairing modern cache fields" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for method in ["resources/list", "resources/templates/list", "prompts/list"] {
             let body = list_payload_page(method, list_payload_descriptor(method)?)?

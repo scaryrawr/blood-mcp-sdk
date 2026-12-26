@@ -174,7 +174,7 @@ priv fn App.tick(mut app: App) -> (Vec<str>, Vec<mcp.tasks.Task>) needs { std.sy
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, mcp.schema.Native, mcp.stdio.Native } {
+    provide { std.sys.Host, std.sys.Threads.Live, mcp.schema.Native.Pure, mcp.stdio.Native.System } {
         try {
             let path = std.sys.Env.var("MCP_DEMO_TASKS") ?? "build/demo-tasks.json"
             let app = App.open(path)?

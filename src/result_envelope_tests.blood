@@ -34,7 +34,7 @@ priv fn envelope_wire(id: jsonrpc.Id, value: std.json.Value) -> str fails { json
 }
 
 test "raw result decoding cannot expose malformed common metadata and releases matched request state" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for metadata in bad_result_metadata()? {
             let (id, _request) = c.request("tools/list", run_failure_params("envelope-progress"))?
@@ -48,7 +48,7 @@ test "raw result decoding cannot expose malformed common metadata and releases m
 }
 
 test "typed and Empty result decoders share common metadata validation" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for metadata in bad_result_metadata()? {
             let value = control_field(envelope_tools()?, "_meta", .Some(metadata.clone()))
@@ -65,7 +65,7 @@ test "typed and Empty result decoders share common metadata validation" {
 }
 
 test "malformed envelope metadata is rejected before exposing MRTR or task creation variants" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let input = to_value(InputRequiredResult { result_type: .InputRequired, request_state: .Some("opaque") })?
         let creation = tasks.creation_result(bare_creation_task(.Working))?
@@ -83,7 +83,7 @@ test "malformed envelope metadata is rejected before exposing MRTR or task creat
 }
 
 test "invalid discovery envelopes cannot replace a validated extension catalog" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let before = c.server_extensions.clone()
         let replacement = declaration_discovery(std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?)?
@@ -98,7 +98,7 @@ test "invalid discovery envelopes cannot replace a validated extension catalog" 
 }
 
 test "invalid event list envelopes cannot mutate the descriptor catalog" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = payload_client()?
         let original = c.routes.event_types.clone()
         let body = std.json.object()
@@ -117,7 +117,7 @@ test "invalid event list envelopes cannot mutate the descriptor catalog" {
 }
 
 test "duplicate common result members are rejected instead of being normalized by decoders" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let base = control_field(envelope_tools()?, "_meta", .Some(empty_object()))
         for field in ["resultType", "_meta"] {
@@ -131,7 +131,7 @@ test "duplicate common result members are rejected instead of being normalized b
 }
 
 test "generic server results refuse malformed metadata before SDK metadata injection" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         s.enable_extension(events.ID, empty_object())?
         let capabilities = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?
@@ -147,7 +147,7 @@ test "generic server results refuse malformed metadata before SDK metadata injec
 }
 
 test "valid absent and extensible metadata stays compatible with raw and typed result decoding" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let rich = std.json.Value.parse(r#"{"":{"arbitrary":[null,1.5]},"simple_key":true,"example.test/":{"future":1},"io.modelcontextprotocol/serverInfo":{"name":"","version":"","title":"Peer","description":"Description","websiteUrl":"custom:website","icons":[{"src":"data:image/png;base64,AA==","mimeType":"image/png","sizes":["any","48x48"],"theme":"dark","future":null}],"future":{"flag":true}}}"#)?
         for metadata in [Option<std.json.Value>.None, .Some(empty_object()), .Some(rich)] {
@@ -165,7 +165,7 @@ test "valid absent and extensible metadata stays compatible with raw and typed r
 }
 
 test "repeated invalid result envelopes preserve unrelated subscriptions and progress" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let s = task_delivery_server()?
         let (listen, request) = c.request("subscriptions/listen", ListenParams { notifications: NotificationFilter { tools_list_changed: .Some(true) } })?
@@ -187,7 +187,7 @@ test "repeated invalid result envelopes preserve unrelated subscriptions and pro
 }
 
 test "wrong ID and remote error replies preserve envelope correlation and cleanup behavior" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (first, _request) = c.request("tools/list", run_failure_params("first-progress"))?
         let (second, _request) = c.request("tools/list", run_failure_params("second-progress"))?
@@ -207,7 +207,7 @@ test "wrong ID and remote error replies preserve envelope correlation and cleanu
 }
 
 test "generic server results retain valid custom metadata but replace self reported server identity" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         s.enable_extension(events.ID, empty_object())?
         let capabilities = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?
@@ -224,7 +224,7 @@ test "generic server results retain valid custom metadata but replace self repor
 }
 
 test "result discriminators reject malformed or ambiguous values before payload decoding" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         for raw in ["null", "false", "42", "[]", "{}", r#""future_variant""#] {
             let body = control_field(envelope_tools()?, "resultType", .Some(std.json.Value.parse(raw)?))
@@ -237,7 +237,7 @@ test "result discriminators reject malformed or ambiguous values before payload 
 }
 
 test "generic server results reject invalid result types and duplicate envelope members before normalization" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let s = test_server()
         s.enable_extension(events.ID, empty_object())?
         let capabilities = std.json.Value.parse(r#"{"extensions":{"io.modelcontextprotocol/events":{}}}"#)?
@@ -257,7 +257,7 @@ test "generic server results reject invalid result types and duplicate envelope 
 }
 
 test "envelope validation applies uniformly to core extension and custom method results" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = task_get_client()?
         let extensions = std.json.object()
         extensions.push(events.ID, empty_object())
@@ -309,7 +309,7 @@ test "result metadata limits are inclusive and do not bound unrelated payload fi
 }
 
 test "duplicate fields in opaque result metadata remain invalid across raw decoding" {
-    provide { schema.Native } {
+    provide { schema.Native.Pure } {
         let c = test_client()
         let (id, _request) = c.list_tools()?
         let metadata = std.json.Value.parse(r#"{"example.test/future":{"x":1,"x":2}}"#)?
